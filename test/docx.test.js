@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
-import { addImagesToDocx, analyzeWordXml } from '../src/docx.js';
+import { addImagesToDocx, analyzeWordXml, CELL_NOT_FOUND, isCellNotFoundError } from '../src/docx.js';
 
 globalThis.DOMParser = DOMParser;
 globalThis.XMLSerializer = XMLSerializer;
@@ -154,6 +154,73 @@ test('reports a clear error when a target table cell is missing', async () => {
     id: 'missing-cell', assetId: asset.id, pageIndex: 0, x: 0, y: 0, width: 0.2,
     cellAnchor: { tableIndex: 3, rowIndex: 8, cellIndex: 2, offsetXEmu: 0, offsetYEmu: 0 },
   }], [asset]), /не найдена таблица 4, строка 9, ячейка 3/i);
+});
+
+test('marks the missing-cell error with a machine-readable code', async () => {
+  const asset = imageAsset();
+  const insertion = addImagesToDocx(await makeInputDocx(tableDocumentXml), [{
+    id: 'missing-cell', assetId: asset.id, pageIndex: 0, x: 0, y: 0, width: 0.2,
+    cellAnchor: { tableIndex: 3, rowIndex: 8, cellIndex: 2, offsetXEmu: 0, offsetYEmu: 0 },
+  }], [asset]);
+  await assert.rejects(insertion, (error) => {
+    assert.equal(error.code, CELL_NOT_FOUND);
+    assert.equal(isCellNotFoundError(error), true);
+    assert.equal(isCellNotFoundError(new Error('другая ошибка')), false);
+    return true;
+  });
+});
+
+test('falls back to page-relative placement when the cell is missing and the option is enabled', async () => {
+  const asset = imageAsset();
+  const events = [];
+  const output = await addImagesToDocx(await makeInputDocx(tableDocumentXml), [{
+    id: 'missing-cell', assetId: asset.id, pageIndex: 0, x: 0.6, y: 0.7, width: 0.2,
+    cellAnchor: { tableIndex: 3, rowIndex: 8, cellIndex: 2, offsetXEmu: 0, offsetYEmu: 0 },
+  }], [asset], { cellAnchorFallback: 'page', events });
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'cell-fallback');
+  assert.equal(events[0].tableIndex, 3);
+  assert.ok(events[0].message.includes('не найдена'));
+  assert.ok(events[0].message.includes('странице 1'));
+
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const anchors = xml.getElementsByTagNameNS(WP_NS, 'anchor');
+  assert.equal(anchors.length, 1);
+  const anchor = anchors[0];
+  assert.equal(anchor.getAttribute('layoutInCell'), '0');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getAttribute('relativeFrom'), 'page');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0].getAttribute('relativeFrom'), 'page');
+  const cells = Array.from(xml.getElementsByTagNameNS(W_NS, 'tc'));
+  for (const cell of cells) {
+    assert.equal(cell.getElementsByTagNameNS(WP_NS, 'anchor').length, 0, 'fallback-изображение не должно попадать в ячейки таблицы');
+  }
+});
+
+test('keeps cell anchoring for found cells even when the page fallback option is enabled', async () => {
+  const asset = imageAsset();
+  const events = [];
+  const output = await addImagesToDocx(await makeInputDocx(tableDocumentXml), [{
+    id: 'cell-placement', assetId: asset.id, pageIndex: 0, x: 0.5, y: 0.5, width: 0.16,
+    cellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 1, offsetXEmu: 0, offsetYEmu: 0 },
+  }], [asset], { cellAnchorFallback: 'page', events });
+  assert.equal(events.length, 0);
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const cells = Array.from(xml.getElementsByTagNameNS(W_NS, 'tc'));
+  assert.equal(cells[1].getElementsByTagNameNS(WP_NS, 'anchor').length, 1);
+  const anchor = cells[1].getElementsByTagNameNS(WP_NS, 'anchor')[0];
+  assert.equal(anchor.getAttribute('layoutInCell'), '1');
+});
+
+test('still refuses the fallback when the sample page has no stored page break', async () => {
+  const asset = imageAsset();
+  const events = [];
+  await assert.rejects(addImagesToDocx(await makeInputDocx(tableDocumentXml), [{
+    id: 'missing-cell-far-page', assetId: asset.id, pageIndex: 5, x: 0.6, y: 0.7, width: 0.2,
+    cellAnchor: { tableIndex: 3, rowIndex: 8, cellIndex: 2, offsetXEmu: 0, offsetYEmu: 0 },
+  }], [asset], { cellAnchorFallback: 'page', events }), /нет сохранённой разметки страницы 6/i);
 });
 
 test('inserts a page-relative anchor on a new paragraph after an in-paragraph page break', async () => {
