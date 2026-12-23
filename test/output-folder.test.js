@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, request as httpRequest } from 'node:http';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  cleanFolderPath,
+  createOutputFolder,
+  createOutputFolderApi,
+  isTrustedLocalRequest,
+  resolveOutputPath,
+  writeOutputFile,
+} from '../server/output-folder.js';
+
+async function sandbox(t) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'output-folder-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('creates a new result folder next to the source and never reuses an old one', async (t) => {
+  const root = await sandbox(t);
+  await mkdir(path.join(root, 'Архив'));
+  assert.equal((await createOutputFolder(root, 'Архив')).folder, path.join(root, 'Архив_доб'));
+  assert.equal((await createOutputFolder(`"${root}"`, 'Архив')).folder, path.join(root, 'Архив_доб (2)'));
+  // Вставили путь к самой исходной папке — результат рядом с ней, а не внутри.
+  assert.equal((await createOutputFolder(path.join(root, 'Архив'), 'Архив')).folder, path.join(root, 'Архив_доб (3)'));
+  assert.deepEqual(await readdir(path.join(root, 'Архив')), []);
+});
+
+test('explains a wrong folder path', async (t) => {
+  const root = await sandbox(t);
+  await assert.rejects(createOutputFolder('Документы', 'Архив'), /полный путь/);
+  await assert.rejects(createOutputFolder('', 'Архив'), /полный путь/);
+  await assert.rejects(createOutputFolder(path.join(root, 'нет'), 'Архив'), /Папка не найдена/);
+  assert.equal(cleanFolderPath('  "D:\\Проекты\\Документы"  '), 'D:\\Проекты\\Документы');
+});
+
+test('keeps every written file inside the result folder', () => {
+  const folder = path.resolve('/result');
+  assert.equal(resolveOutputPath(folder, '01-03/01-03-03/акт.pdf'), path.join(folder, '01-03', '01-03-03', 'акт.pdf'));
+  for (const unsafe of ['../акт.pdf', '01/../../акт.pdf', '..\\акт.pdf', '/etc/акт.pdf', 'C:\\акт.pdf', 'акт.pdf:скрытый.pdf', '', null]) {
+    assert.throws(() => resolveOutputPath(folder, unsafe), /относительный путь/, String(unsafe));
+  }
+  assert.throws(() => resolveOutputPath(folder, 'run.bat'), /только DOCX, PDF и CSV/);
+});
+
+test('retries a busy file and reports the system error code when it stays blocked', async (t) => {
+  const root = await sandbox(t);
+  const { writeFile } = await import('node:fs/promises');
+  const bytes = Buffer.from('готово');
+  let calls = 0;
+  const busyTwice = async (target, data) => {
+    calls += 1;
+    if (calls < 3) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    await writeFile(target, data);
+  };
+  const target = await writeOutputFile(root, '01/акт.pdf', bytes, { retryDelayMs: 1, write: busyTwice });
+  assert.equal(calls, 3);
+  assert.deepEqual(await readFile(target), bytes);
+
+  const blocked = async () => { throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN' }); };
+  await assert.rejects(writeOutputFile(root, 'б.pdf', bytes, { retryDelayMs: 1, write: blocked }), /код UNKNOWN/);
+  await assert.rejects(stat(path.join(root, 'б.pdf')), { code: 'ENOENT' });
+});
+
+test('trusts only the app page opened on this computer', () => {
+  const request = (remoteAddress, headers) => ({ socket: { remoteAddress }, headers });
+  const own = { host: 'localhost:5173', origin: 'http://localhost:5173' };
+  assert.equal(isTrustedLocalRequest(request('127.0.0.1', own)), true);
+  assert.equal(isTrustedLocalRequest(request('::1', { host: '[::1]:5173', origin: 'http://[::1]:5173' })), true);
+  assert.equal(isTrustedLocalRequest(request('192.168.1.7', own)), false, 'другой компьютер в сети');
+  assert.equal(isTrustedLocalRequest(request('127.0.0.1', { ...own, origin: 'https://evil.example' })), false, 'чужой сайт');
+  assert.equal(isTrustedLocalRequest(request('127.0.0.1', { ...own, origin: 'http://localhost:9999' })), false, 'другое локальное приложение');
+  assert.equal(isTrustedLocalRequest(request('127.0.0.1', { host: 'evil.example:5173', origin: 'http://evil.example:5173' })), false, 'подмена DNS');
+  assert.equal(isTrustedLocalRequest(request('127.0.0.1', { host: 'localhost:5173' })), false, 'без Origin');
+});
+
+test('writes files over HTTP and refuses foreign pages and unknown folders', async (t) => {
+  const root = await sandbox(t);
+  const api = createOutputFolderApi();
+  const server = createServer(async (request, response) => {
+    if (!(await api(request, response, new URL(request.url, 'http://localhost')))) response.end('next');
+  });
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  t.after(() => server.close());
+  const { port } = server.address();
+  const own = `http://127.0.0.1:${port}`;
+  const post = (url, headers, body) => new Promise((resolve, reject) => {
+    const request = httpRequest(`${own}${url}`, { method: 'POST', headers }, async (response) => {
+      let text = '';
+      for await (const chunk of response) text += chunk;
+      resolve({ status: response.statusCode, headers: response.headers, body: JSON.parse(text) });
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+
+  const input = JSON.stringify({ parent: root, source: 'Архив' });
+  assert.equal((await post('/api/output/open', { origin: 'https://evil.example' }, input)).status, 403);
+  assert.deepEqual(await readdir(root), [], 'чужая страница ничего не создала');
+
+  const opened = await post('/api/output/open', { origin: own }, input);
+  assert.equal(opened.status, 200);
+  assert.equal(opened.headers['access-control-allow-origin'], undefined);
+  const headers = { origin: own, 'x-output-token': opened.body.token };
+  const file = `/api/output/file?path=${encodeURIComponent('01-03/01-03-03/акт.pdf')}`;
+  assert.equal((await post(file, headers, 'PDF')).status, 200);
+  assert.equal(await readFile(path.join(root, 'Архив_доб', '01-03', '01-03-03', 'акт.pdf'), 'utf8'), 'PDF');
+
+  assert.equal((await post(file, { origin: own, 'x-output-token': 'нет'.length }, 'PDF')).status, 410);
+  assert.equal((await post(`/api/output/file?path=${encodeURIComponent('../акт.pdf')}`, headers, 'PDF')).status, 400);
+});

@@ -120,7 +120,7 @@ test('recognises the browser “state changed on disk” failure as retryable', 
   assert.doesNotMatch(busy, /state cached/, 'обманчивый текст браузера не показываем');
   const longPath = describeSaveError(Object.assign(new Error('not found'), { name: 'NotFoundError' }), SAVE_STAGE.swap);
   assert.match(longPath, /NotFoundError, шаг «создание временного файла»/);
-  assert.match(longPath, /не приняла временный файл браузера.*длинном пути/);
+  assert.match(longPath, /не дала браузеру создать.*«Путь к папке»/);
   assert.match(describeSaveError(stateChangedError(), SAVE_STAGE.create), /слишком длинный путь/);
   const locked = describeSaveError(Object.assign(new Error('locked'), { name: 'NoModificationAllowedError' }), SAVE_STAGE.swap);
   assert.match(locked, /файл занят/);

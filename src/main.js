@@ -8,6 +8,7 @@ import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } 
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
 import { buildRunLogCsv, RESCUED, runLogFileName, runStamp } from './report-log.js';
 import { createRescueArchive } from './rescue.js';
+import { openLocalFolder } from './local-folder.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -67,6 +68,9 @@ const elements = {
   privacyMessage: $('#privacyMessage'),
   directSaveOption: $('#directSaveOption'),
   directSaveNote: $('#directSaveNote'),
+  folderPathRow: $('#folderPathRow'),
+  folderPathInput: $('#folderPathInput'),
+  folderPathNote: $('#folderPathNote'),
   outputNote: $('#outputNote'),
   folderInput: $('#folderInput'),
   chooseFolderButton: $('#chooseFolderButton'),
@@ -196,21 +200,48 @@ function supportsDirectFolderSave() {
   return isLocalAppOrigin() && window.isSecureContext && typeof window.showDirectoryPicker === 'function';
 }
 
+const FOLDER_PATH_KEY = 'signature-tool:folder-path';
+
+function rememberFolderPath(value) {
+  try {
+    if (value) localStorage.setItem(FOLDER_PATH_KEY, value);
+    else localStorage.removeItem(FOLDER_PATH_KEY);
+  } catch {
+    // Хранилище может быть отключено: путь просто не запомнится.
+  }
+}
+
+function restoreFolderPath() {
+  try {
+    elements.folderPathInput.value = localStorage.getItem(FOLDER_PATH_KEY) || '';
+  } catch {
+    // То же самое: начинаем с пустого поля.
+  }
+}
+
 function updateDirectSaveOption() {
   const supported = supportsDirectFolderSave();
   elements.directSaveOption.disabled = !supported || state.processing;
   const siblingName = siblingOutputFolderName(state.rootName);
+  const pathGiven = Boolean(elements.folderPathInput.value.trim());
   elements.directSaveNote.textContent = supported
-    ? state.folderSelected
+    ? pathGiven ? 'Папка указана ниже — без большого ZIP' : state.folderSelected
       ? `Выберите папку, где лежит «${state.rootName}»; рядом появится «${siblingName}»`
       : 'После выбора исходной папки выберите её родительскую папку для соседней «…_доб»'
     : 'Доступно в Chrome/Edge при запуске на localhost';
   elements.directSaveOption.title = supported
     ? `Сначала выберите родительскую папку исходной «${state.rootName || 'папки'}». Результаты запишутся в соседнюю «${siblingName}» без большого ZIP.`
     : 'Запустите приложение локально на localhost в актуальном Chrome или Edge.';
-  elements.outputNote.textContent = elements.directSaveOption.checked
-    ? `Выберите родительскую папку исходной; создастся «${siblingName}», структура подпапок сохранится.`
-    : 'Результат — ZIP-архив. Оригиналы не перезаписываются.';
+  elements.folderPathRow.hidden = !supported || !elements.directSaveOption.checked;
+  elements.folderPathInput.disabled = state.processing;
+  elements.folderPathNote.textContent = pathGiven
+    ? `Файлы запишет само приложение, в этой папке появится «${siblingName}».`
+    : `Скопируйте из адресной строки Проводника путь к папке, где лежит ${state.folderSelected ? `«${state.rootName}»` : 'исходная'}. Если пусто, папку спросит браузер.`;
+  elements.outputNote.textContent = !elements.directSaveOption.checked
+    ? 'Результат — ZIP-архив. Оригиналы не перезаписываются.'
+    : pathGiven
+      ? `Создастся новая папка «${siblingName}», структура подпапок сохранится.`
+      : `Выберите родительскую папку исходной; создастся «${siblingName}», структура подпапок сохранится.`;
 }
 
 function showToast(message, kind = 'info') {
@@ -1579,7 +1610,7 @@ async function chooseOutputDirectory() {
       if (error.name !== 'NotFoundError') throw error;
       try {
         const handle = await parent.getDirectoryHandle(candidate, { create: true });
-        return { handle, name: candidate, parentName: parent.name };
+        return { name: candidate, save: (path, bytes, options) => writeFileToDirectory(handle, path, bytes, options) };
       } catch (createError) {
         if (!['TypeMismatchError', 'InvalidModificationError'].includes(createError.name)) throw createError;
         candidate = `${baseName} (${index})`;
@@ -1702,13 +1733,14 @@ async function processBatch() {
     state.processing = true;
     elements.processButton.disabled = true;
     try {
+      const folderPath = elements.folderPathInput.value.trim();
       // Keep this permission request directly in the button's user-activation flow.
-      outputDirectory = await chooseOutputDirectory();
+      outputDirectory = folderPath ? await openLocalFolder(folderPath, state.rootName) : await chooseOutputDirectory();
     } catch (error) {
       state.processing = false;
       updateProcessButton();
       if (error.name === 'AbortError') showToast('Выбор папки отменён. Файлы не обрабатывались.');
-      else showToast(`Не удалось выбрать папку: ${error.message || 'проверьте разрешение браузера.'}`, 'error');
+      else showToast(`Не удалось открыть папку: ${error.message || 'проверьте разрешение браузера.'}`, 'error');
       return;
     }
     state.processing = false;
@@ -1762,7 +1794,7 @@ async function processBatch() {
     }
     try {
       // Если подряд не записалось несколько файлов, повторы не помогают — не тратим на них время.
-      await writeFileToDirectory(outputDirectory.handle, name, bytes, failedSavesInRow >= 3 ? { attempts: 1 } : {});
+      await outputDirectory.save(name, bytes, failedSavesInRow >= 3 ? { attempts: 1 } : {});
       failedSavesInRow = 0;
       outputCount += 1;
       return '';
@@ -1891,7 +1923,7 @@ async function processBatch() {
       if (directSave) {
         logPath = reserveUniqueFilePath(usedOutputPaths, runLogFileName(new Date()), 'лог');
         try {
-          await writeFileToDirectory(outputDirectory.handle, logPath, csv);
+          await outputDirectory.save(logPath, csv);
         } catch {
           await rescue.add(logPath, csv);
           const message = 'таблица обработки (CSV) не записана в папку — будет в отдельном ZIP';
@@ -2094,8 +2126,8 @@ async function processBatch() {
       const rescueLost = rescue.pending;
       const rescueHint = !rescuedCount ? ''
         : rescueLost ? `В папку не записалось файлов: ${rescuedCount}, а ZIP с ними собрать не удалось — повторите обработку в другую папку.`
-          : `В папку не записалось файлов: ${rescuedCount}. Скачан архив с ними: «${rescueName}».`;
-      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped, rescueHint };
+          : `В папку не записалось файлов: ${rescuedCount}. Скачан архив с ними: «${rescueName}».${outputDirectory.fullPath ? '' : ' Чтобы записать прямо в папку, укажите её в поле «Путь к папке».'}`;
+      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.fullPath || outputDirectory?.name || null, stopped, rescueHint };
       elements.resultsTitle.textContent = stopped
         ? 'Остановлено — частичный результат сохранён'
         : outputCount === 0 ? (rescueLost ? 'Файлы не удалось сохранить' : 'Папка не приняла файлы — скачан архив')
@@ -2104,7 +2136,7 @@ async function processBatch() {
       elements.downloadAgainButton.hidden = !(rescuedCount && !rescueLost && rescue.parts === 1);
       updateProgress(completed, tasks, stopped
         ? `Остановлено. Уже сохранённые файлы находятся в «${outputDirectory.name}»`
-        : rescueHint || `Результаты сохранены в «${outputDirectory.name}»`);
+        : rescueHint || `Результаты сохранены в «${outputDirectory.fullPath || outputDirectory.name}»`);
       elements.runHint.textContent = stopped
         ? `Обработка остановлена. Уже сохранено файлов: ${outputCount}; проверьте список и папку «${outputDirectory.name}».`
         : errors || warnings
@@ -2288,6 +2320,10 @@ function attachEvents() {
     updateDirectSaveOption();
     updateProcessButton();
   });
+  elements.folderPathInput.addEventListener('input', () => {
+    rememberFolderPath(elements.folderPathInput.value.trim());
+    updateDirectSaveOption();
+  });
   elements.helpButton.addEventListener('click', () => elements.helpDialog.showModal());
   elements.helpDialog.addEventListener('click', (event) => {
     if (event.target === elements.helpDialog) elements.helpDialog.close();
@@ -2314,6 +2350,7 @@ attachEvents();
 renderAssets();
 renderFolderSummary();
 updatePrivacyNotice();
+restoreFolderPath();
 updateDirectSaveOption();
 updatePreviewControls();
 setPreviewSurface({ empty: true });

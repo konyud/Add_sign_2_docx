@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createOutputFolderApi } from './server/output-folder.js';
 import { MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
 import { defineConfig } from 'vite';
 
@@ -253,6 +254,7 @@ async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
 }
 
 function localOfficeApi() {
+  const handleOutputFolder = createOutputFolderApi();
   const handle = async (request, response, next) => {
     let url;
     try {
@@ -261,6 +263,8 @@ function localOfficeApi() {
       next();
       return;
     }
+
+    if (await handleOutputFolder(request, response, url)) return;
 
     if (url.pathname === '/api/capabilities' && request.method === 'GET') {
       const office = await findLibreOffice(url.searchParams.get('refresh') === '1');

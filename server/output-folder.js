@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { siblingOutputFolderName } from '../src/output.js';
+
+const MAX_FILE_BYTES = 500 * 1024 * 1024;
+const MAX_OPEN_FOLDERS = 20;
+const ALLOWED_EXTENSIONS = new Set(['.docx', '.pdf', '.csv']);
+const RETRYABLE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EIO', 'UNKNOWN']);
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const badRequest = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+
+/** Пояснение к отказу файловой системы; код ошибки сохраняем — по нему видна настоящая причина. */
+export function describeDiskError(error) {
+  const code = error?.code || 'без кода';
+  const reason = {
+    EACCES: 'Нет прав на запись в папку, либо её защищает антивирус или политика безопасности.',
+    EPERM: 'Нет прав на запись в папку, либо её защищает антивирус или политика безопасности.',
+    EBUSY: 'Файл занят другой программой: антивирусом, облачной синхронизацией или просмотрщиком.',
+    ENOENT: 'Папка недоступна или путь слишком длинный.',
+    ENAMETOOLONG: 'Слишком длинный путь или имя файла.',
+    ENOSPC: 'На диске закончилось место.',
+    EDQUOT: 'Исчерпана квота на диске.',
+    EROFS: 'Диск доступен только для чтения.',
+  }[code] || 'Диск или сетевая папка вернули ошибку.';
+  return `Не удалось записать файл на диск (код ${code}). ${reason}`;
+}
+
+/** «Копировать как путь» в Проводнике добавляет кавычки — убираем их и пробелы по краям. */
+export function cleanFolderPath(raw) {
+  return String(raw ?? '').trim().replace(/^["'«]+|["'»]+$/g, '').trim();
+}
+
+async function isDirectory(target) {
+  try {
+    return (await stat(target)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Создаёт новую папку «имя_доб» в указанной папке. Если указали саму исходную папку,
+ * результат ложится рядом с ней, а не внутрь.
+ */
+export async function createOutputFolder(rawPath, sourceName) {
+  const cleaned = cleanFolderPath(rawPath);
+  if (!cleaned || !path.isAbsolute(cleaned)) {
+    throw badRequest('Укажите полный путь к папке, например D:\\Проекты\\Документы.');
+  }
+  let parent = path.resolve(cleaned);
+  if (!(await isDirectory(parent))) {
+    throw badRequest(`Папка не найдена: ${parent}. Скопируйте путь из адресной строки Проводника.`);
+  }
+  const isSourceItself = sourceName && path.basename(parent).toLowerCase() === String(sourceName).toLowerCase()
+    && !(await isDirectory(path.join(parent, String(sourceName))));
+  if (isSourceItself) parent = path.dirname(parent);
+
+  const baseName = siblingOutputFolderName(sourceName);
+  for (let index = 1; index <= 1000; index += 1) {
+    const name = index === 1 ? baseName : `${baseName} (${index})`;
+    const folder = path.join(parent, name);
+    try {
+      await mkdir(folder);
+      return { name, folder };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw badRequest(describeDiskError(error), 422);
+    }
+  }
+  throw badRequest(`В папке уже слишком много результатов «${baseName}».`);
+}
+
+/** Относительный путь результата → путь внутри папки. Выход за её пределы невозможен. */
+export function resolveOutputPath(folder, relativePath) {
+  const parts = String(relativePath ?? '').split(/[\\/]/);
+  const unsafe = parts.some((part) => !part || part === '.' || part === '..' || /[<>:"|?*\u0000-\u001f]/.test(part));
+  if (unsafe) throw badRequest('Некорректный относительный путь результата.');
+  if (!ALLOWED_EXTENSIONS.has(path.extname(parts.at(-1)).toLowerCase())) {
+    throw badRequest('Можно сохранять только DOCX, PDF и CSV.');
+  }
+  return path.join(folder, ...parts);
+}
+
+export async function writeOutputFile(folder, relativePath, bytes, { attempts = 4, retryDelayMs = 300, write = writeFile } = {}) {
+  const target = resolveOutputPath(folder, relativePath);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await mkdir(path.dirname(target), { recursive: true });
+      await write(target, bytes);
+      const { size } = await stat(target);
+      if (size !== bytes.length) throw Object.assign(new Error('Размер файла на диске не совпадает.'), { code: 'EIO' });
+      return target;
+    } catch (error) {
+      if (attempt < attempts && RETRYABLE_CODES.has(error.code)) {
+        await wait(retryDelayMs * 3 ** (attempt - 1));
+        continue;
+      }
+      await rm(target, { force: true }).catch(() => {});
+      throw badRequest(describeDiskError(error), 422);
+    }
+  }
+}
+
+/**
+ * Запись на диск разрешена только странице самого приложения, открытой на этом же компьютере.
+ * Без проверки любой сайт, открытый в браузере, мог бы обратиться к локальному серверу.
+ */
+export function isTrustedLocalRequest(request) {
+  if (!LOOPBACK_ADDRESSES.has(request.socket?.remoteAddress)) return false;
+  const { host, origin } = request.headers;
+  if (!host || !origin) return false;
+  try {
+    const page = new URL(origin);
+    const hostname = page.hostname.replace(/^\[|\]$/g, '');
+    const local = ['localhost', '127.0.0.1', '::1'].includes(hostname) || hostname.endsWith('.localhost');
+    return local && page.host === host;
+  } catch {
+    return false;
+  }
+}
+
+async function readBody(request, maxBytes) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > maxBytes) throw badRequest('Файл слишком большой для записи.', 413);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function sendJson(response, status, body) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.end(JSON.stringify(body));
+}
+
+/** API записи результатов. Возвращает true, если запрос обработан. */
+export function createOutputFolderApi() {
+  const folders = new Map();
+  return async function handleOutputFolder(request, response, url) {
+    if (!url.pathname.startsWith('/api/output/')) return false;
+    try {
+      if (request.method !== 'POST') throw badRequest('Метод API не найден.', 404);
+      if (!isTrustedLocalRequest(request)) throw badRequest('Запись на диск доступна только при работе на этом же компьютере.', 403);
+
+      if (url.pathname === '/api/output/open') {
+        let input;
+        try {
+          input = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
+        } catch (error) {
+          throw error.statusCode ? error : badRequest('Некорректный запрос.');
+        }
+        const { name, folder } = await createOutputFolder(input?.parent, input?.source);
+        const token = randomUUID();
+        folders.set(token, folder);
+        if (folders.size > MAX_OPEN_FOLDERS) folders.delete(folders.keys().next().value);
+        sendJson(response, 200, { token, name, folder });
+        return true;
+      }
+
+      if (url.pathname === '/api/output/file') {
+        const folder = folders.get(request.headers['x-output-token']);
+        if (!folder) throw badRequest('Приложение было перезапущено — начните обработку заново.', 410);
+        const bytes = await readBody(request, MAX_FILE_BYTES);
+        const attempts = url.searchParams.get('attempts') === '1' ? 1 : 4;
+        await writeOutputFile(folder, url.searchParams.get('path'), bytes, { attempts });
+        sendJson(response, 200, { ok: true });
+        return true;
+      }
+      throw badRequest('Метод API не найден.', 404);
+    } catch (error) {
+      if (!response.destroyed) sendJson(response, error.statusCode || 500, { error: error.message || 'Не удалось записать файл.' });
+      return true;
+    }
+  };
+}
