@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { explainUnknownError, parseProbeOutput } from '../server/windows-error.js';
@@ -10,6 +10,7 @@ import {
   cleanFolderPath,
   createOutputFolder,
   createOutputFolderApi,
+  describeMissingFolder,
   isTrustedLocalRequest,
   listFolders,
   resolveOutputPath,
@@ -98,6 +99,39 @@ test('checks the result folder before processing and leaves nothing behind', asy
   const explain = async () => 'Ответ Windows: ошибка 362 — поставщик облачных файлов не запущен.';
   await assert.rejects(checkOutputFolder(bad, { retryDelayMs: 1, write, explain }), /код UNKNOWN, шаг «создание файла».*ошибка 362/);
   await assert.rejects(stat(bad), { code: 'ENOENT' });
+});
+
+test('waits for a disk that disappeared and says what is missing if it never returns', async (t) => {
+  const root = await sandbox(t);
+  const disk = path.join(root, 'диск');
+  const away = path.join(root, 'отключён');
+  const folder = path.join(disk, 'А_доб');
+  await mkdir(folder, { recursive: true });
+  const bytes = Buffer.from('готово');
+  let dropped = false;
+  const dropOnce = async (target, data) => {
+    if (!dropped) {
+      dropped = true;
+      await rename(disk, away);
+      setTimeout(() => { void rename(away, disk); }, 60);
+      throw Object.assign(new Error('no such file'), { code: 'ENOENT', syscall: 'open' });
+    }
+    await writeFile(target, data);
+  };
+  const quick = { retryDelayMs: 1, folderPollMs: 10, folderWaitMs: 2000 };
+  const target = await writeOutputFile(folder, '01-08/01-08-03/акт.pdf', bytes, { ...quick, write: dropOnce });
+  assert.deepEqual(await readFile(target), bytes);
+  assert.equal(await describeMissingFolder(folder), '');
+
+  const dropForever = async () => {
+    await rename(disk, away);
+    throw Object.assign(new Error('no such file'), { code: 'ENOENT', syscall: 'open' });
+  };
+  const explain = () => assert.fail('причина уже известна');
+  await assert.rejects(
+    writeOutputFile(folder, 'б.pdf', bytes, { ...quick, folderWaitMs: 30, write: dropForever, explain }),
+    (error) => error.message.includes('пропала во время работы') && error.message.includes(`только «${root}»`),
+  );
 });
 
 test('recovers the Windows error code that Node.js reports as UNKNOWN', async () => {

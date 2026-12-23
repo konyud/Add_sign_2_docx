@@ -1571,11 +1571,17 @@ function addResultLine(name, status, message = '') {
     const limit = category === 'success' ? 100 : 200;
     if (state.resultLinesShown[category] >= limit) {
       state.omittedResultLines[category] += 1;
-      return;
+      return null;
     }
     state.resultLinesShown[category] += 1;
   }
   const item = document.createElement('li');
+  fillResultLine(item, name, status, message);
+  elements.resultList.appendChild(item);
+  return item;
+}
+
+function fillResultLine(item, name, status, message) {
   item.className = status;
   const marker = document.createElement('span');
   marker.className = 'result-status';
@@ -1583,8 +1589,7 @@ function addResultLine(name, status, message = '') {
   const label = document.createElement('span');
   label.className = 'result-name';
   label.textContent = message ? `${name} — ${message}` : name;
-  item.append(marker, label);
-  elements.resultList.appendChild(item);
+  item.replaceChildren(marker, label);
 }
 
 function addOmittedResultSummary() {
@@ -1844,12 +1849,38 @@ async function processBatch() {
   const addRowNote = (row, note) => {
     if (row && !row.note.includes(note)) row.note = [row.note, note].filter(Boolean).join(' | ');
   };
+  const rescuedItems = new Map();
   const recordRescued = (name, row, column, reason) => {
     if (row) row[column] = RESCUED;
     addRowNote(row, reason);
     const message = `${column === 'pdf' ? 'PDF' : 'DOCX'} готов, но не записан в папку — будет в отдельном ZIP. ${reason}`;
-    report.push({ name, status: 'warning', message });
-    addResultLine(name, 'warning', message);
+    const entry = { name, status: 'warning', message };
+    report.push(entry);
+    rescuedItems.set(name, { entry, row, column, line: addResultLine(name, 'warning', message) });
+  };
+  /** Связь с папкой могла вернуться: перед сборкой ZIP ещё раз пробуем записать то, что не записалось. */
+  const retryRescued = async () => {
+    if (!rescue?.pending) return;
+    updateProgress(completed, tasks, `Повторно записываем в папку: ${rescue.pending}…`);
+    let failures = 0;
+    await rescue.retry(async (name, bytes) => {
+      if (failures >= 3) return false;
+      try {
+        await outputDirectory.save(name, bytes, failures ? { attempts: 1 } : {});
+      } catch {
+        failures += 1;
+        return false;
+      }
+      failures = 0;
+      outputCount += 1;
+      const { entry, row, column, line } = rescuedItems.get(name);
+      const message = `${column === 'pdf' ? 'PDF' : 'DOCX'} записан в папку при повторной попытке`;
+      Object.assign(entry, { status: 'success', message });
+      if (row) row[column] = 'создан';
+      addRowNote(row, 'записан при повторной попытке');
+      if (line) fillResultLine(line, name, 'success', message);
+      return true;
+    });
   };
   const finishTask = () => {
     completed += 1;
@@ -2141,6 +2172,7 @@ async function processBatch() {
     }
 
     let stopped = state.stopRequested;
+    await retryRescued();
     // Считаем до записи лога: сам лог — не результат обработки.
     const rescuedCount = rescue?.count || 0;
     if (directSave) await finishDirectSave();

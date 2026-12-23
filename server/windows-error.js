@@ -51,10 +51,11 @@ function runPowerShell(target, kind) {
 
 /**
  * Node.js называет UNKNOWN любую ошибку Windows, для которой у него нет имени, и сам код теряет.
+ * ENOENT тоже неоднозначен: его дают и обрыв связи, и защита папок.
  * Возвращает пояснение с настоящим кодом или '' — если узнать его не удалось.
  */
 export async function explainUnknownError(error, target, { platform = process.platform, run = runPowerShell } = {}) {
-  if (error?.code !== 'UNKNOWN' || platform !== 'win32') return '';
+  if (!['UNKNOWN', 'ENOENT'].includes(error?.code) || platform !== 'win32') return '';
   // Такие пути Windows PowerShell не открывает и вернул бы свою ошибку вместо настоящей.
   if (target.length >= 248) return `Длина пути — ${target.length} символов; возможно, папка не поддерживает такие длинные пути.`;
   const probe = parseProbeOutput(await run(target, error.syscall === 'mkdir' ? 'mkdir' : 'file'));

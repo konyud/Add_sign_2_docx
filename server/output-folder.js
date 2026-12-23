@@ -8,7 +8,13 @@ import { explainUnknownError } from './windows-error.js';
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
 const MAX_OPEN_FOLDERS = 20;
 const ALLOWED_EXTENSIONS = new Set(['.docx', '.pdf', '.csv']);
-const RETRYABLE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EIO', 'UNKNOWN']);
+// ENOENT здесь тоже временный: папки создаются перед записью, значит, пропал сам диск или сетевая папка.
+const RETRYABLE_CODES = new Set([
+  'EBUSY', 'EPERM', 'EACCES', 'EIO', 'UNKNOWN', 'ENOENT',
+  'ECONNRESET', 'ECONNABORTED', 'ENOTCONN', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT',
+]);
+const FOLDER_WAIT_MS = 30_000;
+const FOLDER_POLL_MS = 1000;
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -21,7 +27,7 @@ export function describeDiskError(error) {
     EACCES: 'Нет прав на запись в папку, либо её защищает антивирус или политика безопасности.',
     EPERM: 'Нет прав на запись в папку, либо её защищает антивирус или политика безопасности.',
     EBUSY: 'Файл занят другой программой: антивирусом, облачной синхронизацией или просмотрщиком.',
-    ENOENT: 'Папка недоступна или путь слишком длинный.',
+    ENOENT: 'Windows не нашла путь к папке.',
     ENAMETOOLONG: 'Слишком длинный путь или имя файла.',
     ENOSPC: 'На диске закончилось место.',
     EDQUOT: 'Исчерпана квота на диске.',
@@ -129,7 +135,32 @@ export function resolveOutputPath(folder, relativePath) {
   return path.join(folder, ...parts);
 }
 
-export async function writeOutputFile(folder, relativePath, bytes, { attempts = 4, retryDelayMs = 300, write = writeFile, explain = explainUnknownError } = {}) {
+/** Ждёт, пока снова откроется пропавшая папка: сетевой диск или флешка могли отключиться ненадолго. */
+async function waitForFolder(folder, waitMs, pollMs) {
+  const deadline = Date.now() + waitMs;
+  while (!(await isDirectory(folder))) {
+    if (Date.now() >= deadline) return false;
+    await wait(pollMs);
+  }
+  return true;
+}
+
+/** Если папка результата недоступна целиком, называет, что именно пропало. Иначе — ''. */
+export async function describeMissingFolder(folder) {
+  if (await isDirectory(folder)) return '';
+  const root = path.parse(folder).root;
+  if (!(await isDirectory(root))) {
+    return `Диск или сетевая папка «${root}» перестали отвечать. Проверьте подключение или выберите папку на диске этого компьютера.`;
+  }
+  let available = path.dirname(folder);
+  while (available !== root && !(await isDirectory(available))) available = path.dirname(available);
+  return `Папка результата «${folder}» пропала во время работы; сейчас доступна только «${available}». Возможно, её переместила другая программа или отключилось облачное хранилище.`;
+}
+
+export async function writeOutputFile(folder, relativePath, bytes, {
+  attempts = 4, retryDelayMs = 300, folderWaitMs = FOLDER_WAIT_MS, folderPollMs = FOLDER_POLL_MS,
+  write = writeFile, explain = explainUnknownError,
+} = {}) {
   const target = resolveOutputPath(folder, relativePath);
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -141,10 +172,12 @@ export async function writeOutputFile(folder, relativePath, bytes, { attempts = 
     } catch (error) {
       if (attempt < attempts && RETRYABLE_CODES.has(error.code)) {
         await wait(retryDelayMs * 3 ** (attempt - 1));
-        continue;
+        // Саму папку результата mkdir создаст заново, а вот её родитель должен быть на месте.
+        if (await waitForFolder(path.dirname(folder), folderWaitMs, folderPollMs)) continue;
       }
       await rm(target, { force: true }).catch(() => {});
-      const details = await explain(error, error.syscall === 'mkdir' ? path.dirname(target) : target);
+      const details = await describeMissingFolder(folder)
+        || await explain(error, error.syscall === 'mkdir' ? path.dirname(target) : target);
       throw badRequest([describeDiskError(error), details].filter(Boolean).join(' '), 422);
     }
   }
@@ -166,13 +199,12 @@ export async function checkOutputFolder(folder, options) {
   await rm(path.join(folder, PROBE_FOLDER), { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
 }
 
-/** Причину UNKNOWN выясняет отдельный процесс: для одной папки достаточно спросить её один раз. */
+/** Причину выясняет отдельный процесс: для одной папки и одного кода достаточно спросить один раз. */
 function explainOnce() {
-  let answer;
+  const answers = new Map();
   return (error, target) => {
-    if (error?.code !== 'UNKNOWN') return '';
-    answer ??= explainUnknownError(error, target);
-    return answer;
+    if (!answers.has(error?.code)) answers.set(error?.code, explainUnknownError(error, target));
+    return answers.get(error?.code);
   };
 }
 

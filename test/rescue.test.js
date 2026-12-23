@@ -61,3 +61,14 @@ test('keeps files queued when an archive could not be handed over', async () => 
   assert.equal(rescue.pending, 0);
   assert.deepEqual(await names(archives[0].blob), ['а.pdf']);
 });
+
+test('retries unsaved files and archives only those that still fail', async () => {
+  const archives = [];
+  const rescue = createRescueArchive({ name: 'Не записано', onArchive: (blob, filename) => archives.push({ blob, filename }) });
+  for (const name of ['а.pdf', 'б.pdf', 'в.pdf']) await rescue.add(name, new Uint8Array([1]));
+  await rescue.retry(async (name) => name !== 'б.pdf');
+  assert.equal(rescue.count, 1);
+  assert.equal(rescue.pending, 1);
+  await rescue.finish();
+  assert.deepEqual(await names(archives[0].blob), ['б.pdf']);
+});
