@@ -96,6 +96,12 @@ test('checks the result folder before processing and leaves nothing behind', asy
   await checkOutputFolder(good);
   assert.deepEqual(await readdir(good), []);
 
+  const sealed = path.join(root, 'В_доб');
+  await mkdir(sealed);
+  const findUnreadable = async ([file]) => new Map([[file.target, 'другая программа видит в нём не то']]);
+  await assert.rejects(checkOutputFolder(sealed, { findUnreadable }), /не откроются.*видит в нём не то/);
+  await assert.rejects(stat(sealed), { code: 'ENOENT' });
+
   const bad = path.join(root, 'Б_доб');
   await mkdir(bad);
   const write = async () => { throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN', syscall: 'open' }); };
@@ -187,10 +193,16 @@ test('finds files that were changed after they had been written', async (t) => {
   const hash = (text) => createHash('sha256').update(text).digest('hex');
   for (const name of ['а.pdf', 'б.pdf']) await writeFile(path.join(root, name), name);
   const fingerprints = new Map([['а.pdf', hash('а.pdf')], ['б.pdf', hash('другое')], ['в.pdf', hash('в.pdf')]]);
-  assert.deepEqual(await findChangedFiles(root, fingerprints), [
+  const damaged = [
     { path: 'б.pdf', reason: 'содержимое изменилось после записи' },
     { path: 'в.pdf', reason: 'не читается (код ENOENT)' },
-  ]);
+  ];
+  assert.deepEqual(await findChangedFiles(root, fingerprints, { findUnreadable: async () => null }), { checked: 3, changed: damaged, outside: false });
+  // Приложение видит «а.pdf» целым, а другая программа — нет.
+  const findUnreadable = async (files) => new Map(files.map((file) => [file.target, 'зашифрован']));
+  assert.deepEqual(await findChangedFiles(root, fingerprints, { findUnreadable }), {
+    checked: 3, changed: [...damaged, { path: 'а.pdf', reason: 'зашифрован' }], outside: true,
+  });
 });
 
 test('every way of writing stores the same bytes', async (t) => {
@@ -301,7 +313,7 @@ test('writes files over HTTP and refuses foreign pages and unknown folders', asy
   assert.equal((await post(file, headers, 'PDF')).status, 200);
   assert.equal(await readFile(path.join(root, 'Архив_доб', '01-03', '01-03-03', 'акт.pdf'), 'utf8'), 'PDF');
 
-  assert.deepEqual((await post('/api/output/verify', headers)).body, { checked: 1, changed: [] });
+  assert.deepEqual((await post('/api/output/verify', headers)).body, { checked: 1, changed: [], outside: false });
   assert.equal((await post(file, { origin: own, 'x-output-token': 'нет'.length }, 'PDF')).status, 410);
   assert.equal((await post(`/api/output/file?path=${encodeURIComponent('../акт.pdf')}`, headers, 'PDF')).status, 400);
 });

@@ -33,7 +33,7 @@ export async function openLocalFolder(parent, source) {
   return {
     name,
     fullPath: folder,
-    /** Перечитывает всё записанное: { checked, changed: [{ path, reason }] }. */
+    /** Перечитывает всё записанное: { checked, changed: [{ path, reason }], outside }. */
     verify: () => postToLocalApp('/api/output/verify', { headers: { 'x-output-token': token } }),
     save: async (path, bytes, { attempts } = {}) => {
       const query = new URLSearchParams({ path, ...(attempts === 1 && { attempts: '1' }) });

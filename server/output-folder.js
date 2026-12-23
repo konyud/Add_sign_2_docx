@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { siblingOutputFolderName } from '../src/output.js';
+import { findUnreadableOutside } from './outside-read.js';
 import { explainUnknownError } from './windows-error.js';
 import { verifyWritten, WRITE_METHODS } from './write-methods.js';
 
@@ -195,17 +196,23 @@ export async function writeOutputFile(folder, relativePath, bytes, {
   }
 }
 
+const fingerprint = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
 const PROBE_FOLDER = 'проверка записи';
 // Размер как у обычного PDF: крошечный файл принимают и диски, которые отказывают настоящим документам.
 const PROBE_BYTES = 2 * 1024 * 1024;
 
 /**
  * Пробная запись PDF во вложенную папку до начала обработки: если диск её не принимает, это
- * выясняется сразу, а не после конвертации всего пакета. При отказе созданная папка удаляется.
+ * выясняется сразу, а не после конвертации всего пакета. Файл должна прочитать и другая программа.
+ * При отказе созданная папка удаляется.
  */
-export async function checkOutputFolder(folder, options) {
+export async function checkOutputFolder(folder, { findUnreadable = findUnreadableOutside, ...options } = {}) {
   try {
-    await writeOutputFile(folder, `${PROBE_FOLDER}/проверка.pdf`, Buffer.concat([Buffer.from('%PDF-1.4\n'), randomBytes(PROBE_BYTES)]), options);
+    const bytes = Buffer.concat([Buffer.from('%PDF-1.4\n'), randomBytes(PROBE_BYTES)]);
+    const target = await writeOutputFile(folder, `${PROBE_FOLDER}/проверка.pdf`, bytes, options);
+    const problem = (await findUnreadable([{ target, hash: fingerprint(bytes) }]))?.get(target);
+    if (problem) throw badRequest(`Файлы из этой папки не откроются. Пробный файл записан, но ${problem}. Папка: ${folder}.`, 422);
   } catch (error) {
     await rm(folder, { recursive: true, force: true }).catch(() => {});
     throw error;
@@ -213,20 +220,27 @@ export async function checkOutputFolder(folder, options) {
   await rm(path.join(folder, PROBE_FOLDER), { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
 }
 
-const fingerprint = (bytes) => createHash('sha256').update(bytes).digest('hex');
-
-/** Перечитывает записанные файлы и возвращает те, что изменились или пропали после записи. */
-export async function findChangedFiles(folder, fingerprints) {
+/**
+ * Перечитывает записанные файлы сначала сама, затем отдельной программой Windows.
+ * Возвращает проблемные; outside — удалась ли проверка другой программой.
+ */
+export async function findChangedFiles(folder, fingerprints, { findUnreadable = findUnreadableOutside } = {}) {
   const changed = [];
+  const intact = [];
   for (const [relativePath, expected] of fingerprints) {
     try {
-      const saved = await readFile(resolveOutputPath(folder, relativePath));
-      if (fingerprint(saved) !== expected) changed.push({ path: relativePath, reason: 'содержимое изменилось после записи' });
+      const target = resolveOutputPath(folder, relativePath);
+      if (fingerprint(await readFile(target)) === expected) intact.push({ path: relativePath, target, hash: expected });
+      else changed.push({ path: relativePath, reason: 'содержимое изменилось после записи' });
     } catch (error) {
       changed.push({ path: relativePath, reason: `не читается (код ${error.code || 'без кода'})` });
     }
   }
-  return changed;
+  const problems = intact.length ? await findUnreadable(intact) : null;
+  for (const { path: relativePath, target } of intact) {
+    if (problems?.has(target)) changed.push({ path: relativePath, reason: problems.get(target) });
+  }
+  return { checked: fingerprints.size, changed, outside: Boolean(problems) };
 }
 
 /** Причину выясняет отдельный процесс: для одной папки и одного кода достаточно спросить один раз. */
@@ -311,8 +325,7 @@ export function createOutputFolderApi() {
         const output = folders.get(request.headers['x-output-token']);
         if (!output) throw badRequest('Приложение было перезапущено — начните обработку заново.', 410);
         if (url.pathname === '/api/output/verify') {
-          const changed = await findChangedFiles(output.folder, output.fingerprints);
-          sendJson(response, 200, { checked: output.fingerprints.size, changed });
+          sendJson(response, 200, await findChangedFiles(output.folder, output.fingerprints));
           return true;
         }
         const bytes = await readBody(request, MAX_FILE_BYTES);

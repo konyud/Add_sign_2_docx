@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { parseWindowsError, runPowerShell } from './powershell.js';
 import { withLocalCopy } from './write-methods.js';
 
 /**
@@ -56,27 +56,10 @@ export function parseProbeOutput(output) {
   if (outcome === 'OK') return { ok: true, drive };
   const match = outcome?.match(/^(-?\d+)\|([A-Za-z0-9+/=]*)$/);
   if (!match) return null;
-  const hresult = Number(match[1]) >>> 0;
-  return {
-    ok: false,
-    drive,
-    // 0x8007xxxx — обычный код ошибки Windows; прочие значения показываем целиком.
-    code: hresult >>> 16 === 0x8007 ? String(hresult & 0xffff) : `0x${hresult.toString(16).toUpperCase()}`,
-    message: Buffer.from(match[2], 'base64').toString('utf8').replace(/\s+/g, ' ').trim(),
-  };
+  return { ok: false, drive, ...parseWindowsError(match[1], match[2]) };
 }
 
-function runPowerShell(target, source) {
-  return new Promise((resolve) => {
-    execFile('powershell.exe', [
-      '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(PROBE_SCRIPT, 'utf16le').toString('base64'),
-    ], {
-      env: { ...process.env, SIGN_PROBE_PATH: target, SIGN_PROBE_SOURCE: source },
-      timeout: 30_000,
-      windowsHide: true,
-    }, (error, stdout) => resolve(error ? '' : stdout));
-  });
-}
+const probeWithPowerShell = (target, source) => runPowerShell(PROBE_SCRIPT, { SIGN_PROBE_PATH: target, SIGN_PROBE_SOURCE: source });
 
 /**
  * Node.js называет UNKNOWN любую ошибку Windows, для которой у него нет имени, и сам код теряет.
@@ -84,7 +67,7 @@ function runPowerShell(target, source) {
  * Проверка идёт на том же содержимом: маленький файл диск может принять, а настоящий — нет.
  * Возвращает пояснение с настоящим кодом или '' — если узнать его не удалось.
  */
-export async function explainUnknownError(error, target, bytes, { platform = process.platform, run = runPowerShell } = {}) {
+export async function explainUnknownError(error, target, bytes, { platform = process.platform, run = probeWithPowerShell } = {}) {
   if (!['UNKNOWN', 'ENOENT', 'EIO'].includes(error?.code) || platform !== 'win32') return '';
   // Такие пути Windows PowerShell не открывает и вернул бы свою ошибку вместо настоящей.
   if (target.length >= 248) return `Длина пути — ${target.length} символов; возможно, папка не поддерживает такие длинные пути. Путь: ${target}.`;

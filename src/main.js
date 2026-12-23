@@ -1888,14 +1888,17 @@ async function processBatch() {
     updateProgress(completed, tasks, 'Проверяем записанные файлы…');
     let name = 'Проверка файлов';
     try {
-      const { checked, changed } = await outputDirectory.verify();
+      const { checked, changed, outside } = await outputDirectory.verify();
       if (!changed.length) {
-        report.push({ name, status: 'success', message: `прочитано с диска ${checked}, все целы` });
-        addResultLine(name, 'success', `прочитано с диска ${checked}, все целы`);
+        const message = outside
+          ? `файлов ${checked}, все открываются и в приложении, и в другой программе Windows`
+          : `файлов ${checked}, приложение читает все; проверить их другой программой не удалось — откройте один PDF сами`;
+        report.push({ name, status: outside ? 'success' : 'warning', message });
+        addResultLine(name, outside ? 'success' : 'warning', message);
       }
       for (const { path, reason } of changed) {
         name = path;
-        const message = `Файл был записан верно, но теперь повреждён: ${reason}. Проверьте диск, антивирус и синхронизацию.`;
+        const message = `Файл записан, но открыть его не получится: ${reason}.`;
         report.push({ name, status: 'error', message });
         addResultLine(name, 'error', message);
       }
