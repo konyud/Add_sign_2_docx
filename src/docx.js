@@ -398,6 +398,13 @@ function getAssetContentType(extension) {
   return extension === 'png' ? 'image/png' : 'image/jpeg';
 }
 
+/** Код ошибки «выбранная ячейка не найдена в обрабатываемом файле» — стабильный машиночитаемый маркер. */
+export const CELL_NOT_FOUND = 'CELL_NOT_FOUND';
+
+export function isCellNotFoundError(error) {
+  return error?.code === CELL_NOT_FOUND;
+}
+
 function resolveCellAnchor(tables, cellAnchor) {
   const { tableIndex, rowIndex, cellIndex } = cellAnchor || {};
   const table = Number.isInteger(tableIndex) ? tables[tableIndex] : null;
@@ -409,7 +416,10 @@ function resolveCellAnchor(tables, cellAnchor) {
       Number.isInteger(rowIndex) ? `строка ${rowIndex + 1}` : '',
       Number.isInteger(cellIndex) ? `ячейка ${cellIndex + 1}` : '',
     ].filter(Boolean).join(', ');
-    throw new Error(`В документе не найдена ${location}. Проверьте, что в файлах одинаковая структура таблиц.`);
+    throw Object.assign(
+      new Error(`В документе не найдена ${location}. Проверьте, что в файлах одинаковая структура таблиц.`),
+      { code: CELL_NOT_FOUND },
+    );
   }
   return { table, row, cell };
 }
@@ -434,8 +444,11 @@ function insertAnchorAtParagraphStart(paragraph, run, wordNs) {
   paragraph.insertBefore(run, firstContent || null);
 }
 
-/** Insert floating images using either page-relative or selected-table-cell anchors. */
-export async function addImagesToDocx(input, placements, assetList) {
+/** Insert floating images using either page-relative or selected-table-cell anchors.
+ * options.cellAnchorFallback === 'page' allows the caller to keep processing a document
+ * when the selected table cell is missing: the image is then placed page-relative and
+ * a { type: 'cell-fallback', ... } event is appended to options.events (when provided). */
+export async function addImagesToDocx(input, placements, assetList, options = {}) {
   const zip = await JSZip.loadAsync(input);
   const documentEntry = zip.file('word/document.xml');
   if (!documentEntry) throw new Error('В файле отсутствует word/document.xml — это не поддерживаемый DOCX.');
@@ -485,11 +498,28 @@ export async function addImagesToDocx(input, placements, assetList) {
 
     let targetPage = null;
     let anchorParagraph = null;
-    const cellAnchor = placement.cellAnchor ? { ...placement.cellAnchor } : null;
+    let cellAnchor = placement.cellAnchor ? { ...placement.cellAnchor } : null;
     if (cellAnchor) {
-      const { cell } = resolveCellAnchor(analysis.tables, cellAnchor);
-      anchorParagraph = firstParagraphInCell(xml, cell, wordNs);
-    } else {
+      try {
+        const { cell } = resolveCellAnchor(analysis.tables, cellAnchor);
+        anchorParagraph = firstParagraphInCell(xml, cell, wordNs);
+      } catch (error) {
+        if (options.cellAnchorFallback !== 'page') throw error;
+        const fallbackPageNumber = Number.isInteger(placement.pageIndex) ? placement.pageIndex + 1 : 1;
+        if (Array.isArray(options.events)) {
+          options.events.push({
+            type: 'cell-fallback',
+            tableIndex: cellAnchor.tableIndex,
+            rowIndex: cellAnchor.rowIndex,
+            cellIndex: cellAnchor.cellIndex,
+            pageIndex: placement.pageIndex,
+            message: `${error.message} Изображение вставлено по расположению на странице ${fallbackPageNumber}.`,
+          });
+        }
+        cellAnchor = null;
+      }
+    }
+    if (!cellAnchor) {
       if (!Number.isInteger(placement.pageIndex) || placement.pageIndex < 0 || placement.pageIndex >= analysis.pages.length) {
         throw new Error(`В документе нет сохранённой разметки страницы ${placement.pageIndex + 1}. Положение не применено, чтобы не поставить изображение не на ту страницу.`);
       }
