@@ -387,6 +387,60 @@ function addParagraphAfter(xml, paragraph, body, wordNs) {
   return newParagraph;
 }
 
+/** Самая внешняя таблица, внутри которой лежит абзац, либо null. */
+function outermostTable(paragraph, body, wordNs) {
+  let table = null;
+  for (let node = paragraph.parentNode; node && node !== body; node = node.parentNode) {
+    if (node.namespaceURI === wordNs && node.localName === 'tbl') table = node;
+  }
+  return table;
+}
+
+function isInsideTextBox(paragraph, body, wordNs) {
+  for (let node = paragraph.parentNode; node && node !== body; node = node.parentNode) {
+    if (node.namespaceURI === wordNs && node.localName === 'txbxContent') return true;
+  }
+  return false;
+}
+
+/** Пустой абзац высотой 1 пт: держит якорь перед таблицей, практически не сдвигая вёрстку. */
+function createAnchorParagraph(xml, wordNs) {
+  const paragraph = xml.createElementNS(wordNs, 'w:p');
+  const properties = append(paragraph, xml.createElementNS(wordNs, 'w:pPr'));
+  const spacing = append(properties, xml.createElementNS(wordNs, 'w:spacing'));
+  for (const [name, value] of [['before', '0'], ['after', '0'], ['line', '20'], ['lineRule', 'exact']]) {
+    spacing.setAttributeNS(wordNs, `w:${name}`, value);
+  }
+  const runProperties = append(properties, xml.createElementNS(wordNs, 'w:rPr'));
+  append(runProperties, xml.createElementNS(wordNs, 'w:sz')).setAttributeNS(wordNs, 'w:val', '2');
+  return paragraph;
+}
+
+/**
+ * Абзац страницы, к которому можно привязать изображение координатами листа.
+ * Якорь внутри таблицы не годится: в режиме совместимости 15 (Word 2013+) layoutInCell="0"
+ * игнорируется, и «координаты страницы» отсчитываются от ячейки — подпись уезжает.
+ */
+function pageAnchorParagraph(xml, page, body, wordNs) {
+  const first = page.paragraphs[0]?.node || null;
+  if (!first) return null;
+  const table = outermostTable(first, body, wordNs);
+  if (!table && !isInsideTextBox(first, body, wordNs)) return first;
+
+  if (page.index === 0 && table) {
+    // Документ начинается с таблицы: абзац перед ней гарантированно на первой странице,
+    // а абзац после неё в файле без сохранённой разбивки мог бы оказаться уже на другой.
+    const anchor = createAnchorParagraph(xml, wordNs);
+    table.parentNode.insertBefore(anchor, table);
+    page.paragraphs.unshift({ node: anchor, index: -1 });
+    return anchor;
+  }
+  const outside = page.paragraphs.find(({ node }) => (
+    !outermostTable(node, body, wordNs) && !isInsideTextBox(node, body, wordNs)
+  ));
+  return outside?.node || first;
+}
+
 function getDrawingId(xml) {
   const existing = Array.from(xml.getElementsByTagNameNS(WP_NS, 'docPr'))
     .map((node) => Number(node.getAttribute('id')))
@@ -524,7 +578,7 @@ export async function addImagesToDocx(input, placements, assetList, options = {}
         throw new Error(`В документе нет сохранённой разметки страницы ${placement.pageIndex + 1}. Положение не применено, чтобы не поставить изображение не на ту страницу.`);
       }
       targetPage = analysis.pages[placement.pageIndex];
-      anchorParagraph = targetPage.paragraphs[0]?.node || null;
+      anchorParagraph = pageAnchorParagraph(xml, targetPage, body, wordNs);
       if (!anchorParagraph && targetPage.continuationFrom) {
         anchorParagraph = addParagraphAfter(xml, targetPage.continuationFrom, body, wordNs);
       }

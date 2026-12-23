@@ -244,3 +244,71 @@ test('refuses to guess a page when the document has no matching stored page brea
     /нет сохранённой разметки страницы 4/i,
   );
 });
+
+async function documentXmlOf(output) {
+  const zip = await JSZip.loadAsync(output);
+  return new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+}
+
+function anchorHosts(xml) {
+  return Array.from(xml.getElementsByTagNameNS(WP_NS, 'anchor')).map((anchor) => {
+    let paragraph = null;
+    let insideTable = false;
+    for (let node = anchor.parentNode; node; node = node.parentNode) {
+      if (!paragraph && node.localName === 'p') paragraph = node;
+      if (node.localName === 'tbl') insideTable = true;
+    }
+    return { anchor, paragraph, insideTable };
+  });
+}
+
+const headerTableXml = `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>
+  <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Шапка организации</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  <w:p><w:r><w:t>Текст после шапки</w:t></w:r></w:p>
+  <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+  <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Таблица второй страницы</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+  <w:p><w:r><w:t>Текст второй страницы</w:t></w:r></w:p>
+  <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+</w:body></w:document>`;
+
+test('keeps a page-relative image out of a table that starts the document', async () => {
+  const asset = imageAsset();
+  const place = (id, x) => ({ id, assetId: asset.id, pageIndex: 0, x, y: 0.7, width: 0.2 });
+  const xml = await documentXmlOf(await addImagesToDocx(await makeInputDocx(headerTableXml), [place('a', 0.1), place('b', 0.6)], [asset]));
+
+  const hosts = anchorHosts(xml);
+  assert.equal(hosts.length, 2);
+  assert.ok(hosts.every((host) => !host.insideTable), 'Word 2013+ отсчитал бы координаты листа от ячейки');
+  assert.equal(hosts[0].paragraph, hosts[1].paragraph, 'для всех изображений страницы хватает одного служебного абзаца');
+  const spacing = hosts[0].paragraph.getElementsByTagNameNS(W_NS, 'spacing')[0];
+  assert.equal(spacing.getAttributeNS(W_NS, 'line'), '20');
+  assert.equal(spacing.getAttributeNS(W_NS, 'lineRule'), 'exact');
+
+  const body = xml.getElementsByTagNameNS(W_NS, 'body')[0];
+  const blocks = Array.from(body.childNodes).filter((node) => node.nodeType === 1);
+  assert.equal(blocks[0], hosts[0].paragraph);
+  assert.equal(blocks[1].localName, 'tbl');
+});
+
+test('anchors to the text outside the table when a later page starts with a table', async () => {
+  const asset = imageAsset();
+  const xml = await documentXmlOf(await addImagesToDocx(await makeInputDocx(headerTableXml), [{
+    id: 'second-page', assetId: asset.id, pageIndex: 1, x: 0.5, y: 0.7, width: 0.2,
+  }], [asset]));
+
+  const [host] = anchorHosts(xml);
+  assert.equal(host.insideTable, false);
+  assert.match(host.paragraph.textContent, /Текст второй страницы/);
+});
+
+test('page fallback stays out of the tables of a differently structured document', async () => {
+  const asset = imageAsset();
+  const events = [];
+  const xml = await documentXmlOf(await addImagesToDocx(await makeInputDocx(headerTableXml), [{
+    id: 'missing-cell', assetId: asset.id, pageIndex: 0, x: 0.6, y: 0.7, width: 0.2,
+    cellAnchor: { tableIndex: 0, rowIndex: 4, cellIndex: 1, offsetXEmu: 0, offsetYEmu: 0 },
+  }], [asset], { cellAnchorFallback: 'page', events }));
+
+  assert.equal(events.length, 1);
+  assert.equal(anchorHosts(xml)[0].insideTable, false);
+});
