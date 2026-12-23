@@ -1,13 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from '../src/output.js';
+import {
+  describeSaveError,
+  isTransientSaveError,
+  reserveUniqueFilePath,
+  siblingOutputFolderName,
+  writeFileToDirectory,
+} from '../src/output.js';
 
+function stateChangedError() {
+  return Object.assign(
+    new Error('An operation that depends on state cached in an interface object was made but the state had changed since it was read from disk.'),
+    { name: 'InvalidStateError' },
+  );
+}
+
+/**
+ * Мок FileSystemDirectoryHandle. Настройки сбоев живут на уровне директории
+ * (failures: имя → сколько раз createWritable упадёт; swallow: имена, чья
+ * запись «проглатывается»), поэтому они переживают удаление пустой заглушки.
+ */
 function fakeDirectory() {
   const directories = new Map();
   const files = new Map();
+  const failures = new Map();
+  const swallow = new Set();
   return {
     directories,
     files,
+    failures,
+    swallow,
     async getDirectoryHandle(name, options = {}) {
       if (!directories.has(name)) {
         if (!options.create) throw Object.assign(new Error('Not found'), { name: 'NotFoundError' });
@@ -22,11 +44,20 @@ function fakeDirectory() {
       }
       const entry = files.get(name);
       return {
+        async getFile() {
+          return { size: entry.bytes ? entry.bytes.length : 0 };
+        },
         async createWritable() {
+          if ((failures.get(name) || 0) > 0) {
+            failures.set(name, failures.get(name) - 1);
+            throw stateChangedError();
+          }
           let pendingBytes;
           return {
             async write(bytes) {
-              pendingBytes = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+              pendingBytes = swallow.has(name)
+                ? null
+                : bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
             },
             async close() {
               entry.bytes = pendingBytes;
@@ -37,6 +68,9 @@ function fakeDirectory() {
           };
         },
       };
+    },
+    async removeEntry(name) {
+      files.delete(name);
     },
   };
 }
@@ -65,4 +99,50 @@ test('rejects absolute or parent-traversal paths when saving directly', async ()
   await assert.rejects(writeFileToDirectory(root, '../outside.docx', new Uint8Array()), /результата/i);
   await assert.rejects(writeFileToDirectory(root, 'C:\\outside.docx', new Uint8Array()), /результата/i);
   assert.equal(root.directories.size, 0);
+});
+
+test('recognises the browser “state changed on disk” failure as retryable', () => {
+  assert.equal(isTransientSaveError(stateChangedError()), true);
+  assert.equal(isTransientSaveError(new Error('обычная ошибка')), false);
+  assert.match(describeSaveError(stateChangedError()), /синхрониза|OneDrive/i);
+});
+
+test('retries a direct save when the file state changes on disk', async () => {
+  const root = fakeDirectory();
+  const bytes = new Uint8Array([10, 20, 30]);
+  root.failures.set('report.pdf', 1);
+  await writeFileToDirectory(root, 'report.pdf', bytes, { attempts: 3, retryDelayMs: 1 });
+  assert.deepEqual(root.files.get('report.pdf').bytes, bytes);
+});
+
+test('removes the empty placeholder and explains the failure when saves keep failing', async () => {
+  const root = fakeDirectory();
+  root.failures.set('slides.pdf', 99);
+  await assert.rejects(
+    writeFileToDirectory(root, 'slides.pdf', new Uint8Array([1, 2, 3]), { attempts: 2, retryDelayMs: 1 }),
+    /state cached in an interface object|синхрониза/i,
+  );
+  assert.equal(root.files.has('slides.pdf'), false, 'пустой файл-заглочка должен быть удалён');
+});
+
+test('keeps an existing non-empty file when a repeated save fails', async () => {
+  const root = fakeDirectory();
+  const original = new Uint8Array([5, 6, 7, 8]);
+  await writeFileToDirectory(root, 'letter.pdf', original, { attempts: 1 });
+  root.failures.set('letter.pdf', 99);
+  await assert.rejects(
+    writeFileToDirectory(root, 'letter.pdf', new Uint8Array([9]), { attempts: 2, retryDelayMs: 1 }),
+    /state cached in an interface object/i,
+  );
+  assert.deepEqual(root.files.get('letter.pdf').bytes, original, 'прежнее содержимое файла не должно пострадать');
+});
+
+test('reports an unfinished write when the saved size does not match', async () => {
+  const root = fakeDirectory();
+  root.swallow.add('broken.pdf');
+  await assert.rejects(
+    writeFileToDirectory(root, 'broken.pdf', new Uint8Array([1, 2, 3, 4, 5]), { attempts: 2, retryDelayMs: 1 }),
+    /записан не полностью/i,
+  );
+  assert.equal(root.files.has('broken.pdf'), false, 'пустой результат не должен остаться на диске');
 });
