@@ -153,7 +153,7 @@ function updatePrivacyNotice() {
   elements.privacyMessage.textContent = local ? 'Обработка локальная' : 'Удалённый сервер';
   elements.privacyBadge.title = local
     ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере; если PDF поддерживается, образец для PDF-предпросмотра и документы для экспорта передаются локальному API на этом же компьютере.'
-    : 'DOCX обрабатываются в браузере. Если на сервере есть LibreOffice, выбранный образец отправляется туда для PDF-предпросмотра; для экспорта туда же отправляются выбранные документы. Для локальной обработки запустите приложение на localhost.';
+    : 'DOCX обрабатываются и показываются в браузере. На удалённый сервер файлы отправляются только при явно включённом PDF-экспорте. Для полностью локальной PDF-конвертации запустите приложение на localhost.';
 }
 
 function supportsDirectFolderSave() {
@@ -295,7 +295,7 @@ async function loadCapabilities() {
     state.capabilities = { pdfExport: false, engine: null };
   }
   updatePdfOptions();
-  if (!previousPdfSupport && state.capabilities.pdfExport && state.sampleFile && state.previewMode === 'docx') {
+  if (!previousPdfSupport && state.capabilities.pdfExport && isLocalAppOrigin() && state.sampleFile && state.previewMode === 'docx') {
     void loadPreview(state.sampleFile);
   }
 }
@@ -914,7 +914,7 @@ async function loadPreview(file) {
     state.pageIndex = 0;
     elements.previewHost.hidden = false;
 
-    if (state.capabilities.pdfExport) {
+    if (state.capabilities.pdfExport && isLocalAppOrigin()) {
       try {
         const pdf = await convertToPdf(buffer, file.name);
         if (token !== state.renderToken) return;
