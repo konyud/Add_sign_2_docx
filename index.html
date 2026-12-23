@@ -135,8 +135,11 @@
                   <span class="toggle" aria-hidden="true"></span>
                 </label>
                 <div class="folder-path" id="folderPathRow" hidden>
-                  <label for="folderPathInput">Путь к папке <span>— если браузер не может в неё записать</span></label>
-                  <input type="text" id="folderPathInput" placeholder="D:\Проекты\Документы" autocomplete="off" spellcheck="false" />
+                  <label for="folderPathInput">Папка для результата</label>
+                  <div class="folder-path-line">
+                    <input type="text" id="folderPathInput" placeholder="D:\Проекты\Документы" autocomplete="off" spellcheck="false" />
+                    <button id="folderPathButton" type="button">Выбрать…</button>
+                  </div>
                   <small id="folderPathNote"></small>
                 </div>
                 <label class="option-row" id="cellFallbackRow">
@@ -286,9 +289,25 @@
           <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Размер можно изменить за уголок или ползунком.</li>
           <li><b>Соберите результат.</b> По умолчанию скачивается ZIP; прямое сохранение создаёт рядом с исходной папкой «имя_доб», сохраняя подпапки. Исходники не перезаписываются.</li>
         </ol>
-        <p class="dialog-note">Если в каком-то файле нет выбранной ячейки таблицы, включённая настройка «Ячейки нет — вставить по странице» разместит подпись по координатам страницы образца — такие файлы отмечаются в логе, а не пропускаются. Галочку «Копия Word с изображениями» можно снять (при включённом PDF для Word), чтобы получить только PDF. По завершении обработки рядом с результатами создаётся табличный лог CSV. Для прямого сохранения в диалоге укажите родительскую папку исходной: браузер не сообщает приложению исходный путь. Если браузер не может записать в папку (сетевой или облачный диск), вставьте её путь в поле «Путь к папке» — файлы запишет само приложение. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до 8 файлов за запуск LibreOffice. В Arena-превью DOCX остаются в браузере; выбранные файлы отправляются удалённому серверу только при включённом PDF-экспорте. Не включайте его для конфиденциальных документов в удалённом превью.</p>
+        <p class="dialog-note">Если в каком-то файле нет выбранной ячейки таблицы, включённая настройка «Ячейки нет — вставить по странице» разместит подпись по координатам страницы образца — такие файлы отмечаются в логе, а не пропускаются. Галочку «Копия Word с изображениями» можно снять (при включённом PDF для Word), чтобы получить только PDF. По завершении обработки рядом с результатами создаётся табличный лог CSV. Для прямого сохранения выберите папку, где лежит исходная: браузер не сообщает приложению исходный путь. Файлы записывает само приложение, а не браузер. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до 8 файлов за запуск LibreOffice. В Arena-превью DOCX остаются в браузере; выбранные файлы отправляются удалённому серверу только при включённом PDF-экспорте. Не включайте его для конфиденциальных документов в удалённом превью.</p>
         <button class="dialog-ok" value="close">Понятно</button>
       </form>
+    </dialog>
+
+    <dialog id="folderDialog" class="help-dialog folder-dialog" aria-labelledby="folderDialogTitle">
+      <div class="dialog-card">
+        <button id="folderDialogClose" class="dialog-close" type="button" aria-label="Закрыть">×</button>
+        <h2 id="folderDialogTitle">Папка для результата</h2>
+        <form id="folderDialogForm" class="folder-dialog-path">
+          <button id="folderDialogUp" type="button" aria-label="На уровень выше" title="На уровень выше">↑</button>
+          <input id="folderDialogPath" type="text" aria-label="Путь к папке" autocomplete="off" spellcheck="false" />
+          <button type="submit">Перейти</button>
+        </form>
+        <div id="folderDialogDrives" class="folder-dialog-drives" aria-label="Диски"></div>
+        <ul id="folderDialogList" class="folder-dialog-list"></ul>
+        <p id="folderDialogNote" class="dialog-note" aria-live="polite"></p>
+        <button id="folderDialogOk" class="dialog-ok" type="button">Выбрать эту папку</button>
+      </div>
     </dialog>
 
     <script type="module" src="/src/main.js"></script>

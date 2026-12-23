@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { siblingOutputFolderName } from '../src/output.js';
 
@@ -39,6 +40,48 @@ async function isDirectory(target) {
   } catch {
     return false;
   }
+}
+
+const DRIVE_CHECK_TIMEOUT_MS = 1500;
+
+const DRIVES_CACHE_MS = 60_000;
+let drivesCache = { expires: 0, drives: null };
+
+/** Диски Windows. Отключённый сетевой диск отвечает десятки секунд: ждём недолго и опрашиваем редко. */
+function listDrives() {
+  if (process.platform !== 'win32') return ['/'];
+  if (Date.now() > drivesCache.expires) drivesCache = { expires: Date.now() + DRIVES_CACHE_MS, drives: findDrives() };
+  return drivesCache.drives;
+}
+
+async function findDrives() {
+  const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map((letter) => `${letter}:\\`);
+  const present = await Promise.all(letters.map((drive) => Promise.race([
+    isDirectory(drive),
+    wait(DRIVE_CHECK_TIMEOUT_MS).then(() => false),
+  ])));
+  return letters.filter((_, index) => present[index]);
+}
+
+/** Вложенные папки для окна выбора. Без пути открывается домашняя папка пользователя. */
+export async function listFolders(rawPath) {
+  const cleaned = cleanFolderPath(rawPath) || os.homedir();
+  if (!path.isAbsolute(cleaned)) throw badRequest('Укажите полный путь к папке, например D:\\Проекты\\Документы.');
+  const current = path.resolve(cleaned);
+  let entries;
+  try {
+    entries = await readdir(current, { withFileTypes: true });
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw badRequest(`Папка не найдена: ${current}.`);
+    throw badRequest(`Не удалось открыть папку ${current} (код ${error.code || 'без кода'}).`, 422);
+  }
+  const visible = entries.filter((entry) => !/^[.$]/.test(entry.name) && entry.name !== 'System Volume Information');
+  const folders = (await Promise.all(visible.map(async (entry) => {
+    const isFolder = entry.isDirectory() || (entry.isSymbolicLink() && await isDirectory(path.join(current, entry.name)));
+    return isFolder ? { name: entry.name, path: path.join(current, entry.name) } : null;
+  }))).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true }));
+  const parent = path.dirname(current);
+  return { path: current, name: path.basename(current), parent: parent === current ? null : parent, folders, drives: await listDrives() };
 }
 
 /**
@@ -121,6 +164,15 @@ export function isTrustedLocalRequest(request) {
   }
 }
 
+async function readJson(request) {
+  const body = await readBody(request, 64 * 1024);
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    throw badRequest('Некорректный запрос.');
+  }
+}
+
 async function readBody(request, maxBytes) {
   const chunks = [];
   let size = 0;
@@ -146,13 +198,13 @@ export function createOutputFolderApi() {
       if (request.method !== 'POST') throw badRequest('Метод API не найден.', 404);
       if (!isTrustedLocalRequest(request)) throw badRequest('Запись на диск доступна только при работе на этом же компьютере.', 403);
 
+      if (url.pathname === '/api/output/browse') {
+        sendJson(response, 200, await listFolders((await readJson(request))?.path));
+        return true;
+      }
+
       if (url.pathname === '/api/output/open') {
-        let input;
-        try {
-          input = JSON.parse((await readBody(request, 64 * 1024)).toString('utf8'));
-        } catch (error) {
-          throw error.statusCode ? error : badRequest('Некорректный запрос.');
-        }
+        const input = await readJson(request);
         const { name, folder } = await createOutputFolder(input?.parent, input?.source);
         const token = randomUUID();
         folders.set(token, folder);

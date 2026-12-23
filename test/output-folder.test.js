@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -9,6 +9,7 @@ import {
   createOutputFolder,
   createOutputFolderApi,
   isTrustedLocalRequest,
+  listFolders,
   resolveOutputPath,
   writeOutputFile,
 } from '../server/output-folder.js';
@@ -27,6 +28,24 @@ test('creates a new result folder next to the source and never reuses an old one
   // Вставили путь к самой исходной папке — результат рядом с ней, а не внутри.
   assert.equal((await createOutputFolder(path.join(root, 'Архив'), 'Архив')).folder, path.join(root, 'Архив_доб (3)'));
   assert.deepEqual(await readdir(path.join(root, 'Архив')), []);
+});
+
+test('lists only folders for the result folder picker', async (t) => {
+  const root = await sandbox(t);
+  for (const name of ['Том 10', 'Том 2', '.git', '$RECYCLE.BIN']) await mkdir(path.join(root, name));
+  await writeFile(path.join(root, 'акт.docx'), 'x');
+  const listing = await listFolders(`"${root}"`);
+  assert.equal(listing.path, root);
+  assert.equal(listing.parent, path.dirname(root));
+  assert.deepEqual(listing.folders, [
+    { name: 'Том 2', path: path.join(root, 'Том 2') },
+    { name: 'Том 10', path: path.join(root, 'Том 10') },
+  ]);
+  assert.equal((await listFolders('')).path, os.homedir());
+  assert.equal((await listFolders(path.parse(root).root)).parent, null, 'выше корня диска не подняться');
+  await assert.rejects(listFolders('Документы'), /полный путь/);
+  await assert.rejects(listFolders(path.join(root, 'нет')), /Папка не найдена/);
+  await assert.rejects(listFolders(path.join(root, 'акт.docx')), /Папка не найдена/);
 });
 
 test('explains a wrong folder path', async (t) => {
@@ -48,7 +67,6 @@ test('keeps every written file inside the result folder', () => {
 
 test('retries a busy file and reports the system error code when it stays blocked', async (t) => {
   const root = await sandbox(t);
-  const { writeFile } = await import('node:fs/promises');
   const bytes = Buffer.from('готово');
   let calls = 0;
   const busyTwice = async (target, data) => {
@@ -100,6 +118,9 @@ test('writes files over HTTP and refuses foreign pages and unknown folders', asy
   const input = JSON.stringify({ parent: root, source: 'Архив' });
   assert.equal((await post('/api/output/open', { origin: 'https://evil.example' }, input)).status, 403);
   assert.deepEqual(await readdir(root), [], 'чужая страница ничего не создала');
+
+  assert.equal((await post('/api/output/browse', { origin: 'https://evil.example' }, JSON.stringify({ path: root }))).status, 403);
+  assert.equal((await post('/api/output/browse', { origin: own }, JSON.stringify({ path: root }))).body.path, root);
 
   const opened = await post('/api/output/open', { origin: own }, input);
   assert.equal(opened.status, 200);

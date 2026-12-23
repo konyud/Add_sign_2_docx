@@ -9,6 +9,7 @@ import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-ba
 import { buildRunLogCsv, RESCUED, runLogFileName, runStamp } from './report-log.js';
 import { createRescueArchive } from './rescue.js';
 import { openLocalFolder } from './local-folder.js';
+import { chooseLocalFolder } from './folder-dialog.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -70,6 +71,7 @@ const elements = {
   directSaveNote: $('#directSaveNote'),
   folderPathRow: $('#folderPathRow'),
   folderPathInput: $('#folderPathInput'),
+  folderPathButton: $('#folderPathButton'),
   folderPathNote: $('#folderPathNote'),
   outputNote: $('#outputNote'),
   folderInput: $('#folderInput'),
@@ -197,7 +199,7 @@ function updatePrivacyNotice() {
 }
 
 function supportsDirectFolderSave() {
-  return isLocalAppOrigin() && window.isSecureContext && typeof window.showDirectoryPicker === 'function';
+  return isLocalAppOrigin();
 }
 
 const FOLDER_PATH_KEY = 'signature-tool:folder-path';
@@ -211,12 +213,36 @@ function rememberFolderPath(value) {
   }
 }
 
-function restoreFolderPath() {
+function lastFolderPath() {
   try {
-    elements.folderPathInput.value = localStorage.getItem(FOLDER_PATH_KEY) || '';
+    return localStorage.getItem(FOLDER_PATH_KEY) || '';
   } catch {
-    // То же самое: начинаем с пустого поля.
+    return '';
   }
+}
+
+/** Окно выбора папки результата. Возвращает путь или '' при отмене. */
+async function pickFolderPath() {
+  const path = await chooseLocalFolder({ startPath: elements.folderPathInput.value.trim() || lastFolderPath(), sourceName: state.rootName });
+  if (path) {
+    elements.folderPathInput.value = path;
+    rememberFolderPath(path);
+    updateDirectSaveOption();
+  }
+  return path;
+}
+
+/** Папка, в которую пишет приложение; браузерная запись — только если у сервера нет API записи. */
+async function openResultDirectory() {
+  let path = elements.folderPathInput.value.trim();
+  try {
+    path ||= await pickFolderPath();
+  } catch (error) {
+    if (error.noApi && typeof window.showDirectoryPicker === 'function') return chooseOutputDirectory();
+    throw error;
+  }
+  if (!path) throw new DOMException('Выбор папки отменён.', 'AbortError');
+  return openLocalFolder(path, state.rootName);
 }
 
 function updateDirectSaveOption() {
@@ -228,15 +254,16 @@ function updateDirectSaveOption() {
     ? pathGiven ? 'Папка указана ниже — без большого ZIP' : state.folderSelected
       ? `Выберите папку, где лежит «${state.rootName}»; рядом появится «${siblingName}»`
       : 'После выбора исходной папки выберите её родительскую папку для соседней «…_доб»'
-    : 'Доступно в Chrome/Edge при запуске на localhost';
+    : 'Доступно при запуске на localhost';
   elements.directSaveOption.title = supported
     ? `Сначала выберите родительскую папку исходной «${state.rootName || 'папки'}». Результаты запишутся в соседнюю «${siblingName}» без большого ZIP.`
-    : 'Запустите приложение локально на localhost в актуальном Chrome или Edge.';
+    : 'Запустите приложение локально на localhost.';
   elements.folderPathRow.hidden = !supported || !elements.directSaveOption.checked;
   elements.folderPathInput.disabled = state.processing;
+  elements.folderPathButton.disabled = state.processing;
   elements.folderPathNote.textContent = pathGiven
     ? `Файлы запишет само приложение, в этой папке появится «${siblingName}».`
-    : `Скопируйте из адресной строки Проводника путь к папке, где лежит ${state.folderSelected ? `«${state.rootName}»` : 'исходная'}. Если пусто, папку спросит браузер.`;
+    : `Нужна папка, где лежит ${state.folderSelected ? `«${state.rootName}»` : 'исходная'}. Если не выбрать, приложение спросит её при запуске обработки.`;
   elements.outputNote.textContent = !elements.directSaveOption.checked
     ? 'Результат — ZIP-архив. Оригиналы не перезаписываются.'
     : pathGiven
@@ -1321,7 +1348,10 @@ function processSourceFolder(files) {
   });
   state.docxFiles = state.sourceFiles.filter((file) => extensionOf(file) === 'docx');
   state.powerPointFiles = state.sourceFiles.filter((file) => ['ppt', 'pptx'].includes(extensionOf(file)));
+  const previousRootName = state.rootName;
   state.rootName = files.find((file) => file.webkitRelativePath)?.webkitRelativePath.split('/')[0] || 'Выбранная папка';
+  // Папка результата выбиралась для другого набора: спросим заново, начав с того же места.
+  if (previousRootName && previousRootName !== state.rootName) elements.folderPathInput.value = '';
   state.placements = [];
   state.selectedPlacementId = null;
   state.cellSelectionMode = false;
@@ -1733,11 +1763,10 @@ async function processBatch() {
     state.processing = true;
     elements.processButton.disabled = true;
     try {
-      const folderPath = elements.folderPathInput.value.trim();
-      // Keep this permission request directly in the button's user-activation flow.
-      outputDirectory = folderPath ? await openLocalFolder(folderPath, state.rootName) : await chooseOutputDirectory();
+      outputDirectory = await openResultDirectory();
     } catch (error) {
       state.processing = false;
+      updateDirectSaveOption();
       updateProcessButton();
       if (error.name === 'AbortError') showToast('Выбор папки отменён. Файлы не обрабатывались.');
       else showToast(`Не удалось открыть папку: ${error.message || 'проверьте разрешение браузера.'}`, 'error');
@@ -2126,7 +2155,7 @@ async function processBatch() {
       const rescueLost = rescue.pending;
       const rescueHint = !rescuedCount ? ''
         : rescueLost ? `В папку не записалось файлов: ${rescuedCount}, а ZIP с ними собрать не удалось — повторите обработку в другую папку.`
-          : `В папку не записалось файлов: ${rescuedCount}. Скачан архив с ними: «${rescueName}».${outputDirectory.fullPath ? '' : ' Чтобы записать прямо в папку, укажите её в поле «Путь к папке».'}`;
+          : `В папку не записалось файлов: ${rescuedCount}. Скачан архив с ними: «${rescueName}».`;
       state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.fullPath || outputDirectory?.name || null, stopped, rescueHint };
       elements.resultsTitle.textContent = stopped
         ? 'Остановлено — частичный результат сохранён'
@@ -2324,12 +2353,15 @@ function attachEvents() {
     rememberFolderPath(elements.folderPathInput.value.trim());
     updateDirectSaveOption();
   });
+  elements.folderPathButton.addEventListener('click', () => {
+    pickFolderPath().catch((error) => showToast(error.message || 'Не удалось открыть список папок.', 'error'));
+  });
   elements.helpButton.addEventListener('click', () => elements.helpDialog.showModal());
   elements.helpDialog.addEventListener('click', (event) => {
     if (event.target === elements.helpDialog) elements.helpDialog.close();
   });
   document.addEventListener('keydown', (event) => {
-    if ((event.key === 'Delete' || event.key === 'Backspace') && state.selectedPlacementId && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+    if ((event.key === 'Delete' || event.key === 'Backspace') && state.selectedPlacementId && !document.querySelector('dialog[open]') && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
       event.preventDefault();
       removePlacement(state.selectedPlacementId);
     }
@@ -2350,7 +2382,6 @@ attachEvents();
 renderAssets();
 renderFolderSummary();
 updatePrivacyNotice();
-restoreFolderPath();
 updateDirectSaveOption();
 updatePreviewControls();
 setPreviewSurface({ empty: true });
