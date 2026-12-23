@@ -20,7 +20,7 @@
 
 ## Запуск в Windows — одним файлом
 
-1. [Скачайте ZIP текущей версии](https://github.com/konyud/Add_sign_2_docx/archive/refs/heads/arena/db51268a-add-sign-2-docx.zip) и распакуйте его.
+1. [Скачайте ZIP текущей версии](https://github.com/konyud/Add_sign_2_docx/archive/refs/heads/feature/cell-fallback-and-run-log.zip) и распакуйте его.
 2. Дважды щёлкните **`Start.bat`**. PowerShell не нужен.
 3. При первом запуске файл установит зависимости проекта и откроет приложение в браузере. Если Node.js 20+ не установлен, скрипт предложит установить Node.js LTS через `winget`; если `winget` отсутствует, откроет страницу установки Node.js.
 4. Оставьте чёрное окно открытым, пока работаете с приложением. Чтобы запустить его снова, достаточно ещё раз открыть `Start.bat`.
