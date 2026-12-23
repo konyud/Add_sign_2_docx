@@ -2,6 +2,7 @@ import { renderAsync } from 'docx-preview';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
+import { generateArchive } from './archive.js';
 import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension } from './docx.js';
 import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from './output.js';
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
@@ -1407,6 +1408,7 @@ function setProcessing(value) {
   elements.placementWidth.disabled = value;
   elements.deletePlacementButton.disabled = value;
   updatePreviewControls();
+  updateTableAnchorControls();
   updateProcessButton();
 }
 
@@ -1657,24 +1659,15 @@ function dateStamp() {
   return `${year}-${month}-${day}`;
 }
 
-function generateArchiveWithProgress(zip, onProgress) {
-  const stream = zip.generateInternalStream({
-    type: 'uint8array',
-    mimeType: 'application/zip',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 5 },
-  });
-  state.archiveStream = stream;
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    stream.on('data', (chunk) => chunks.push(chunk));
-    stream.on('progress', onProgress);
-    stream.on('error', reject);
-    stream.on('end', () => resolve(new Blob(chunks, { type: 'application/zip' })));
-    stream.resume();
-  }).finally(() => {
-    if (state.archiveStream === stream) state.archiveStream = null;
-  });
+async function generateArchiveWithProgress(zip, onProgress) {
+  try {
+    return await generateArchive(zip, {
+      onProgress,
+      onStream: (stream) => { state.archiveStream = stream; },
+    });
+  } finally {
+    state.archiveStream = null;
+  }
 }
 
 async function processBatch() {
