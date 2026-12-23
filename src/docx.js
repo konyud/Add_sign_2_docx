@@ -129,6 +129,46 @@ function addPage(pages, pageIndex) {
   return pages[pageIndex];
 }
 
+function wordAttribute(element, wordNs, name) {
+  return element?.getAttributeNS(wordNs, name) ?? element?.getAttribute(`w:${name}`) ?? element?.getAttribute(name);
+}
+
+function tableDescendants(root, wordNs, localName, skipNestedTables = true) {
+  const result = [];
+  const walk = (node) => {
+    for (const child of elementChildren(node)) {
+      if (child.namespaceURI === wordNs && child.localName === 'tbl' && skipNestedTables) continue;
+      if (child.namespaceURI === wordNs && child.localName === localName) {
+        result.push(child);
+        continue;
+      }
+      walk(child);
+    }
+  };
+  walk(root);
+  return result;
+}
+
+function tableStructures(body, wordNs) {
+  return Array.from(body.getElementsByTagNameNS(wordNs, 'tbl')).map((tableNode, tableIndex) => ({
+    tableIndex,
+    node: tableNode,
+    rows: tableDescendants(tableNode, wordNs, 'tr')
+      .map((rowNode, rowIndex) => {
+        const rowProperties = tableDescendants(rowNode, wordNs, 'trPr')[0] || directChild(rowNode, wordNs, 'trPr');
+        const gridBefore = Number(wordAttribute(directChild(rowProperties, wordNs, 'gridBefore'), wordNs, 'val') || 0);
+        const gridAfter = Number(wordAttribute(directChild(rowProperties, wordNs, 'gridAfter'), wordNs, 'val') || 0);
+        return {
+          rowIndex,
+          node: rowNode,
+          gridBefore: Number.isFinite(gridBefore) ? gridBefore : 0,
+          gridAfter: Number.isFinite(gridAfter) ? gridAfter : 0,
+          cells: tableDescendants(rowNode, wordNs, 'tc'),
+        };
+      }),
+  }));
+}
+
 /**
  * Build a best-effort map between Word's stored page-break markers and paragraphs.
  * The map intentionally does not invent auto-pagination: DOCX normally stores lastRenderedPageBreak
@@ -141,6 +181,7 @@ export function analyzeWordXml(documentXml) {
   if (!body) throw new Error('В DOCX не найден основной текст документа.');
 
   const paragraphs = Array.from(body.getElementsByTagNameNS(wordNs, 'p'));
+  const tables = tableStructures(body, wordNs);
   const sectionPerParagraph = getSectionForParagraphs(paragraphs, body, wordNs);
   const pages = [];
   let pageIndex = 0;
@@ -197,7 +238,7 @@ export function analyzeWordXml(documentXml) {
     }
   });
 
-  return { wordNs, body, paragraphs, sectionPerParagraph, pages: usablePages, pageCount: usablePages.length };
+  return { wordNs, body, paragraphs, tables, sectionPerParagraph, pages: usablePages, pageCount: usablePages.length };
 }
 
 function createElement(xml, namespace, prefix, localName) {
@@ -209,7 +250,7 @@ function append(parent, child) {
   return child;
 }
 
-function createAnchorRun(xml, { relationshipId, placement, asset, pageSize, drawingId, imageWidth }) {
+function createAnchorRun(xml, { relationshipId, placement, asset, pageSize, drawingId, imageWidth, cellAnchor = null }) {
   const wordNs = xml.documentElement.lookupNamespaceURI('w') || W_NS;
   const run = createElement(xml, wordNs, 'w', 'r');
   const drawing = append(run, createElement(xml, wordNs, 'w', 'drawing'));
@@ -222,14 +263,15 @@ function createAnchorRun(xml, { relationshipId, placement, asset, pageSize, draw
   anchor.setAttribute('relativeHeight', String(251658240 + drawingId));
   anchor.setAttribute('behindDoc', '0');
   anchor.setAttribute('locked', '0');
-  // Positions are page-relative; keeping this false prevents tables from constraining or shifting the image.
-  anchor.setAttribute('layoutInCell', '0');
+  // Anchoring the run in the selected cell and using paragraph-relative Y lets it follow table reflow.
+  anchor.setAttribute('layoutInCell', cellAnchor ? '1' : '0');
   anchor.setAttribute('allowOverlap', '1');
 
   const pageWidthEmu = pageSize.width * EMU_PER_TWIP;
   const pageHeightEmu = pageSize.height * EMU_PER_TWIP;
-  const x = Math.max(0, Math.round(placement.x * pageWidthEmu));
-  const y = Math.max(0, Math.round(placement.y * pageHeightEmu));
+  const cellOffset = (value) => Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0;
+  const x = cellAnchor ? cellOffset(cellAnchor.offsetXEmu) : Math.max(0, Math.round(placement.x * pageWidthEmu));
+  const y = cellAnchor ? cellOffset(cellAnchor.offsetYEmu) : Math.max(0, Math.round(placement.y * pageHeightEmu));
   const width = Math.max(1, Math.round(imageWidth ?? placement.width * pageWidthEmu));
   const height = Math.max(1, Math.round(width / asset.aspectRatio));
 
@@ -238,10 +280,10 @@ function createAnchorRun(xml, { relationshipId, placement, asset, pageSize, draw
   simplePos.setAttribute('y', '0');
 
   const posH = append(anchor, createElement(xml, WP_NS, 'wp', 'positionH'));
-  posH.setAttribute('relativeFrom', 'page');
+  posH.setAttribute('relativeFrom', cellAnchor ? 'character' : 'page');
   append(posH, createElement(xml, WP_NS, 'wp', 'posOffset')).textContent = String(x);
   const posV = append(anchor, createElement(xml, WP_NS, 'wp', 'positionV'));
-  posV.setAttribute('relativeFrom', 'page');
+  posV.setAttribute('relativeFrom', cellAnchor ? 'paragraph' : 'page');
   append(posV, createElement(xml, WP_NS, 'wp', 'posOffset')).textContent = String(y);
 
   const extent = append(anchor, createElement(xml, WP_NS, 'wp', 'extent'));
@@ -356,7 +398,43 @@ function getAssetContentType(extension) {
   return extension === 'png' ? 'image/png' : 'image/jpeg';
 }
 
-/** Insert floating images into a DOCX using page-relative DrawingML anchors. */
+function resolveCellAnchor(tables, cellAnchor) {
+  const { tableIndex, rowIndex, cellIndex } = cellAnchor || {};
+  const table = Number.isInteger(tableIndex) ? tables[tableIndex] : null;
+  const row = table && Number.isInteger(rowIndex) ? table.rows[rowIndex] : null;
+  const cell = row && Number.isInteger(cellIndex) ? row.cells[cellIndex] : null;
+  if (!cell) {
+    const location = [
+      Number.isInteger(tableIndex) ? `таблица ${tableIndex + 1}` : 'таблица',
+      Number.isInteger(rowIndex) ? `строка ${rowIndex + 1}` : '',
+      Number.isInteger(cellIndex) ? `ячейка ${cellIndex + 1}` : '',
+    ].filter(Boolean).join(', ');
+    throw new Error(`В документе не найдена ${location}. Проверьте, что в файлах одинаковая структура таблиц.`);
+  }
+  return { table, row, cell };
+}
+
+function firstParagraphInCell(xml, cell, wordNs) {
+  const paragraphs = Array.from(cell.getElementsByTagNameNS(wordNs, 'p'));
+  const existing = paragraphs.find((paragraph) => {
+    let parent = paragraph.parentNode;
+    while (parent && parent !== cell && !(parent.namespaceURI === wordNs && parent.localName === 'tc')) parent = parent.parentNode;
+    return parent === cell;
+  });
+  if (existing) return existing;
+  const paragraph = xml.createElementNS(wordNs, 'w:p');
+  const firstElement = elementChildren(cell)[0];
+  cell.insertBefore(paragraph, firstElement || null);
+  return paragraph;
+}
+
+function insertAnchorAtParagraphStart(paragraph, run, wordNs) {
+  const pPr = directChild(paragraph, wordNs, 'pPr');
+  const firstContent = elementChildren(paragraph).find((child) => child !== pPr);
+  paragraph.insertBefore(run, firstContent || null);
+}
+
+/** Insert floating images using either page-relative or selected-table-cell anchors. */
 export async function addImagesToDocx(input, placements, assetList) {
   const zip = await JSZip.loadAsync(input);
   const documentEntry = zip.file('word/document.xml');
@@ -404,26 +482,50 @@ export async function addImagesToDocx(input, placements, assetList) {
   for (const placement of normalizedPlacements) {
     const asset = assetById.get(placement.assetId);
     if (!asset) throw new Error(`Не найдено изображение «${placement.assetName || placement.assetId}».`);
-    if (!Number.isInteger(placement.pageIndex) || placement.pageIndex < 0 || placement.pageIndex >= analysis.pages.length) {
-      throw new Error(`В документе нет сохранённой разметки страницы ${placement.pageIndex + 1}. Положение не применено, чтобы не поставить изображение не на ту страницу.`);
-    }
 
-    const targetPage = analysis.pages[placement.pageIndex];
-    let anchorParagraph = targetPage.paragraphs[0]?.node || null;
-    if (!anchorParagraph && targetPage.continuationFrom) {
-      anchorParagraph = addParagraphAfter(xml, targetPage.continuationFrom, body, wordNs);
-    }
-    if (!anchorParagraph) {
-      const previousPage = analysis.pages[placement.pageIndex - 1];
-      const previousParagraph = previousPage?.paragraphs.at(-1)?.node || previousPage?.continuationFrom || null;
-      anchorParagraph = previousParagraph
-        ? addParagraphAfter(xml, previousParagraph, body, wordNs)
-        : addParagraphAfter(xml, null, body, wordNs);
+    let targetPage = null;
+    let anchorParagraph = null;
+    const cellAnchor = placement.cellAnchor ? { ...placement.cellAnchor } : null;
+    if (cellAnchor) {
+      const { cell } = resolveCellAnchor(analysis.tables, cellAnchor);
+      anchorParagraph = firstParagraphInCell(xml, cell, wordNs);
+    } else {
+      if (!Number.isInteger(placement.pageIndex) || placement.pageIndex < 0 || placement.pageIndex >= analysis.pages.length) {
+        throw new Error(`В документе нет сохранённой разметки страницы ${placement.pageIndex + 1}. Положение не применено, чтобы не поставить изображение не на ту страницу.`);
+      }
+      targetPage = analysis.pages[placement.pageIndex];
+      anchorParagraph = targetPage.paragraphs[0]?.node || null;
+      if (!anchorParagraph && targetPage.continuationFrom) {
+        anchorParagraph = addParagraphAfter(xml, targetPage.continuationFrom, body, wordNs);
+      }
+      if (!anchorParagraph) {
+        const previousPage = analysis.pages[placement.pageIndex - 1];
+        const previousParagraph = previousPage?.paragraphs.at(-1)?.node || previousPage?.continuationFrom || null;
+        anchorParagraph = previousParagraph
+          ? addParagraphAfter(xml, previousParagraph, body, wordNs)
+          : addParagraphAfter(xml, null, body, wordNs);
+      }
     }
 
     const relationshipId = await ensureAsset(asset);
-    const pageSize = targetPage.size || DEFAULT_PAGE;
+    const cellParagraphIndex = cellAnchor ? analysis.paragraphs.indexOf(anchorParagraph) : -1;
+    const cellSection = cellParagraphIndex >= 0 ? analysis.sectionPerParagraph[cellParagraphIndex] : null;
+    const pageSize = cellAnchor
+      ? pageSizeFromSection(cellSection, wordNs)
+      : targetPage.size || DEFAULT_PAGE;
     const pageWidthEmu = pageSize.width * EMU_PER_TWIP;
+    if (cellAnchor) {
+      const samplePageWidth = Number(cellAnchor.samplePageSize?.width) || pageSize.width;
+      const samplePageHeight = Number(cellAnchor.samplePageSize?.height) || pageSize.height;
+      const samplePageWidthEmu = samplePageWidth * EMU_PER_TWIP;
+      const samplePageHeightEmu = samplePageHeight * EMU_PER_TWIP;
+      if (Number.isFinite(Number(cellAnchor.paragraphLeftX))) {
+        cellAnchor.offsetXEmu = Math.round((placement.x - Number(cellAnchor.paragraphLeftX)) * samplePageWidthEmu);
+      }
+      if (Number.isFinite(Number(cellAnchor.paragraphTopY))) {
+        cellAnchor.offsetYEmu = Math.round((placement.y - Number(cellAnchor.paragraphTopY)) * samplePageHeightEmu);
+      }
+    }
     const imageWidth = Math.max(1, Math.round(Math.min(0.98, Math.max(0.02, placement.width)) * pageWidthEmu));
     const run = createAnchorRun(xml, {
       relationshipId,
@@ -436,8 +538,10 @@ export async function addImagesToDocx(input, placements, assetList) {
       pageSize,
       drawingId,
       imageWidth,
+      cellAnchor,
     });
-    anchorParagraph.appendChild(run);
+    if (cellAnchor) insertAnchorAtParagraphStart(anchorParagraph, run, wordNs);
+    else anchorParagraph.appendChild(run);
     drawingId += 1;
   }
 

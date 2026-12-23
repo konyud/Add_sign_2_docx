@@ -264,6 +264,9 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .docx-preview-mount .docx-wrapper { min-height: 100%; width: max-content; background: transparent !important; padding: 0 !important; padding-bottom: 0 !important; display: flex; align-items: flex-start; justify-content: center; }
 .docx-preview-mount .docx-wrapper > section.docx { margin: 0 !important; box-shadow: 0 9px 26px rgba(31, 50, 64, .14), 0 1px 3px rgba(31,50,64,.1); }
 .docx-preview-mount section.docx { color: #283543; }
+.docx-preview-mount.cell-anchor-mode .cell-anchor-target { outline: 1px dashed rgba(43, 142, 131, .68) !important; outline-offset: -2px; cursor: cell !important; }
+.docx-preview-mount.cell-anchor-mode .cell-anchor-target:hover { background-color: rgba(77, 167, 155, .12) !important; }
+.docx-preview-mount .cell-anchor-target.cell-anchor-selected { outline: 2px solid #318d83 !important; outline-offset: -2px; background-color: rgba(77, 167, 155, .13) !important; }
 .pdf-preview-mount { width: max-content; height: max-content; max-width: 100%; display: flex; justify-content: center; }
 .pdf-paper { position: relative; display: block; background: #fff; box-shadow: 0 9px 26px rgba(31, 50, 64, .14), 0 1px 3px rgba(31,50,64,.1); overflow: visible; }
 .pdf-paper canvas { display: block; }
@@ -286,6 +289,15 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .guidance-icon { display: grid; place-items: center; flex: 0 0 17px; width: 17px; height: 17px; color: #779c98; }
 .guidance-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .placement-tools { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.table-anchor-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.table-anchor-controls[hidden] { display: none; }
+.table-anchor-button, .clear-table-anchor-button { min-height: 27px; padding: 0 9px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
+.table-anchor-button:hover, .table-anchor-button[aria-pressed="true"] { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
+.clear-table-anchor-button { padding: 0 7px; color: #89959a; }
+.restore-pdf-preview-button { min-height: 27px; padding: 0 8px; border: 1px solid #e0e6e9; border-radius: 7px; background: #fff; color: #71838d; cursor: pointer; font-size: 8px; white-space: nowrap; }
+.restore-pdf-preview-button:hover { border-color: #c3d3d9; color: #526d7a; }
+.table-anchor-status { max-width: 125px; overflow: hidden; color: #69847e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.table-anchor-status[data-error="true"] { color: #ad6661; }
 .placement-selected-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #4a968d; }
 .selected-placement-label { color: #64837f; font-size: 9px; font-weight: 650; white-space: nowrap; }
 .width-control { display: flex; align-items: center; gap: 7px; margin-left: auto; color: #87969e; font-size: 8.5px; white-space: nowrap; }
@@ -354,6 +366,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
   .toolbar-divider { margin: 0 2px; }
   .canvas-area { padding: 15px 8px; }
   .workspace-footer { min-height: 48px; padding: 0 12px; }
+  .table-anchor-status { max-width: 85px; }
   .placement-count { display: none; }
 }
 

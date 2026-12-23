@@ -97,7 +97,7 @@
               </div>
               <button id="placeImageButton" class="insert-button" type="button" disabled>
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v13M3.5 10h13"/><rect x="2.2" y="2.2" width="15.6" height="15.6" rx="3.2"/></svg>
-                Вставить на страницу
+                <span id="placeImageButtonText">Вставить на страницу</span>
               </button>
             </section>
 
@@ -252,6 +252,12 @@
               <span class="selected-placement-label">Выбранное изображение</span>
               <label class="width-control" for="placementWidth"><span>Размер</span><input id="placementWidth" type="range" min="8" max="48" step="1" value="22" /><b id="placementWidthLabel">22%</b></label>
               <button id="deletePlacementButton" class="delete-placement-button" type="button"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3.5 5h11M7 5V3.5h4V5m-6.5 0 .6 9.4c0 .7.6 1.1 1.2 1.1h5.4c.7 0 1.2-.4 1.2-1.1l.6-9.4M7.5 8v4.4m3-4.4v4.4"/></svg>Удалить</button>
+            </div>
+            <div class="table-anchor-controls" id="tableAnchorControls" hidden>
+              <button id="tableAnchorButton" class="table-anchor-button" type="button">Выбрать ячейку</button>
+              <span class="table-anchor-status" id="tableAnchorStatus" hidden></span>
+              <button id="clearTableAnchorButton" class="clear-table-anchor-button" type="button" hidden>Сбросить</button>
+              <button id="restorePdfPreviewButton" class="restore-pdf-preview-button" type="button" hidden>Точный PDF</button>
             </div>
             <div class="placement-count" id="placementCount"><strong>0</strong> размещений</div>
           </div>

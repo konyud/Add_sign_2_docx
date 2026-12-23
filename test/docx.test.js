@@ -22,6 +22,17 @@ const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
 </w:body></w:document>`;
 
+const tableDocumentXml = `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>
+  <w:p><w:r><w:t>Текст перед таблицей</w:t></w:r></w:p>
+  <w:tbl><w:tblPr><w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders></w:tblPr>
+    <w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
+    <w:tr><w:tc><w:p><w:r><w:t>Ячейка 1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Ячейка 2</w:t></w:r></w:p></w:tc></w:tr>
+    <w:tr><w:tc><w:p><w:r><w:t>Ячейка 3</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Ячейка 4</w:t></w:r></w:p></w:tc></w:tr>
+  </w:tbl>
+  <w:p><w:r><w:t>Текст после таблицы</w:t></w:r></w:p>
+  <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+</w:body></w:document>`;
+
 async function makeInputDocx(xml = documentXml) {
   const zip = new JSZip();
   zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="${CT_NS}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
@@ -95,6 +106,54 @@ test('adds a floating page-relative image and the package relationships', async 
   const contentTypes = new DOMParser().parseFromString(await zip.file('[Content_Types].xml').async('string'), 'application/xml');
   const pngDefault = Array.from(contentTypes.getElementsByTagNameNS(CT_NS, 'Default')).find((node) => node.getAttribute('Extension') === 'png');
   assert.equal(pngDefault?.getAttribute('ContentType'), 'image/png');
+});
+
+test('anchors an image inside the selected table cell and uses paragraph-relative vertical offsets', async () => {
+  const source = await makeInputDocx(tableDocumentXml);
+  const analysis = analyzeWordXml(new DOMParser().parseFromString(tableDocumentXml, 'application/xml'));
+  assert.equal(analysis.tables.length, 1);
+  assert.equal(analysis.tables[0].rows.length, 2);
+  assert.equal(analysis.tables[0].rows[1].cells.length, 2);
+
+  const asset = imageAsset();
+  const output = await addImagesToDocx(source, [{
+    id: 'cell-placement',
+    assetId: asset.id,
+    pageIndex: 99,
+    x: 0.5,
+    y: 0.5,
+    width: 0.16,
+    cellAnchor: {
+      tableIndex: 0,
+      rowIndex: 1,
+      cellIndex: 0,
+      offsetXEmu: -12700,
+      offsetYEmu: 25400,
+      paragraphLeftX: 0.4,
+      paragraphTopY: 0.3,
+      samplePageSize: { width: 12240, height: 15840 },
+    },
+  }], [asset]);
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const cells = Array.from(xml.getElementsByTagNameNS(W_NS, 'tc'));
+  assert.equal(cells.length, 4);
+  assert.equal(cells[0].getElementsByTagNameNS(WP_NS, 'anchor').length, 0);
+  assert.equal(cells[2].getElementsByTagNameNS(WP_NS, 'anchor').length, 1);
+  const anchor = cells[2].getElementsByTagNameNS(WP_NS, 'anchor')[0];
+  assert.equal(anchor.getAttribute('layoutInCell'), '1');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getAttribute('relativeFrom'), 'character');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0].getAttribute('relativeFrom'), 'paragraph');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent, '777240');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0].getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent, '2011680');
+});
+
+test('reports a clear error when a target table cell is missing', async () => {
+  const asset = imageAsset();
+  await assert.rejects(addImagesToDocx(await makeInputDocx(tableDocumentXml), [{
+    id: 'missing-cell', assetId: asset.id, pageIndex: 0, x: 0, y: 0, width: 0.2,
+    cellAnchor: { tableIndex: 3, rowIndex: 8, cellIndex: 2, offsetXEmu: 0, offsetYEmu: 0 },
+  }], [asset]), /не найдена таблица 4, строка 9, ячейка 3/i);
 });
 
 test('inserts a page-relative anchor on a new paragraph after an in-paragraph page break', async () => {
