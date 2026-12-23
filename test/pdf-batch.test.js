@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from '../src/pdf-batch.js';
+import { isCompletePdf, chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from '../src/pdf-batch.js';
 
 function jobs(sizes) {
   return sizes.map((size, index) => ({ index, bytes: new Uint8Array(size) }));
@@ -22,4 +22,12 @@ test('uses a bounded default batch size for LibreOffice invocations', () => {
   assert.equal(MAX_PDF_BATCH_FILES, 8);
   assert.equal(MAX_PDF_BATCH_BYTES, 80 * 1024 * 1024);
   assert.equal(chunkPdfJobs(jobs(Array(18).fill(1))).map((batch) => batch.length).join(','), '8,8,2');
+});
+
+test('recognises a truncated or foreign file instead of a PDF', () => {
+  const pdf = Buffer.from(`%PDF-1.7\n${'x'.repeat(5000)}\n%%EOF\n`);
+  assert.equal(isCompletePdf(pdf), true);
+  assert.equal(isCompletePdf(pdf.subarray(0, 3000)), false);
+  assert.equal(isCompletePdf(Buffer.alloc(5000)), false);
+  assert.equal(isCompletePdf(null), false);
 });

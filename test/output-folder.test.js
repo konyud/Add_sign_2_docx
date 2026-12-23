@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { explainUnknownError, parseProbeOutput } from '../server/windows-error.js';
-import { WRITE_METHODS, writeInChunks } from '../server/write-methods.js';
+import { verifyWritten, WRITE_METHODS, writeInChunks } from '../server/write-methods.js';
 import {
   checkOutputFolder,
   cleanFolderPath,
   createOutputFolder,
   createOutputFolderApi,
   describeMissingFolder,
+  findChangedFiles,
   isTrustedLocalRequest,
   listFolders,
   resolveOutputPath,
@@ -158,6 +159,40 @@ test('switches to another way of writing and remembers the one that worked', asy
   );
 });
 
+test('does not accept a file that the disk stored damaged', async (t) => {
+  const root = await sandbox(t);
+  const target = path.join(root, 'а.pdf');
+  const bytes = Buffer.from('%PDF-1.7 содержимое');
+  await writeFile(target, bytes);
+  await verifyWritten(target, bytes);
+
+  // Размер верный, а вместо данных нули: прежняя проверка такое пропускала.
+  const zeros = Buffer.concat([bytes.subarray(0, 8), Buffer.alloc(bytes.length - 8)]);
+  await writeFile(target, zeros);
+  await assert.rejects(verifyWritten(target, bytes), (error) => error.code === 'EDAMAGED' && /первые 8, дальше одни нули/.test(error.details));
+
+  const damaging = async (file) => writeFile(file, zeros);
+  const good = async (file, data) => writeFile(file, data);
+  const saved = await writeOutputFile(root, 'б.pdf', bytes, { retryDelayMs: 1, methods: [damaging, good] });
+  assert.deepEqual(await readFile(saved), bytes);
+  await assert.rejects(
+    writeOutputFile(root, 'в.pdf', bytes, { retryDelayMs: 1, methods: [damaging], explain: async () => '' }),
+    /сохранил его повреждённым.*одни нули/,
+  );
+  await assert.rejects(stat(path.join(root, 'в.pdf')), { code: 'ENOENT' }, 'повреждённый файл не остаётся в папке');
+});
+
+test('finds files that were changed after they had been written', async (t) => {
+  const root = await sandbox(t);
+  const hash = (text) => createHash('sha256').update(text).digest('hex');
+  for (const name of ['а.pdf', 'б.pdf']) await writeFile(path.join(root, name), name);
+  const fingerprints = new Map([['а.pdf', hash('а.pdf')], ['б.pdf', hash('другое')], ['в.pdf', hash('в.pdf')]]);
+  assert.deepEqual(await findChangedFiles(root, fingerprints), [
+    { path: 'б.pdf', reason: 'содержимое изменилось после записи' },
+    { path: 'в.pdf', reason: 'не читается (код ENOENT)' },
+  ]);
+});
+
 test('every way of writing stores the same bytes', async (t) => {
   const root = await sandbox(t);
   const bytes = randomBytes(1_300_001);
@@ -266,6 +301,7 @@ test('writes files over HTTP and refuses foreign pages and unknown folders', asy
   assert.equal((await post(file, headers, 'PDF')).status, 200);
   assert.equal(await readFile(path.join(root, 'Архив_доб', '01-03', '01-03-03', 'акт.pdf'), 'utf8'), 'PDF');
 
+  assert.deepEqual((await post('/api/output/verify', headers)).body, { checked: 1, changed: [] });
   assert.equal((await post(file, { origin: own, 'x-output-token': 'нет'.length }, 'PDF')).status, 410);
   assert.equal((await post(`/api/output/file?path=${encodeURIComponent('../акт.pdf')}`, headers, 'PDF')).status, 400);
 });

@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -31,6 +31,36 @@ export async function writeInChunks(target, bytes, chunkSize, { openFile = open,
   } finally {
     await file.close();
   }
+}
+
+// Не каждый диск умеет сбрасывать данные по запросу, а только что записанный файл может держать антивирус.
+const FLUSH_OPTIONAL = new Set(['EINVAL', 'ENOTSUP', 'EISDIR', 'EPERM', 'EACCES', 'EBUSY']);
+
+/**
+ * Сбрасывает файл на диск, читает его обратно и сравнивает с исходными байтами. Одного размера мало:
+ * сбойный диск принимает данные без ошибки, а в файле остаются нули или чужие байты.
+ */
+export async function verifyWritten(target, bytes, { read = readFile } = {}) {
+  let file;
+  try {
+    file = await open(target, 'r+');
+    await file.sync();
+  } catch (error) {
+    if (!FLUSH_OPTIONAL.has(error.code)) throw error;
+  } finally {
+    await file?.close();
+  }
+  const saved = await read(target);
+  if (saved.equals(bytes)) return;
+  const same = Math.min(saved.length, bytes.length);
+  let offset = 0;
+  while (offset < same && saved[offset] === bytes[offset]) offset += 1;
+  const tail = saved.subarray(offset);
+  const what = !tail.length ? 'файл обрывается' : tail.every((byte) => byte === 0) ? 'дальше одни нули' : 'дальше другие данные';
+  throw Object.assign(new Error('Содержимое файла на диске не совпадает с записанным.'), {
+    code: 'EDAMAGED',
+    details: `Прочитано ${saved.length} из ${bytes.length} байт, верны первые ${offset}, ${what}.`,
+  });
 }
 
 /** Кладёт байты во временный файл на этом компьютере на время работы use(path). */

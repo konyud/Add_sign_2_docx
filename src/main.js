@@ -1882,6 +1882,29 @@ async function processBatch() {
       return true;
     });
   };
+  /** В конце перечитываем все файлы с диска: их могли испортить сам диск, антивирус или синхронизация. */
+  const verifySaved = async () => {
+    if (!outputDirectory?.verify || !outputCount) return;
+    updateProgress(completed, tasks, 'Проверяем записанные файлы…');
+    let name = 'Проверка файлов';
+    try {
+      const { checked, changed } = await outputDirectory.verify();
+      if (!changed.length) {
+        report.push({ name, status: 'success', message: `прочитано с диска ${checked}, все целы` });
+        addResultLine(name, 'success', `прочитано с диска ${checked}, все целы`);
+      }
+      for (const { path, reason } of changed) {
+        name = path;
+        const message = `Файл был записан верно, но теперь повреждён: ${reason}. Проверьте диск, антивирус и синхронизацию.`;
+        report.push({ name, status: 'error', message });
+        addResultLine(name, 'error', message);
+      }
+    } catch (error) {
+      const message = `не выполнена: ${error.message}`;
+      report.push({ name, status: 'warning', message });
+      addResultLine(name, 'warning', message);
+    }
+  };
   const finishTask = () => {
     completed += 1;
     updateProgress(completed, tasks, `Обработано ${completed} из ${tasks}`);
@@ -2173,6 +2196,7 @@ async function processBatch() {
 
     let stopped = state.stopRequested;
     await retryRescued();
+    await verifySaved();
     // Считаем до записи лога: сам лог — не результат обработки.
     const rescuedCount = rescue?.count || 0;
     if (directSave) await finishDirectSave();

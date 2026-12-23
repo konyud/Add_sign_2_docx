@@ -1,17 +1,17 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { siblingOutputFolderName } from '../src/output.js';
 import { explainUnknownError } from './windows-error.js';
-import { WRITE_METHODS } from './write-methods.js';
+import { verifyWritten, WRITE_METHODS } from './write-methods.js';
 
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
 const MAX_OPEN_FOLDERS = 20;
 const ALLOWED_EXTENSIONS = new Set(['.docx', '.pdf', '.csv']);
 // ENOENT здесь тоже временный: папки создаются перед записью, значит, пропал сам диск или сетевая папка.
 const RETRYABLE_CODES = new Set([
-  'EBUSY', 'EPERM', 'EACCES', 'EIO', 'UNKNOWN', 'ENOENT',
+  'EBUSY', 'EPERM', 'EACCES', 'EIO', 'UNKNOWN', 'ENOENT', 'EDAMAGED',
   'ECONNRESET', 'ECONNABORTED', 'ENOTCONN', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT',
 ]);
 const FOLDER_WAIT_MS = 30_000;
@@ -23,6 +23,9 @@ const badRequest = (message, statusCode = 400) => Object.assign(new Error(messag
 
 /** Пояснение к отказу файловой системы; код ошибки сохраняем — по нему видна настоящая причина. */
 export function describeDiskError(error) {
+  if (error?.code === 'EDAMAGED') {
+    return `Диск принял файл без ошибки, но сохранил его повреждённым. ${error.details} Проверьте диск или выберите папку на другом диске.`;
+  }
   const code = error?.code || 'без кода';
   const reason = {
     EACCES: 'Нет прав на запись в папку, либо её защищает антивирус или политика безопасности.',
@@ -35,7 +38,7 @@ export function describeDiskError(error) {
     EROFS: 'Диск доступен только для чтения.',
     UNKNOWN: 'Windows отказала в записи по причине, для которой у приложения нет названия.',
   }[code] || 'Диск или сетевая папка вернули ошибку.';
-  const step = { mkdir: 'создание папки', open: 'создание файла', write: 'запись данных', close: 'завершение записи', copyfile: 'копирование файла' }[error?.syscall];
+  const step = { mkdir: 'создание папки', open: 'создание файла', write: 'запись данных', close: 'завершение записи', copyfile: 'копирование файла', fsync: 'сохранение на диск', read: 'чтение для сверки' }[error?.syscall];
   return `Не удалось записать файл на диск (код ${code}${step ? `, шаг «${step}»` : ''}). ${reason}`;
 }
 
@@ -164,7 +167,7 @@ export async function describeMissingFolder(folder) {
  */
 export async function writeOutputFile(folder, relativePath, bytes, {
   attempts = 4, retryDelayMs = 300, folderWaitMs = FOLDER_WAIT_MS, folderPollMs = FOLDER_POLL_MS,
-  methods = WRITE_METHODS, memory = { method: 0 }, explain = explainUnknownError,
+  methods = WRITE_METHODS, verify = verifyWritten, memory = { method: 0 }, explain = explainUnknownError,
 } = {}) {
   const target = resolveOutputPath(folder, relativePath);
   const firstMethod = memory.method;
@@ -173,8 +176,7 @@ export async function writeOutputFile(folder, relativePath, bytes, {
     try {
       await mkdir(path.dirname(target), { recursive: true });
       await methods[method](target, bytes);
-      const { size } = await stat(target);
-      if (size !== bytes.length) throw Object.assign(new Error('Размер файла на диске не совпадает.'), { code: 'EIO' });
+      await verify(target, bytes);
       memory.method = method;
       return target;
     } catch (error) {
@@ -209,6 +211,22 @@ export async function checkOutputFolder(folder, options) {
     throw error;
   }
   await rm(path.join(folder, PROBE_FOLDER), { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+}
+
+const fingerprint = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+/** Перечитывает записанные файлы и возвращает те, что изменились или пропали после записи. */
+export async function findChangedFiles(folder, fingerprints) {
+  const changed = [];
+  for (const [relativePath, expected] of fingerprints) {
+    try {
+      const saved = await readFile(resolveOutputPath(folder, relativePath));
+      if (fingerprint(saved) !== expected) changed.push({ path: relativePath, reason: 'содержимое изменилось после записи' });
+    } catch (error) {
+      changed.push({ path: relativePath, reason: `не читается (код ${error.code || 'без кода'})` });
+    }
+  }
+  return changed;
 }
 
 /** Причину выясняет отдельный процесс: для одной папки и одного кода достаточно спросить один раз. */
@@ -283,18 +301,25 @@ export function createOutputFolderApi() {
         const options = { explain: explainOnce(), memory: { method: 0 } };
         await checkOutputFolder(folder, options);
         const token = randomUUID();
-        folders.set(token, { folder, options });
+        folders.set(token, { folder, options, fingerprints: new Map() });
         if (folders.size > MAX_OPEN_FOLDERS) folders.delete(folders.keys().next().value);
         sendJson(response, 200, { token, name, folder });
         return true;
       }
 
-      if (url.pathname === '/api/output/file') {
+      if (['/api/output/file', '/api/output/verify'].includes(url.pathname)) {
         const output = folders.get(request.headers['x-output-token']);
         if (!output) throw badRequest('Приложение было перезапущено — начните обработку заново.', 410);
+        if (url.pathname === '/api/output/verify') {
+          const changed = await findChangedFiles(output.folder, output.fingerprints);
+          sendJson(response, 200, { checked: output.fingerprints.size, changed });
+          return true;
+        }
         const bytes = await readBody(request, MAX_FILE_BYTES);
         const attempts = url.searchParams.get('attempts') === '1' ? 1 : 4;
-        await writeOutputFile(output.folder, url.searchParams.get('path'), bytes, { ...output.options, attempts });
+        const relativePath = url.searchParams.get('path');
+        await writeOutputFile(output.folder, relativePath, bytes, { ...output.options, attempts });
+        output.fingerprints.set(relativePath, fingerprint(bytes));
         sendJson(response, 200, { ok: true });
         return true;
       }

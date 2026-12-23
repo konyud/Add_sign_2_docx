@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createOutputFolderApi } from './server/output-folder.js';
-import { MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
+import { isCompletePdf, MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
 import { defineConfig } from 'vite';
 
 const isWindows = process.platform === 'win32';
@@ -179,7 +179,7 @@ async function convertBufferToPdf(buffer, filename, executable, { signal } = {})
       inputPath,
     ], 120000, { signal });
     const pdf = await readFile(outputPath).catch(() => null);
-    if (!pdf || pdf.length < 100) throw new Error('LibreOffice не создал PDF. Проверьте, что документ не повреждён и не защищён паролем.');
+    if (!isCompletePdf(pdf)) throw new Error('LibreOffice не создал PDF. Проверьте, что документ не повреждён и не защищён паролем.');
     return pdf;
   } finally {
     await rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -228,7 +228,7 @@ async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
     for (const input of staged) {
       let pdf = await readFile(input.outputPath).catch(() => null);
       let error = conversionError;
-      if ((!pdf || pdf.length < 100) && !signal?.aborted && !/превышено время ожидания/i.test(conversionError?.message || '')) {
+      if (!isCompletePdf(pdf) && !signal?.aborted && !/превышено время ожидания/i.test(conversionError?.message || '')) {
         try {
           pdf = await convertBufferToPdf(input.buffer, input.filename, executable, { signal });
           error = null;
@@ -237,7 +237,7 @@ async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
           error = retryError;
         }
       }
-      if (pdf && pdf.length >= 100) {
+      if (isCompletePdf(pdf)) {
         results.push({ id: input.id, pdf, error: null });
       } else {
         results.push({
