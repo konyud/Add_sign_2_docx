@@ -3,7 +3,8 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
 import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension } from './docx.js';
-import { reserveUniqueFilePath, writeFileToDirectory } from './output.js';
+import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from './output.js';
+import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -31,6 +32,20 @@ const state = {
   capabilities: { pdfExport: false, engine: null, hint: null },
   capabilitiesLoading: false,
   processing: false,
+  pauseRequested: false,
+  paused: false,
+  stopRequested: false,
+  resumeProcessing: null,
+  currentPdfController: null,
+  archiveStream: null,
+  timerInterval: null,
+  timerStartedAt: 0,
+  timerAccumulatedMs: 0,
+  timerRunning: false,
+  progressCompleted: 0,
+  progressTotal: 0,
+  progressMessage: '',
+  pausedProgressMessage: '',
   previewLoading: false,
   renderToken: 0,
   lastZipBlob: null,
@@ -114,6 +129,10 @@ const elements = {
   progressWrap: $('#progressWrap'),
   progressFill: $('#progressFill'),
   progressLabel: $('#progressLabel'),
+  elapsedTime: $('#elapsedTime'),
+  batchControls: $('#batchControls'),
+  pauseButton: $('#pauseButton'),
+  stopButton: $('#stopButton'),
   resultList: $('#resultList'),
   downloadAgainButton: $('#downloadAgainButton'),
   helpButton: $('#helpButton'),
@@ -166,14 +185,17 @@ function supportsDirectFolderSave() {
 function updateDirectSaveOption() {
   const supported = supportsDirectFolderSave();
   elements.directSaveOption.disabled = !supported || state.processing;
+  const siblingName = siblingOutputFolderName(state.rootName);
   elements.directSaveNote.textContent = supported
-    ? 'Для тысяч файлов: запись по одному, без ZIP в памяти'
+    ? state.folderSelected
+      ? `Выберите папку, где лежит «${state.rootName}»; рядом появится «${siblingName}»`
+      : 'После выбора исходной папки выберите её родительскую папку для соседней «…_доб»'
     : 'Доступно в Chrome/Edge при запуске на localhost';
   elements.directSaveOption.title = supported
-    ? 'Каждый результат записывается сразу в выбранную папку; большой ZIP не создаётся.'
+    ? `Сначала выберите родительскую папку исходной «${state.rootName || 'папки'}». Результаты запишутся в соседнюю «${siblingName}» без большого ZIP.`
     : 'Запустите приложение локально на localhost в актуальном Chrome или Edge.';
   elements.outputNote.textContent = elements.directSaveOption.checked
-    ? 'Будет создана папка результатов; исходники не перезаписываются.'
+    ? `Выберите родительскую папку исходной; создастся «${siblingName}», структура подпапок сохранится.`
     : 'Результат — ZIP-архив. Оригиналы не перезаписываются.';
 }
 
@@ -280,8 +302,8 @@ function updatePdfOptions() {
   elements.wordPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
   elements.powerPointPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
   elements.libreOfficeNotice.hidden = available;
-  elements.wordPdfNote.textContent = available ? 'Дополнительная копия в PDF' : 'PDF-экспорт недоступен';
-  elements.powerPointPdfNote.textContent = available ? 'Исходная презентация не меняется' : 'PDF-экспорт недоступен';
+  elements.wordPdfNote.textContent = available ? `PDF пакетами до ${MAX_PDF_BATCH_FILES} файлов за запуск LibreOffice` : 'PDF-экспорт недоступен';
+  elements.powerPointPdfNote.textContent = available ? `До ${MAX_PDF_BATCH_FILES} за запуск; оригинал не меняется` : 'PDF-экспорт недоступен';
   elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного DOCX' : 'Проверьте LibreOffice в среде запуска приложения';
   elements.powerPointPdfOption.title = available ? 'Создать PDF-копию исходной презентации' : 'Проверьте LibreOffice в среде запуска приложения';
   elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
@@ -345,6 +367,21 @@ function updateProcessButton() {
   elements.processButtonText.textContent = state.lastZipBlob ? 'Собрать результат ещё раз' : 'Обработать документы';
   elements.processButtonArrow.hidden = false;
   elements.processSpinner.hidden = true;
+
+  if (state.lastResult) {
+    if (state.lastResult.stopped) {
+      elements.runHint.textContent = `Обработка остановлена; сохранено файлов: ${state.lastResult.outputCount || 0}.`;
+    } else if (state.lastResult.errorMessage) {
+      elements.runHint.textContent = state.lastResult.errorMessage;
+    } else if (state.lastResult.outputCount > 0) {
+      elements.runHint.textContent = state.lastResult.directSave
+        ? `Результаты сохранены в «${state.lastResult.outputFolderName}»; оригиналы не изменялись.`
+        : `Архив «${state.lastZipName || 'результата'}» готов; оригиналы не изменялись.`;
+    } else {
+      elements.runHint.textContent = 'Не удалось создать результат. Проверьте сообщения выше.';
+    }
+    return;
+  }
 
   if (hasWordFiles && !state.assets.length) {
     elements.runHint.textContent = 'Добавьте PNG или JPG, затем перетащите изображение на образец.';
@@ -813,7 +850,7 @@ async function getWordAnalysis(file) {
   return { analysis: analyzeWordXml(xml), buffer };
 }
 
-async function convertToPdf(blobOrFile, filename) {
+async function convertToPdf(blobOrFile, filename, { signal } = {}) {
   const body = blobOrFile instanceof ArrayBuffer || blobOrFile instanceof Uint8Array
     ? blobOrFile
     : await blobOrFile.arrayBuffer();
@@ -821,6 +858,7 @@ async function convertToPdf(blobOrFile, filename) {
     method: 'POST',
     headers: { 'content-type': 'application/octet-stream' },
     body,
+    signal,
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
@@ -1045,8 +1083,73 @@ function processSourceFolder(files) {
   if (!state.sourceFiles.length) showToast('В папке не найдены DOCX, PPTX или PPT.', 'error');
 }
 
+function formatElapsedTime(milliseconds) {
+  const totalSeconds = Math.floor(Math.max(0, milliseconds) / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return hours
+    ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+    : `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function updateElapsedTime() {
+  const elapsed = state.timerAccumulatedMs + (state.timerRunning ? performance.now() - state.timerStartedAt : 0);
+  elements.elapsedTime.textContent = formatElapsedTime(elapsed);
+}
+
+function startElapsedTimer() {
+  clearInterval(state.timerInterval);
+  state.timerAccumulatedMs = 0;
+  state.timerStartedAt = performance.now();
+  state.timerRunning = true;
+  updateElapsedTime();
+  state.timerInterval = setInterval(updateElapsedTime, 1000);
+}
+
+function pauseElapsedTimer() {
+  if (!state.timerRunning) return;
+  state.timerAccumulatedMs += performance.now() - state.timerStartedAt;
+  state.timerRunning = false;
+  updateElapsedTime();
+}
+
+function resumeElapsedTimer() {
+  if (state.timerRunning) return;
+  state.timerStartedAt = performance.now();
+  state.timerRunning = true;
+  updateElapsedTime();
+}
+
+function finishElapsedTimer() {
+  pauseElapsedTimer();
+  clearInterval(state.timerInterval);
+  state.timerInterval = null;
+}
+
 function setProcessing(value) {
   state.processing = value;
+  if (value) {
+    state.pauseRequested = false;
+    state.paused = false;
+    state.stopRequested = false;
+    state.resumeProcessing = null;
+    state.pausedProgressMessage = '';
+    elements.pauseButton.textContent = 'Пауза';
+    elements.pauseButton.disabled = false;
+    elements.stopButton.disabled = false;
+    elements.batchControls.hidden = false;
+    startElapsedTimer();
+  } else {
+    finishElapsedTimer();
+    state.pauseRequested = false;
+    state.paused = false;
+    state.resumeProcessing = null;
+    state.pausedProgressMessage = '';
+    elements.batchControls.hidden = true;
+    elements.pauseButton.disabled = false;
+    elements.stopButton.disabled = false;
+  }
   elements.progressWrap.hidden = !value;
   elements.resultsPanel.hidden = !value && !state.lastResult;
   elements.chooseFolderButton.disabled = value;
@@ -1069,8 +1172,83 @@ function setProcessing(value) {
 
 function updateProgress(completed, total, label) {
   const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
+  state.progressCompleted = completed;
+  state.progressTotal = total;
+  state.progressMessage = label;
   elements.progressFill.style.width = `${percentage}%`;
   elements.progressLabel.textContent = label;
+}
+
+async function waitForProcessingResume() {
+  if (state.stopRequested) return false;
+  if (!state.pauseRequested) return true;
+  state.paused = true;
+  state.pausedProgressMessage ||= state.progressMessage;
+  pauseElapsedTimer();
+  elements.pauseButton.textContent = 'Продолжить';
+  updateProgress(state.progressCompleted, state.progressTotal, 'Пауза. Обработка приостановлена.');
+  while (state.pauseRequested && !state.stopRequested) {
+    await new Promise((resolve) => { state.resumeProcessing = resolve; });
+  }
+  state.resumeProcessing = null;
+  state.paused = false;
+  if (state.stopRequested) return false;
+  resumeElapsedTimer();
+  elements.pauseButton.textContent = 'Пауза';
+  updateProgress(state.progressCompleted, state.progressTotal, state.pausedProgressMessage || 'Продолжаем…');
+  state.pausedProgressMessage = '';
+  return true;
+}
+
+function toggleBatchPause() {
+  if (!state.processing || state.stopRequested) return;
+  if (state.paused) {
+    state.pauseRequested = false;
+    state.paused = false;
+    resumeElapsedTimer();
+    if (state.archiveStream) state.archiveStream.resume();
+    else state.resumeProcessing?.();
+    elements.pauseButton.textContent = 'Пауза';
+    updateProgress(state.progressCompleted, state.progressTotal, state.pausedProgressMessage || 'Продолжаем…');
+    state.pausedProgressMessage = '';
+    return;
+  }
+  if (state.pauseRequested) {
+    state.pauseRequested = false;
+    elements.pauseButton.textContent = 'Пауза';
+    updateProgress(state.progressCompleted, state.progressTotal, state.pausedProgressMessage || 'Пауза отменена.');
+    state.pausedProgressMessage = '';
+    return;
+  }
+  state.pauseRequested = true;
+  state.pausedProgressMessage = state.progressMessage;
+  if (state.archiveStream) {
+    state.paused = true;
+    pauseElapsedTimer();
+    state.archiveStream.pause();
+    elements.pauseButton.textContent = 'Продолжить';
+    updateProgress(state.progressCompleted, state.progressTotal, 'Пауза. Сборка архива приостановлена.');
+    return;
+  }
+  elements.pauseButton.textContent = 'Приостановка…';
+  updateProgress(state.progressCompleted, state.progressTotal, 'Пауза применится после текущего файла или PDF-пакета…');
+}
+
+function stopBatch() {
+  if (!state.processing || state.stopRequested) return;
+  state.stopRequested = true;
+  state.pauseRequested = false;
+  state.currentPdfController?.abort();
+  if (state.archiveStream && state.paused) {
+    state.paused = false;
+    resumeElapsedTimer();
+    state.archiveStream.resume();
+  }
+  state.resumeProcessing?.();
+  state.resumeProcessing = null;
+  elements.pauseButton.disabled = true;
+  elements.stopButton.disabled = true;
+  updateProgress(state.progressCompleted, state.progressTotal, 'Останавливаемся после текущей операции…');
 }
 
 function addResultLine(name, status, message = '') {
@@ -1137,33 +1315,86 @@ function uniqueArchivePath(zip, requestedPath, label = 'копия') {
   return uniqueNamedPath(requestedPath, label, (candidate) => Boolean(zip.file(candidate)));
 }
 
-function timestampedResultFolderName() {
-  const now = new Date();
-  const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map((part) => String(part).padStart(2, '0')).join('');
-  return `Результат-${dateStamp()}-${time}`;
-}
-
 async function chooseOutputDirectory() {
   const parent = await window.showDirectoryPicker({ mode: 'readwrite' });
-  const baseName = timestampedResultFolderName();
+  const baseName = siblingOutputFolderName(state.rootName);
   let candidate = baseName;
-  let index = 1;
+  let index = 2;
   while (true) {
     try {
       await parent.getDirectoryHandle(candidate);
+      candidate = `${baseName} (${index})`;
       index += 1;
-      candidate = `${baseName}-${index}`;
     } catch (error) {
+      if (error.name === 'TypeMismatchError') {
+        candidate = `${baseName} (${index})`;
+        index += 1;
+        continue;
+      }
       if (error.name !== 'NotFoundError') throw error;
-      const handle = await parent.getDirectoryHandle(candidate, { create: true });
-      return { handle, name: candidate };
+      try {
+        const handle = await parent.getDirectoryHandle(candidate, { create: true });
+        return { handle, name: candidate, parentName: parent.name };
+      } catch (createError) {
+        if (!['TypeMismatchError', 'InvalidModificationError'].includes(createError.name)) throw createError;
+        candidate = `${baseName} (${index})`;
+        index += 1;
+      }
     }
   }
 }
 
 async function convertFileToPdfBytes(input, name) {
-  const pdfBlob = await convertToPdf(input, name);
-  return new Uint8Array(await pdfBlob.arrayBuffer());
+  const controller = new AbortController();
+  state.currentPdfController = controller;
+  try {
+    const pdfBlob = await convertToPdf(input, name, { signal: controller.signal });
+    return new Uint8Array(await pdfBlob.arrayBuffer());
+  } finally {
+    if (state.currentPdfController === controller) state.currentPdfController = null;
+  }
+}
+
+async function convertFilesToPdfBatch(jobs) {
+  const controller = new AbortController();
+  state.currentPdfController = controller;
+  const requestZip = new JSZip();
+  const ids = jobs.map((job, index) => String(index).padStart(4, '0'));
+  try {
+    jobs.forEach((job, index) => {
+      const extension = extensionOf(job.file);
+      requestZip.file(`${ids[index]}.${extension}`, job.bytes, { compression: 'STORE' });
+    });
+    const requestBody = await requestZip.generateAsync({ type: 'uint8array', compression: 'STORE' });
+    const response = await fetch('/api/convert-to-pdf-batch', {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: requestBody,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || `Не удалось создать PDF-пакет (${response.status}).`);
+    }
+    const resultZip = await JSZip.loadAsync(await response.arrayBuffer());
+    const manifestFile = resultZip.file('manifest.json');
+    if (!manifestFile) throw new Error('Сервер не вернул отчёт PDF-пакета.');
+    const manifest = JSON.parse(await manifestFile.async('string'));
+    const results = [];
+    for (let index = 0; index < jobs.length; index += 1) {
+      const id = ids[index];
+      const record = manifest.files?.[id];
+      const pdfFile = resultZip.file(`${id}.pdf`);
+      if (record?.ok && pdfFile) {
+        results.push({ job: jobs[index], bytes: await pdfFile.async('uint8array'), error: null });
+      } else {
+        results.push({ job: jobs[index], bytes: null, error: record?.error || 'LibreOffice не создал PDF для этого файла.' });
+      }
+    }
+    return results;
+  } finally {
+    if (state.currentPdfController === controller) state.currentPdfController = null;
+  }
 }
 
 function triggerDownload(blob, filename) {
@@ -1184,6 +1415,26 @@ function dateStamp() {
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
+}
+
+function generateArchiveWithProgress(zip, onProgress) {
+  const stream = zip.generateInternalStream({
+    type: 'uint8array',
+    mimeType: 'application/zip',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 5 },
+  });
+  state.archiveStream = stream;
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('progress', onProgress);
+    stream.on('error', reject);
+    stream.on('end', () => resolve(new Blob(chunks, { type: 'application/zip' })));
+    stream.resume();
+  }).finally(() => {
+    if (state.archiveStream === stream) state.archiveStream = null;
+  });
 }
 
 async function processBatch() {
@@ -1229,6 +1480,13 @@ async function processBatch() {
   const usedOutputPaths = new Set();
   const report = [];
   let outputCount = 0;
+  const tasks = wordFiles.length + (doPowerPointPdf ? powerPointFiles.length : 0);
+  let completed = 0;
+  const pendingWordPdfs = [];
+  const pendingPowerPointPdfs = [];
+  const pendingSize = (jobs) => jobs.reduce((total, job) => total + job.bytes.byteLength, 0);
+  const shouldFlush = (jobs) => jobs.length >= MAX_PDF_BATCH_FILES || pendingSize(jobs) >= MAX_PDF_BATCH_BYTES;
+  const shouldFlushBefore = (jobs, nextBytes) => jobs.length >= MAX_PDF_BATCH_FILES || pendingSize(jobs) + nextBytes > MAX_PDF_BATCH_BYTES;
   const reservePath = (requestedPath, label = 'копия') => directSave
     ? reserveUniqueFilePath(usedOutputPaths, requestedPath, label)
     : uniqueArchivePath(zip, requestedPath, label);
@@ -1237,9 +1495,91 @@ async function processBatch() {
     else zip.file(name, bytes);
     outputCount += 1;
   };
+  const finishTask = () => {
+    completed += 1;
+    updateProgress(completed, tasks, `Обработано ${completed} из ${tasks}`);
+    elements.resultsSummary.textContent = `${completed} из ${tasks}`;
+  };
+  const pdfJobName = (job) => job.kind === 'word' ? job.displayName : job.sourcePath;
+  const recordPdfFailure = (job, message) => {
+    const status = job.kind === 'word' ? 'warning' : 'error';
+    const text = job.kind === 'word' ? `DOCX готов, PDF не создан: ${message}` : message;
+    report.push({ name: pdfJobName(job), status, message: text });
+    addResultLine(pdfJobName(job), status, text);
+    finishTask();
+  };
+  const recordPdfSuccess = async (job, bytes) => {
+    try {
+      const path = reservePath(job.requestedPath, job.kind === 'word' ? 'Word PDF' : 'PowerPoint');
+      await saveOutput(path, bytes);
+      report.push({
+        name: path,
+        status: 'success',
+        message: job.kind === 'word' ? 'PDF создан' : 'PDF создан, презентация не изменена',
+      });
+      addResultLine(path, 'success', job.kind === 'word' ? 'PDF' : 'PDF · исходный файл не изменён');
+    } catch (error) {
+      recordPdfFailure(job, error.message || 'Не удалось сохранить PDF.');
+      return;
+    }
+    finishTask();
+  };
+  const markPdfJobsStopped = (jobs) => {
+    for (const job of jobs) recordPdfFailure(job, 'Остановлено пользователем до сохранения PDF.');
+  };
+  const flushPdfJobs = async (jobs) => {
+    const batches = chunkPdfJobs(jobs);
+    let processedJobs = 0;
+    for (const batch of batches) {
+      if (!await waitForProcessingResume()) {
+        markPdfJobsStopped(jobs.slice(processedJobs));
+        return false;
+      }
+      const first = pdfJobName(batch[0]);
+      updateProgress(completed, tasks, `Создаём PDF-пакет: ${batch.length} файл(ов), начиная с ${first}`);
+      let results;
+      try {
+        if (batch.length === 1 && batch[0].bytes.byteLength > MAX_PDF_BATCH_BYTES) {
+          const bytes = await convertFileToPdfBytes(batch[0].bytes, batch[0].file.name);
+          results = [{ job: batch[0], bytes, error: null }];
+        } else {
+          results = await convertFilesToPdfBatch(batch);
+        }
+      } catch (error) {
+        if (state.stopRequested || error.name === 'AbortError') {
+          markPdfJobsStopped(jobs.slice(processedJobs));
+          return false;
+        }
+        for (const job of batch) {
+          recordPdfFailure(job, error.message || 'Не удалось связаться с LibreOffice.');
+          processedJobs += 1;
+        }
+        continue;
+      }
 
-  const tasks = wordFiles.length + (doPowerPointPdf ? powerPointFiles.length : 0);
-  let completed = 0;
+      for (let index = 0; index < results.length; index += 1) {
+        if (!await waitForProcessingResume()) {
+          markPdfJobsStopped(jobs.slice(processedJobs));
+          return false;
+        }
+        const result = results[index];
+        if (result.error || !result.bytes) {
+          recordPdfFailure(result.job, result.error || 'LibreOffice не создал PDF.');
+        } else {
+          await recordPdfSuccess(result.job, result.bytes);
+        }
+        processedJobs += 1;
+      }
+    }
+    return !state.stopRequested;
+  };
+  const markPendingWordPdfsStopped = () => {
+    if (pendingWordPdfs.length) markPdfJobsStopped(pendingWordPdfs.splice(0));
+  };
+  const markPendingPowerPointPdfsStopped = () => {
+    if (pendingPowerPointPdfs.length) markPdfJobsStopped(pendingPowerPointPdfs.splice(0));
+  };
+
   state.lastZipBlob = null;
   state.lastZipName = '';
   state.lastResult = null;
@@ -1257,6 +1597,11 @@ async function processBatch() {
   try {
     if (wordFiles.length) {
       for (const file of wordFiles) {
+        if (!await waitForProcessingResume()) break;
+        if (doWordPdf && pendingWordPdfs.length && shouldFlushBefore(pendingWordPdfs, file.size || 0)) {
+          const continuing = await flushPdfJobs(pendingWordPdfs.splice(0));
+          if (!continuing) break;
+        }
         const requestedPath = outputPathFor(file);
         const displayName = directSave ? reservePath(requestedPath, 'DOCX') : requestedPath;
         let modified = null;
@@ -1270,104 +1615,133 @@ async function processBatch() {
           addResultLine(displayName, 'success', 'DOCX');
 
           if (doWordPdf) {
-            try {
-              updateProgress(completed, tasks, `Создаём PDF: ${displayName}`);
-              let pdfBytes = await convertFileToPdfBytes(modified, file.name);
-              const pdfPath = reservePath(siblingPdfPath(file), 'Word PDF');
-              await saveOutput(pdfPath, pdfBytes);
-              pdfBytes = null;
-              report.push({ name: pdfPath, status: 'success', message: 'PDF создан' });
-              addResultLine(pdfPath, 'success', 'PDF');
-            } catch (error) {
-              report.push({ name: displayName, status: 'warning', message: `DOCX готов, PDF не создан: ${error.message}` });
-              addResultLine(displayName, 'warning', `PDF не создан: ${error.message}`);
-            }
+            pendingWordPdfs.push({
+              kind: 'word',
+              file,
+              displayName,
+              requestedPath: siblingPdfPath(file),
+              bytes: modified,
+            });
+          } else {
+            finishTask();
           }
         } catch (error) {
           report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось обработать DOCX' });
           addResultLine(displayName, 'error', error.message || 'Не удалось обработать DOCX');
+          finishTask();
         } finally {
           modified = null;
         }
-        completed += 1;
-        updateProgress(completed, tasks, `Обработано ${completed} из ${tasks}`);
-        elements.resultsSummary.textContent = `${completed} из ${tasks}`;
-      }
-    }
-
-    if (doPowerPointPdf) {
-      for (const file of powerPointFiles) {
-        const requestedPath = siblingPdfPath(file);
-        let displayName = requestedPath;
-        try {
-          updateProgress(completed, tasks, `Экспорт PowerPoint в PDF: ${outputPathFor(file)}`);
-          let pdfBytes = await convertFileToPdfBytes(file, file.name);
-          displayName = reservePath(requestedPath, 'PowerPoint');
-          await saveOutput(displayName, pdfBytes);
-          pdfBytes = null;
-          report.push({ name: displayName, status: 'success', message: 'PDF создан, презентация не изменена' });
-          addResultLine(displayName, 'success', 'PDF · исходный файл не изменён');
-        } catch (error) {
-          report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось создать PDF' });
-          addResultLine(displayName, 'error', error.message || 'Не удалось создать PDF');
+        if (doWordPdf && shouldFlush(pendingWordPdfs)) {
+          const continuing = await flushPdfJobs(pendingWordPdfs.splice(0));
+          if (!continuing) break;
         }
-        completed += 1;
-        updateProgress(completed, tasks, `Обработано ${completed} из ${tasks}`);
-        elements.resultsSummary.textContent = `${completed} из ${tasks}`;
+        if (state.stopRequested) break;
+      }
+      if (pendingWordPdfs.length) {
+        if (state.stopRequested) markPendingWordPdfsStopped();
+        else await flushPdfJobs(pendingWordPdfs.splice(0));
       }
     }
 
+    if (doPowerPointPdf && !state.stopRequested) {
+      for (const file of powerPointFiles) {
+        if (!await waitForProcessingResume()) break;
+        if (pendingPowerPointPdfs.length && shouldFlushBefore(pendingPowerPointPdfs, file.size || 0)) {
+          const continuing = await flushPdfJobs(pendingPowerPointPdfs.splice(0));
+          if (!continuing) break;
+        }
+        try {
+          updateProgress(completed, tasks, `Подготавливаем PDF: ${outputPathFor(file)}`);
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          pendingPowerPointPdfs.push({
+            kind: 'powerpoint',
+            file,
+            sourcePath: outputPathFor(file),
+            requestedPath: siblingPdfPath(file),
+            bytes,
+          });
+        } catch (error) {
+          report.push({ name: outputPathFor(file), status: 'error', message: error.message || 'Не удалось прочитать презентацию.' });
+          addResultLine(outputPathFor(file), 'error', error.message || 'Не удалось прочитать презентацию.');
+          finishTask();
+        }
+        if (shouldFlush(pendingPowerPointPdfs)) {
+          const continuing = await flushPdfJobs(pendingPowerPointPdfs.splice(0));
+          if (!continuing) break;
+        }
+        if (state.stopRequested) break;
+      }
+      if (pendingPowerPointPdfs.length) {
+        if (state.stopRequested) markPendingPowerPointPdfsStopped();
+        else await flushPdfJobs(pendingPowerPointPdfs.splice(0));
+      }
+    } else if (state.stopRequested) {
+      markPendingPowerPointPdfsStopped();
+    }
+
+    let stopped = state.stopRequested;
     if (outputCount === 0) {
-      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null };
-      elements.resultsTitle.textContent = 'Не удалось создать результат';
-      elements.resultsSummary.textContent = directSave ? 'Нет файлов для сохранения' : 'Нет файлов для архива';
-      if (!report.length) addResultLine('Нет созданных файлов', 'error');
-      throw new Error('Ни один файл не был обработан. Проверьте сообщения выше.');
+      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped, errorMessage: stopped ? '' : 'Не удалось создать результат. Проверьте сообщения выше.' };
+      elements.resultsTitle.textContent = stopped ? 'Обработка остановлена' : 'Не удалось создать результат';
+      elements.resultsSummary.textContent = stopped
+        ? 'Остановлено пользователем; готовых файлов нет'
+        : directSave ? 'Нет файлов для сохранения' : 'Нет файлов для архива';
+      if (!report.length) addResultLine(stopped ? 'Обработка остановлена' : 'Нет созданных файлов', stopped ? 'warning' : 'error');
+      if (!stopped) throw new Error('Ни один файл не был обработан. Проверьте сообщения выше.');
+      updateProgress(completed, tasks, 'Остановлено пользователем. Готовых файлов нет.');
+      return;
     }
 
     const errors = report.filter((item) => item.status === 'error').length;
     const warnings = report.filter((item) => item.status === 'warning').length;
     if (directSave) {
-      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null };
-      elements.resultsTitle.textContent = errors || warnings ? 'Файлы сохранены с замечаниями' : 'Готово — файлы сохранены';
-      elements.resultsSummary.textContent = `${outputCount} файлов · папка «${outputDirectory.name}»${errors || warnings ? ` · ошибок ${errors}, замечаний ${warnings}` : ''}`;
+      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped };
+      elements.resultsTitle.textContent = stopped
+        ? 'Остановлено — частичный результат сохранён'
+        : errors || warnings ? 'Файлы сохранены с замечаниями' : 'Готово — файлы сохранены';
+      elements.resultsSummary.textContent = `${outputCount} файлов · папка «${outputDirectory.name}»${stopped ? ' · остановлено' : errors || warnings ? ` · ошибок ${errors}, замечаний ${warnings}` : ''}`;
       elements.downloadAgainButton.hidden = true;
-      updateProgress(tasks, tasks, `Результаты сохранены в «${outputDirectory.name}»`);
-      elements.runHint.textContent = errors || warnings
-        ? `Сохранено файлов: ${outputCount}; ошибок: ${errors}, замечаний: ${warnings}. Проверьте список.`
-        : `Готово. Файлы сохранены в «${outputDirectory.name}»; оригиналы не изменялись.`;
+      updateProgress(completed, tasks, stopped
+        ? `Остановлено. Уже сохранённые файлы находятся в «${outputDirectory.name}»`
+        : `Результаты сохранены в «${outputDirectory.name}»`);
+      elements.runHint.textContent = stopped
+        ? `Обработка остановлена. Уже сохранено файлов: ${outputCount}; проверьте список и папку «${outputDirectory.name}».`
+        : errors || warnings
+          ? `Сохранено файлов: ${outputCount}; ошибок: ${errors}, замечаний: ${warnings}. Проверьте список.`
+          : `Готово. Файлы сохранены в «${outputDirectory.name}»; оригиналы не изменялись.`;
       return;
     }
 
-    updateProgress(completed, tasks, 'Упаковываем результаты в ZIP…');
-    const archive = await zip.generateAsync({
-      type: 'blob',
-      mimeType: 'application/zip',
-      compression: 'DEFLATE',
-      compressionOptions: { level: 5 },
-    }, (metadata) => {
+    updateProgress(completed, tasks, stopped ? 'Собираем архив частичного результата…' : 'Упаковываем результаты в ZIP…');
+    const archive = await generateArchiveWithProgress(zip, (metadata) => {
       elements.progressFill.style.width = `${Math.max(0, Math.min(100, Math.round(metadata.percent)))}%`;
       elements.progressLabel.textContent = `Собираем архив… ${Math.round(metadata.percent)}%`;
     });
+    stopped = state.stopRequested;
     const archiveName = `Результат-${dateStamp()}.zip`;
-    state.lastResult = { report, outputCount, directSave: false };
+    state.lastResult = { report, outputCount, directSave: false, stopped };
     state.lastZipBlob = archive;
     state.lastZipName = archiveName;
     triggerDownload(archive, archiveName);
-    elements.resultsTitle.textContent = errors || warnings ? 'Архив собран с замечаниями' : 'Готово — архив скачан';
-    elements.resultsSummary.textContent = `${outputCount} файлов · ${formatBytes(archive.size)}`;
+    elements.resultsTitle.textContent = stopped
+      ? 'Остановлено — частичный архив скачан'
+      : errors || warnings ? 'Архив собран с замечаниями' : 'Готово — архив скачан';
+    elements.resultsSummary.textContent = `${outputCount} файлов · ${formatBytes(archive.size)}${stopped ? ' · остановлено' : ''}`;
     elements.downloadAgainButton.hidden = false;
-    updateProgress(tasks, tasks, `Архив ${archiveName} скачан`);
-    elements.runHint.textContent = errors ? `Архив создан; ошибок: ${errors}. Проверьте отчёт.` : 'Архив готов. Оригиналы в выбранной папке не изменялись.';
+    updateProgress(completed, tasks, stopped ? `Частичный архив ${archiveName} скачан` : `Архив ${archiveName} скачан`);
+    elements.runHint.textContent = stopped
+      ? 'Обработка остановлена; скачан архив с уже подготовленными файлами.'
+      : errors ? `Архив создан; ошибок: ${errors}. Проверьте отчёт.` : 'Архив готов. Оригиналы в выбранной папке не изменялись.';
   } catch (error) {
     if (!state.lastResult) {
-      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null };
-      elements.resultsTitle.textContent = directSave ? 'Обработка прервана' : 'Обработка остановлена';
+      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped: state.stopRequested, errorMessage: error.message || 'Не удалось собрать архив.' };
+      elements.resultsTitle.textContent = state.stopRequested ? 'Обработка остановлена' : directSave ? 'Обработка прервана' : 'Обработка остановлена';
       elements.resultsSummary.textContent = directSave
         ? `${outputCount} файлов уже сохранено${outputDirectory?.name ? ` · папка «${outputDirectory.name}»` : ''}`
         : error.message || 'Не удалось собрать архив';
     }
-    if (report.length === 0) addResultLine('Обработка', 'error', error.message || 'Не удалось создать результат');
+    if (report.length === 0) addResultLine('Обработка', state.stopRequested ? 'warning' : 'error', error.message || 'Не удалось создать результат');
   } finally {
     addOmittedResultSummary();
     state.directSaveRun = false;
@@ -1375,6 +1749,7 @@ async function processBatch() {
     elements.progressWrap.hidden = false;
   }
 }
+
 function maybeClearPlacementsForSampleChange() {
   if (!state.placements.length) return true;
   const accepted = window.confirm('Положение изображений задано по образцу. При смене образца размещения будут удалены. Продолжить?');
@@ -1438,6 +1813,8 @@ function attachEvents() {
     if (state.selectedPlacementId) removePlacement(state.selectedPlacementId);
   });
   elements.processButton.addEventListener('click', () => { void processBatch(); });
+  elements.pauseButton.addEventListener('click', toggleBatchPause);
+  elements.stopButton.addEventListener('click', stopBatch);
   elements.retryPreviewButton.addEventListener('click', () => {
     if (state.sampleFile && !state.processing) void loadPreview(state.sampleFile);
   });

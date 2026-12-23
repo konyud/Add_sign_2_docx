@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reserveUniqueFilePath, writeFileToDirectory } from '../src/output.js';
+import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from '../src/output.js';
 
 function fakeDirectory() {
   const directories = new Map();
@@ -40,6 +40,11 @@ function fakeDirectory() {
     },
   };
 }
+
+test('names the direct output folder as a safe sibling of the source folder', () => {
+  assert.equal(siblingOutputFolderName('Документы'), 'Документы_доб');
+  assert.equal(siblingOutputFolderName('Client: Contracts.'), 'Client_ Contracts_доб');
+});
 
 test('reserves case-insensitive unique paths for direct folder output', () => {
   const paths = new Set();

@@ -15,6 +15,14 @@ function uniqueNamedPath(requestedPath, label, isTaken) {
   return candidate;
 }
 
+export function siblingOutputFolderName(rootName) {
+  const cleaned = String(rootName || 'Выбранная папка')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/[ .]+$/g, '')
+    .slice(0, 180);
+  return `${cleaned || 'Выбранная папка'}_доб`;
+}
+
 export function reserveUniqueFilePath(paths, requestedPath, label = 'копия') {
   const key = (path) => path.toLowerCase();
   const candidate = uniqueNamedPath(requestedPath, label, (path) => paths.has(key(path)));

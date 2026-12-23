@@ -170,7 +170,17 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .progress-wrap { margin-top: 9px; }
 .progress-track { height: 4px; border-radius: 20px; overflow: hidden; background: #e6eeec; }
 .progress-track span { display: block; height: 100%; width: 0; border-radius: inherit; background: #4d9b91; transition: width .18s; }
-.progress-wrap small { display: block; margin-top: 5px; color: #82938f; font-size: 8px; }
+.progress-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 5px; }
+.progress-wrap small { display: block; margin-top: 0; color: #82938f; font-size: 8px; }
+.elapsed-time { color: #82938f; font-size: 8px; white-space: nowrap; }
+.elapsed-time b { color: #59756f; font-variant-numeric: tabular-nums; font-weight: 700; }
+.batch-controls { display: flex; gap: 6px; margin-top: 7px; }
+.batch-controls[hidden] { display: none; }
+.batch-control-button { min-height: 24px; padding: 3px 9px; border: 1px solid #d5e4e1; border-radius: 6px; background: #fff; color: #477d76; font: inherit; font-size: 8px; font-weight: 650; cursor: pointer; }
+.batch-control-button:hover:not(:disabled) { background: #f1f8f7; }
+.batch-control-button:disabled { cursor: wait; opacity: .55; }
+.stop-control-button { color: #ad6265; border-color: #ecd7d8; }
+.stop-control-button:hover:not(:disabled) { background: #fff5f4; }
 .result-list { display: grid; gap: 4px; list-style: none; max-height: 126px; overflow: auto; margin: 8px 0 0; padding: 0; }
 .result-list li { display: flex; align-items: flex-start; gap: 5px; color: #72827f; font-size: 8px; line-height: 1.35; }
 .result-list li .result-status { flex: 0 0 12px; font-weight: 800; color: #4c9a90; }

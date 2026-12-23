@@ -147,7 +147,14 @@
                 <span class="results-check" aria-hidden="true">✓</span>
                 <div><strong id="resultsTitle">Готово</strong><small id="resultsSummary"></small></div>
               </div>
-              <div id="progressWrap" class="progress-wrap" hidden><div class="progress-track"><span id="progressFill"></span></div><small id="progressLabel">Подготовка…</small></div>
+              <div id="progressWrap" class="progress-wrap" hidden>
+                <div class="progress-track"><span id="progressFill"></span></div>
+                <div class="progress-meta"><small id="progressLabel">Подготовка…</small><span class="elapsed-time">Время: <b id="elapsedTime">00:00</b></span></div>
+                <div class="batch-controls" id="batchControls" hidden>
+                  <button id="pauseButton" class="batch-control-button" type="button">Пауза</button>
+                  <button id="stopButton" class="batch-control-button stop-control-button" type="button">Стоп</button>
+                </div>
+              </div>
               <ul id="resultList" class="result-list"></ul>
               <button id="downloadAgainButton" class="download-again-button" type="button" hidden>
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v9m0 0 3-3m-3 3-3-3M4 15v1.2c0 .7.6 1.3 1.3 1.3h9.4c.7 0 1.3-.6 1.3-1.3V15"/></svg>
@@ -260,9 +267,9 @@
         <ol>
           <li><b>Выберите папку.</b> Приложение найдёт DOCX и PowerPoint во всех вложенных папках.</li>
           <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Размер можно изменить за уголок или ползунком.</li>
-          <li><b>Соберите результат.</b> По умолчанию скачивается ZIP; режим прямого сохранения создаёт отдельную папку с копиями. Исходники не перезаписываются.</li>
+          <li><b>Соберите результат.</b> По умолчанию скачивается ZIP; прямое сохранение создаёт рядом с исходной папкой «имя_доб», сохраняя подпапки. Исходники не перезаписываются.</li>
         </ol>
-        <p class="dialog-note">Для полностью локальной работы откройте приложение на localhost. Для тысяч файлов включите прямое сохранение: DOCX обрабатываются по одному без большого ZIP в памяти. В Arena-превью DOCX остаются в браузере; выбранные файлы отправляются удалённому серверу только если включить PDF-экспорт. Не включайте PDF-экспорт для конфиденциальных документов в удалённом превью.</p>
+        <p class="dialog-note">Для прямого сохранения в диалоге укажите родительскую папку исходной: браузер не сообщает приложению исходный путь. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до 8 файлов за запуск LibreOffice. В Arena-превью DOCX остаются в браузере; выбранные файлы отправляются удалённому серверу только при включённом PDF-экспорте. Не включайте его для конфиденциальных документов в удалённом превью.</p>
         <button class="dialog-ok" value="close">Понятно</button>
       </form>
     </dialog>
