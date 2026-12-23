@@ -222,7 +222,8 @@ function createAnchorRun(xml, { relationshipId, placement, asset, pageSize, draw
   anchor.setAttribute('relativeHeight', String(251658240 + drawingId));
   anchor.setAttribute('behindDoc', '0');
   anchor.setAttribute('locked', '0');
-  anchor.setAttribute('layoutInCell', '1');
+  // Positions are page-relative; keeping this false prevents tables from constraining or shifting the image.
+  anchor.setAttribute('layoutInCell', '0');
   anchor.setAttribute('allowOverlap', '1');
 
   const pageWidthEmu = pageSize.width * EMU_PER_TWIP;

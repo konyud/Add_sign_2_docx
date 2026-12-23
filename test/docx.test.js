@@ -80,6 +80,7 @@ test('adds a floating page-relative image and the package relationships', async 
   const anchors = xml.getElementsByTagNameNS(WP_NS, 'anchor');
   assert.equal(anchors.length, 1);
   const anchor = anchors[0];
+  assert.equal(anchor.getAttribute('layoutInCell'), '0');
   assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getAttribute('relativeFrom'), 'page');
   assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0].getAttribute('relativeFrom'), 'page');
   assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent, String(Math.round(0.7 * 12240 * 635)));

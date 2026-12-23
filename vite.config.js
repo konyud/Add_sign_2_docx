@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,10 +11,14 @@ const libreOfficeCandidates = [
   process.env.SOFFICE_PATH,
   ...(isWindows
     ? [
+        'soffice.com',
         'soffice.exe',
         'soffice',
+        path.join(process.env.ProgramFiles || 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.com'),
         path.join(process.env.ProgramFiles || 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe'),
+        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.com'),
         path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.exe'),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'LibreOffice', 'program', 'soffice.com'),
         process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'LibreOffice', 'program', 'soffice.exe'),
       ]
     : ['libreoffice', 'soffice']),
@@ -76,6 +80,13 @@ async function findLibreOffice(refresh = false) {
     officeDetection = (async () => {
       const candidates = [...libreOfficeCandidates, ...(await windowsRegistryCandidates())];
       for (const candidate of [...new Set(candidates)]) {
+        if (isWindows && path.isAbsolute(candidate)) {
+          try {
+            if ((await stat(candidate)).isFile()) return { available: true, executable: candidate };
+          } catch {
+            // Continue with PATH and registry candidates if this location is absent.
+          }
+        }
         try {
           await runProcess(candidate, ['--headless', '--version'], 15000);
           return { available: true, executable: candidate };
