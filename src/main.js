@@ -6,7 +6,8 @@ import { generateArchive } from './archive.js';
 import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension } from './docx.js';
 import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from './output.js';
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
-import { buildRunLogCsv, runLogFileName } from './report-log.js';
+import { buildRunLogCsv, RESCUED, runLogFileName, runStamp } from './report-log.js';
+import { createRescueArchive } from './rescue.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -393,13 +394,15 @@ function updateProcessButton() {
       : 'Подождите, пока документы будут обработаны и собраны в архив.';
     return;
   }
-  elements.processButtonText.textContent = state.lastZipBlob ? 'Собрать результат ещё раз' : 'Обработать документы';
+  elements.processButtonText.textContent = state.lastZipBlob && !state.lastResult?.directSave ? 'Собрать результат ещё раз' : 'Обработать документы';
   elements.processButtonArrow.hidden = false;
   elements.processSpinner.hidden = true;
 
   if (state.lastResult) {
     if (state.lastResult.stopped) {
-      elements.runHint.textContent = `Обработка остановлена; сохранено файлов: ${state.lastResult.outputCount || 0}.`;
+      elements.runHint.textContent = `Обработка остановлена; сохранено файлов: ${state.lastResult.outputCount || 0}.${state.lastResult.rescueHint ? ` ${state.lastResult.rescueHint}` : ''}`;
+    } else if (state.lastResult.rescueHint) {
+      elements.runHint.textContent = `${state.lastResult.rescueHint} Оригиналы не изменялись.`;
     } else if (state.lastResult.errorMessage) {
       elements.runHint.textContent = state.lastResult.errorMessage;
     } else if (state.lastResult.outputCount > 0) {
@@ -1740,10 +1743,44 @@ async function processBatch() {
   const reservePath = (requestedPath, label = 'копия') => directSave
     ? reserveUniqueFilePath(usedOutputPaths, requestedPath, label)
     : uniqueArchivePath(zip, requestedPath, label);
+  // Готовые файлы, которые браузер не смог записать в папку: их нельзя терять, поэтому они уходят в ZIP.
+  const rescue = directSave ? createRescueArchive({
+    name: `Не записано в папку ${runStamp(new Date())}`,
+    onArchive: (blob, filename) => {
+      state.lastZipBlob = blob;
+      state.lastZipName = filename;
+      triggerDownload(blob, filename);
+    },
+  }) : null;
+  let failedSavesInRow = 0;
+  /** Сохраняет результат. Возвращает '' при успехе либо причину, по которой файл попал в запасной ZIP. */
   const saveOutput = async (name, bytes) => {
-    if (directSave) await writeFileToDirectory(outputDirectory.handle, name, bytes);
-    else zip.file(name, bytes);
-    outputCount += 1;
+    if (!directSave) {
+      zip.file(name, bytes);
+      outputCount += 1;
+      return '';
+    }
+    try {
+      // Если подряд не записалось несколько файлов, повторы не помогают — не тратим на них время.
+      await writeFileToDirectory(outputDirectory.handle, name, bytes, failedSavesInRow >= 3 ? { attempts: 1 } : {});
+      failedSavesInRow = 0;
+      outputCount += 1;
+      return '';
+    } catch (error) {
+      failedSavesInRow += 1;
+      await rescue.add(name, bytes);
+      return error.message || 'Браузер не смог записать файл в папку.';
+    }
+  };
+  const addRowNote = (row, note) => {
+    if (row && !row.note.includes(note)) row.note = [row.note, note].filter(Boolean).join(' | ');
+  };
+  const recordRescued = (name, row, column, reason) => {
+    if (row) row[column] = RESCUED;
+    addRowNote(row, reason);
+    const message = `${column === 'pdf' ? 'PDF' : 'DOCX'} готов, но не записан в папку — будет в отдельном ZIP. ${reason}`;
+    report.push({ name, status: 'warning', message });
+    addResultLine(name, 'warning', message);
   };
   const finishTask = () => {
     completed += 1;
@@ -1765,7 +1802,12 @@ async function processBatch() {
   const recordPdfSuccess = async (job, bytes) => {
     try {
       const path = reservePath(job.requestedPath, job.kind === 'word' ? 'Word PDF' : 'PowerPoint');
-      await saveOutput(path, bytes);
+      const rescueReason = await saveOutput(path, bytes);
+      if (rescueReason) {
+        recordRescued(path, job.logRow, 'pdf', rescueReason);
+        finishTask();
+        return;
+      }
       if (job.logRow) job.logRow.pdf = 'создан';
       report.push({
         name: path,
@@ -1848,7 +1890,15 @@ async function processBatch() {
       let logPath;
       if (directSave) {
         logPath = reserveUniqueFilePath(usedOutputPaths, runLogFileName(new Date()), 'лог');
-        await writeFileToDirectory(outputDirectory.handle, logPath, csv);
+        try {
+          await writeFileToDirectory(outputDirectory.handle, logPath, csv);
+        } catch {
+          await rescue.add(logPath, csv);
+          const message = 'таблица обработки (CSV) не записана в папку — будет в отдельном ZIP';
+          report.push({ name: logPath, status: 'warning', message });
+          addResultLine(logPath, 'warning', message);
+          return;
+        }
       } else {
         logPath = uniqueArchivePath(zip, runLogFileName(new Date()), 'лог');
         zip.file(logPath, csv);
@@ -1859,6 +1909,21 @@ async function processBatch() {
       const message = `Не удалось записать табличный лог: ${error.message || 'ошибка записи.'}`;
       report.push({ name: 'Лог обработки', status: 'warning', message });
       addResultLine('Лог обработки', 'warning', message);
+    }
+  };
+
+  let directSaveFinished = false;
+  /** Дописывает лог и отдаёт ZIP с файлами, которые не записались в папку. Повторный вызов ничего не делает. */
+  const finishDirectSave = async () => {
+    if (directSaveFinished) return;
+    directSaveFinished = true;
+    await writeRunLog();
+    try {
+      await rescue.finish();
+    } catch (error) {
+      const message = `Не удалось собрать ZIP с незаписанными файлами: ${error.message || 'ошибка архива.'}`;
+      report.push({ name: rescue.name, status: 'error', message });
+      addResultLine(rescue.name, 'error', message);
     }
   };
 
@@ -1909,14 +1974,18 @@ async function processBatch() {
             row.insertion = hasCellAnchor ? 'по ячейке' : 'по странице';
           }
           if (keepDocx) {
-            await saveOutput(displayName, modified);
-            row.docx = 'создан';
-            report.push({
-              name: displayName,
-              status: 'success',
-              message: insertEvents.length ? 'DOCX создан (ячейка не найдена — вставка по позиции страницы)' : 'DOCX создан',
-            });
-            addResultLine(displayName, 'success', insertEvents.length ? 'DOCX · ячейка не найдена, вставка по странице' : 'DOCX');
+            const rescueReason = await saveOutput(displayName, modified);
+            if (rescueReason) {
+              recordRescued(displayName, row, 'docx', rescueReason);
+            } else {
+              row.docx = 'создан';
+              report.push({
+                name: displayName,
+                status: 'success',
+                message: insertEvents.length ? 'DOCX создан (ячейка не найдена — вставка по позиции страницы)' : 'DOCX создан',
+              });
+              addResultLine(displayName, 'success', insertEvents.length ? 'DOCX · ячейка не найдена, вставка по странице' : 'DOCX');
+            }
           } else {
             row.docx = 'не сохранялся (только PDF)';
           }
@@ -2003,7 +2072,10 @@ async function processBatch() {
     }
 
     let stopped = state.stopRequested;
-    if (outputCount === 0) {
+    // Считаем до записи лога: сам лог — не результат обработки.
+    const rescuedCount = rescue?.count || 0;
+    if (directSave) await finishDirectSave();
+    if (outputCount === 0 && rescuedCount === 0) {
       state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped, errorMessage: stopped ? '' : 'Не удалось создать результат. Проверьте сообщения выше.' };
       elements.resultsTitle.textContent = stopped ? 'Обработка остановлена' : 'Не удалось создать результат';
       elements.resultsSummary.textContent = stopped
@@ -2018,15 +2090,21 @@ async function processBatch() {
     const errors = report.filter((item) => item.status === 'error').length;
     const warnings = report.filter((item) => item.status === 'warning').length;
     if (directSave) {
-      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped };
+      const rescueName = rescuedCount ? (rescue.parts > 1 ? `${rescue.name} (частей: ${rescue.parts})` : `${rescue.name}.zip`) : '';
+      const rescueLost = rescue.pending;
+      const rescueHint = !rescuedCount ? ''
+        : rescueLost ? `В папку не записалось файлов: ${rescuedCount}, а ZIP с ними собрать не удалось — повторите обработку в другую папку.`
+          : `В папку не записалось файлов: ${rescuedCount}. Скачан архив с ними: «${rescueName}».`;
+      state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped, rescueHint };
       elements.resultsTitle.textContent = stopped
         ? 'Остановлено — частичный результат сохранён'
-        : errors || warnings ? 'Файлы сохранены с замечаниями' : 'Готово — файлы сохранены';
-      elements.resultsSummary.textContent = `${outputCount} файлов · папка «${outputDirectory.name}»${stopped ? ' · остановлено' : errors || warnings ? ` · ошибок ${errors}, замечаний ${warnings}` : ''}`;
-      elements.downloadAgainButton.hidden = true;
+        : outputCount === 0 ? (rescueLost ? 'Файлы не удалось сохранить' : 'Папка не приняла файлы — скачан архив')
+          : errors || warnings ? 'Файлы сохранены с замечаниями' : 'Готово — файлы сохранены';
+      elements.resultsSummary.textContent = `${outputCount} файлов · папка «${outputDirectory.name}»${rescuedCount && !rescueLost ? ` · в ZIP ${rescuedCount}` : ''}${stopped ? ' · остановлено' : errors || warnings ? ` · ошибок ${errors}, замечаний ${warnings}` : ''}`;
+      elements.downloadAgainButton.hidden = !(rescuedCount && !rescueLost && rescue.parts === 1);
       updateProgress(completed, tasks, stopped
         ? `Остановлено. Уже сохранённые файлы находятся в «${outputDirectory.name}»`
-        : `Результаты сохранены в «${outputDirectory.name}»`);
+        : rescueHint || `Результаты сохранены в «${outputDirectory.name}»`);
       elements.runHint.textContent = stopped
         ? `Обработка остановлена. Уже сохранено файлов: ${outputCount}; проверьте список и папку «${outputDirectory.name}».`
         : errors || warnings
@@ -2066,7 +2144,7 @@ async function processBatch() {
     }
     if (report.length === 0) addResultLine('Обработка', state.stopRequested ? 'warning' : 'error', error.message || 'Не удалось создать результат');
   } finally {
-    if (directSave && outputDirectory) await writeRunLog();
+    if (directSave && outputDirectory) await finishDirectSave();
     addOmittedResultSummary();
     state.directSaveRun = false;
     setProcessing(false);

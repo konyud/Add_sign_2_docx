@@ -5,6 +5,7 @@ import {
   isTransientSaveError,
   reserveUniqueFilePath,
   siblingOutputFolderName,
+  SAVE_STAGE,
   writeFileToDirectory,
 } from '../src/output.js';
 
@@ -104,7 +105,17 @@ test('rejects absolute or parent-traversal paths when saving directly', async ()
 test('recognises the browser “state changed on disk” failure as retryable', () => {
   assert.equal(isTransientSaveError(stateChangedError()), true);
   assert.equal(isTransientSaveError(new Error('обычная ошибка')), false);
-  assert.match(describeSaveError(stateChangedError()), /синхрониза|OneDrive/i);
+  const busy = describeSaveError(stateChangedError(), SAVE_STAGE.close);
+  assert.match(busy, /InvalidStateError, шаг «завершение записи»/);
+  assert.match(busy, /файл занят.*антивирус.*облак/);
+  assert.doesNotMatch(busy, /длинный путь/, 'длинный путь отвергается раньше, при создании файлов');
+  assert.doesNotMatch(busy, /state cached/, 'обманчивый текст браузера не показываем');
+  const longPath = describeSaveError(Object.assign(new Error('not found'), { name: 'NotFoundError' }), SAVE_STAGE.swap);
+  assert.match(longPath, /NotFoundError, шаг «создание временного файла»/);
+  assert.match(longPath, /слишком длинный путь/);
+  const locked = describeSaveError(Object.assign(new Error('locked'), { name: 'NoModificationAllowedError' }), SAVE_STAGE.swap);
+  assert.match(locked, /файл занят/);
+  assert.match(describeSaveError(Object.assign(new Error('denied'), { name: 'NotAllowedError' })), /разрешения на запись/);
 });
 
 test('retries a direct save when the file state changes on disk', async () => {
@@ -120,9 +131,9 @@ test('removes the empty placeholder and explains the failure when saves keep fai
   root.failures.set('slides.pdf', 99);
   await assert.rejects(
     writeFileToDirectory(root, 'slides.pdf', new Uint8Array([1, 2, 3]), { attempts: 2, retryDelayMs: 1 }),
-    /state cached in an interface object|синхрониза/i,
+    /не смог записать файл в папку.*InvalidStateError/i,
   );
-  assert.equal(root.files.has('slides.pdf'), false, 'пустой файл-заглочка должен быть удалён');
+  assert.equal(root.files.has('slides.pdf'), false, 'пустой файл-заглушка должен быть удалён');
 });
 
 test('keeps an existing non-empty file when a repeated save fails', async () => {
@@ -132,7 +143,7 @@ test('keeps an existing non-empty file when a repeated save fails', async () => 
   root.failures.set('letter.pdf', 99);
   await assert.rejects(
     writeFileToDirectory(root, 'letter.pdf', new Uint8Array([9]), { attempts: 2, retryDelayMs: 1 }),
-    /state cached in an interface object/i,
+    /InvalidStateError/i,
   );
   assert.deepEqual(root.files.get('letter.pdf').bytes, original, 'прежнее содержимое файла не должно пострадать');
 });
@@ -177,6 +188,19 @@ test('explains the failure when the result folder stays unavailable', async () =
   root.getDirectoryHandle = async () => { throw stateChangedError(); };
   await assert.rejects(
     writeFileToDirectory(root, 'Архив/акт.docx', new Uint8Array([1]), { attempts: 2, retryDelayMs: 1 }),
-    /синхронизация/i,
+    /шаг «открытие папки».*папка недоступна/i,
   );
+});
+
+test('reports the failing step and keeps the placeholder between attempts', async () => {
+  const root = fakeDirectory();
+  let removals = 0;
+  const removeEntry = root.removeEntry.bind(root);
+  root.removeEntry = async (name) => { removals += 1; return removeEntry(name); };
+  root.failures.set('акт.pdf', 99);
+  await assert.rejects(
+    writeFileToDirectory(root, 'акт.pdf', new Uint8Array([1]), { attempts: 3, retryDelayMs: 1 }),
+    /шаг «создание временного файла»/,
+  );
+  assert.equal(removals, 1, 'заготовка удаляется один раз — после последней попытки');
 });

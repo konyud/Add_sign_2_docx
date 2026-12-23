@@ -38,14 +38,27 @@ const TRANSIENT_SAVE_ERROR_NAMES = new Set([
 ]);
 const STATE_CHANGED_MARKER = 'state cached in an interface object';
 
+/** Шаги записи файла: попадают в сообщение, чтобы по нему было видно, где именно отказал браузер. */
+export const SAVE_STAGE = {
+  folder: 'открытие папки',
+  create: 'создание файла',
+  swap: 'создание временного файла',
+  write: 'запись данных',
+  close: 'завершение записи',
+  verify: 'проверка размера',
+};
+
 function errorMessage(error) {
   return String(error?.message || error?.name || error || '');
 }
 
 /**
- * Ошибки записи, которые стоит повторить с новыми хэндлами: файл на диске менялся
- * между чтением его состояния и записью (обычно вмешиваются облачная синхронизация
- * вроде OneDrive, антивирус или резервное копирование).
+ * Сбои, после которых запись стоит повторить с новыми хэндлами.
+ *
+ * Chromium пишет данные во временный файл «имя.crswap» рядом с целевым и при close()
+ * переименовывает его. Код ошибки Windows при неудачном переименовании теряется, и любой
+ * отказ приходит как InvalidStateError с текстом «state cached in an interface object…».
+ * Текст обманчив: он не означает, что файл изменился, — обычно файл просто занят.
  */
 export function isTransientSaveError(error) {
   if (!error) return false;
@@ -54,13 +67,19 @@ export function isTransientSaveError(error) {
   return message.includes(STATE_CHANGED_MARKER) || /state had changed since it was read from disk/i.test(message);
 }
 
-/** Человекопонятное пояснение к сбою записи в папку. */
-export function describeSaveError(error) {
-  const message = errorMessage(error) || 'неизвестная ошибка записи';
-  if (isTransientSaveError(error)) {
-    return `${message} — файл на диске менялся во время записи: обычно это делает облачная синхронизация (OneDrive и т. п.), антивирус или резервное копирование. Повторите обработку или выберите папку результата вне синхронизируемых папок.`;
-  }
-  return message;
+const BUSY_FILE_HINT = 'Скорее всего, только что созданный файл занят: его проверяет антивирус, синхронизирует облако (OneDrive, Яндекс Диск) или держит открытым другая программа. Выберите для результата папку на локальном диске вне синхронизации.';
+const UNREACHABLE_PATH_HINT = 'Скорее всего, слишком длинный путь (в Windows — примерно до 250 символов вместе с именем файла) или папка недоступна. Выберите папку с коротким путём, например C:\\Результат.';
+const LATE_STAGES = new Set([SAVE_STAGE.write, SAVE_STAGE.close, SAVE_STAGE.verify]);
+
+/** Человекопонятное пояснение к сбою записи в папку; stage — шаг (SAVE_STAGE), на котором он произошёл. */
+export function describeSaveError(error, stage = SAVE_STAGE.close) {
+  if (!isTransientSaveError(error)) return errorMessage(error) || 'неизвестная ошибка записи';
+  const name = error.name && error.name !== 'Error' ? error.name : 'InvalidStateError';
+  const details = `${name}, шаг «${stage}»`;
+  if (name === 'NotAllowedError') return `Браузер не получил разрешения на запись в папку (${details}).`;
+  // Длинный путь Windows отвергает ещё при создании файлов; на последних шагах мешает только занятый файл.
+  const busy = LATE_STAGES.has(stage) || name === 'NoModificationAllowedError';
+  return `Браузер не смог записать файл в папку (${details}). ${busy ? BUSY_FILE_HINT : UNREACHABLE_PATH_HINT}`;
 }
 
 const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -79,7 +98,7 @@ async function removeEmptyFile(directoryHandle, name) {
   }
 }
 
-export async function writeFileToDirectory(rootHandle, relativeName, bytes, { attempts = 3, retryDelayMs = 250 } = {}) {
+export async function writeFileToDirectory(rootHandle, relativeName, bytes, { attempts = 4, retryDelayMs = 300 } = {}) {
   const normalizedPath = relativeName.replace(/\\/g, '/');
   if (normalizedPath.startsWith('/') || /^[a-z]:/i.test(normalizedPath)) {
     throw new Error('Путь результата должен быть относительным.');
@@ -89,43 +108,43 @@ export async function writeFileToDirectory(rootHandle, relativeName, bytes, { at
     throw new Error('Некорректный относительный путь результата.');
   }
   const expectedSize = Number(bytes?.byteLength ?? bytes?.size ?? 0);
-  let lastError = null;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    // На каждой попытке заново получаем хэндлы: свежий хэндл перечитывает состояние файла
-    // с диска. Это обход InvalidStateError («state cached in an interface object…»),
-    // когда файл между операциями меняет синхронизация или антивирус.
+  const fileName = parts.at(-1);
+  for (let attempt = 1; ; attempt += 1) {
+    // На каждой попытке заново получаем хэндлы: свежий хэндл перечитывает состояние с диска.
     let directory = null;
     let writable = null;
-    const fileName = parts.at(-1);
+    let stage = SAVE_STAGE.folder;
     try {
       let current = rootHandle;
       for (const part of parts.slice(0, -1)) {
         current = await current.getDirectoryHandle(part, { create: true });
       }
       directory = current;
+      stage = SAVE_STAGE.create;
       const fileHandle = await directory.getFileHandle(fileName, { create: true });
+      stage = SAVE_STAGE.swap;
       writable = await fileHandle.createWritable();
+      stage = SAVE_STAGE.write;
       await writable.write(bytes);
+      stage = SAVE_STAGE.close;
       await writable.close();
       writable = null;
+      stage = SAVE_STAGE.verify;
       const written = await fileHandle.getFile().catch(() => null);
       if (expectedSize > 0 && (!written || written.size !== expectedSize)) {
-        throw Object.assign(
-          new Error('Файл записан не полностью: размер на диске не совпадает с ожидаемым.'),
-          { name: 'InvalidStateError' },
-        );
+        throw new Error('Файл записан не полностью: размер на диске не совпадает с ожидаемым.');
       }
       return;
     } catch (error) {
-      lastError = error;
       if (writable && typeof writable.abort === 'function') await writable.abort().catch(() => {});
-      if (directory) await removeEmptyFile(directory, fileName);
-      if (attempt < attempts && isTransientSaveError(error)) {
-        await wait(retryDelayMs * attempt);
+      const retryable = stage === SAVE_STAGE.verify || isTransientSaveError(error);
+      if (attempt < attempts && retryable) {
+        // Пауза растёт (0,3 → 0,9 → 2,7 с), чтобы антивирус или синхронизация успели отпустить файл.
+        await wait(retryDelayMs * 3 ** (attempt - 1));
         continue;
       }
-      throw new Error(describeSaveError(error));
+      if (directory) await removeEmptyFile(directory, fileName);
+      throw new Error(describeSaveError(error, stage));
     }
   }
-  throw new Error(describeSaveError(lastError));
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRunLogCsv, runLogFileName } from '../src/report-log.js';
+import { buildRunLogCsv, RESCUED, runLogFileName } from '../src/report-log.js';
 
 function decode(bytes) {
   // ignoreBOM сохраняет BOM в строке, чтобы можно было проверить его наличие.
@@ -51,4 +51,12 @@ test('escapes semicolons, quotes and line breaks and counts failures', () => {
 test('marks a user-stopped run in the summary', () => {
   const text = decode(buildRunLogCsv([{ file: 'a.docx', insertion: 'по странице', docx: 'создан', pdf: 'остановлено пользователем', note: '' }], { stopped: true })).slice(1);
   assert.ok(text.includes('обработка остановлена пользователем'));
+});
+
+test('counts files that were downloaded as a ZIP instead of being written to the folder', () => {
+  const text = new TextDecoder().decode(buildRunLogCsv([
+    { file: 'а.docx', insertion: 'по ячейке', docx: 'не сохранялся (только PDF)', pdf: RESCUED, note: 'причина' },
+    { file: 'б.docx', insertion: 'по ячейке', docx: 'не сохранялся (только PDF)', pdf: 'создан', note: '' },
+  ]));
+  assert.match(text, /PDF создано 1 · не записано в папку, скачано в ZIP 1 · ошибок 0/);
 });
