@@ -20,8 +20,9 @@ function stateChangedError() {
  * Мок FileSystemDirectoryHandle. Настройки сбоев живут на уровне директории
  * (failures: имя → сколько раз createWritable упадёт; swallow: имена, чья
  * запись «проглатывается»), поэтому они переживают удаление пустой заглушки.
+ * movable: у файлов есть move(), как в Chrome 111+; moveError — чем он отказывает.
  */
-function fakeDirectory() {
+function fakeDirectory({ movable = false, moveError = null } = {}) {
   const directories = new Map();
   const files = new Map();
   const failures = new Map();
@@ -34,7 +35,7 @@ function fakeDirectory() {
     async getDirectoryHandle(name, options = {}) {
       if (!directories.has(name)) {
         if (!options.create) throw Object.assign(new Error('Not found'), { name: 'NotFoundError' });
-        directories.set(name, fakeDirectory());
+        directories.set(name, fakeDirectory({ movable, moveError }));
       }
       return directories.get(name);
     },
@@ -45,6 +46,13 @@ function fakeDirectory() {
       }
       const entry = files.get(name);
       return {
+        ...(movable && {
+          async move(directory, newName) {
+            if (moveError) throw moveError;
+            files.delete(name);
+            directory.files.set(newName, entry);
+          },
+        }),
         async getFile() {
           return { size: entry.bytes ? entry.bytes.length : 0 };
         },
@@ -112,7 +120,8 @@ test('recognises the browser “state changed on disk” failure as retryable', 
   assert.doesNotMatch(busy, /state cached/, 'обманчивый текст браузера не показываем');
   const longPath = describeSaveError(Object.assign(new Error('not found'), { name: 'NotFoundError' }), SAVE_STAGE.swap);
   assert.match(longPath, /NotFoundError, шаг «создание временного файла»/);
-  assert.match(longPath, /слишком длинный путь/);
+  assert.match(longPath, /не приняла временный файл браузера.*длинном пути/);
+  assert.match(describeSaveError(stateChangedError(), SAVE_STAGE.create), /слишком длинный путь/);
   const locked = describeSaveError(Object.assign(new Error('locked'), { name: 'NoModificationAllowedError' }), SAVE_STAGE.swap);
   assert.match(locked, /файл занят/);
   assert.match(describeSaveError(Object.assign(new Error('denied'), { name: 'NotAllowedError' })), /разрешения на запись/);
@@ -203,4 +212,28 @@ test('reports the failing step and keeps the placeholder between attempts', asyn
     /шаг «создание временного файла»/,
   );
   assert.equal(removals, 1, 'заготовка удаляется один раз — после последней попытки');
+});
+
+test('saves through a short name when the browser temp file next to the target is refused', async () => {
+  const root = fakeDirectory({ movable: true });
+  const folder = await root.getDirectoryHandle('01-01', { create: true });
+  folder.failures.set('акт.pdf', 99);
+  const bytes = new Uint8Array([1, 2, 3]);
+  const started = Date.now();
+  await writeFileToDirectory(root, '01-01/акт.pdf', bytes, { attempts: 4, retryDelayMs: 1000 });
+
+  assert.deepEqual(folder.files.get('акт.pdf').bytes, bytes);
+  assert.equal(folder.failures.get('акт.pdf'), 98, 'бесполезные повторы прямой записи не нужны');
+  assert.equal(root.files.size, 0, 'временный файл не остаётся в папке результата');
+  assert.ok(Date.now() - started < 500, 'обход включается без паузы');
+});
+
+test('cleans up and names the step when the short-name route fails too', async () => {
+  const root = fakeDirectory({ movable: true, moveError: stateChangedError() });
+  root.failures.set('акт.pdf', 99);
+  await assert.rejects(
+    writeFileToDirectory(root, 'акт.pdf', new Uint8Array([1]), { attempts: 3, retryDelayMs: 1 }),
+    /InvalidStateError, шаг «перенос на место».*файл занят/,
+  );
+  assert.equal(root.files.size, 0, 'ни заготовки, ни временного файла');
 });
