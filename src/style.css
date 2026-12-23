@@ -130,6 +130,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .pdf-option-icon { background: #fff1ed; color: #bf695c; font-size: 7px; letter-spacing: .03em; }
 .ppt-option-icon { background: #fff5e9; color: #bd7c42; }
 .direct-option-icon { background: #e8f3ef; color: #3f8278; font-size: 18px; font-weight: 600; line-height: 1; }
+.fallback-option-icon { background: #f0edf8; color: #76619f; font-size: 13px; }
 .option-copy { min-width: 0; display: grid; gap: 3px; flex: 1; }
 .option-copy strong { color: #4c6071; font-size: 9.5px; font-weight: 630; line-height: 1.25; }
 .option-copy small { color: #98a4ad; font-size: 8.5px; line-height: 1.2; }
