@@ -569,7 +569,7 @@ function attachPlacementInteractions(element, placement, pageElement) {
 
 function renderPlacementOverlays() {
   const pageElement = pageElementForCurrentPage();
-  if (!pageElement || state.previewHost.hidden) return;
+  if (!pageElement || elements.previewHost.hidden) return;
   pageElement.querySelector('.signature-layer')?.remove();
   const pageRect = getPageDimensions(pageElement);
   const layer = document.createElement('div');
