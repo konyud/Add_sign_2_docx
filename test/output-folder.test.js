@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { explainUnknownError, parseProbeOutput } from '../server/windows-error.js';
+import { WRITE_METHODS, writeInChunks } from '../server/write-methods.js';
 import {
   checkOutputFolder,
   cleanFolderPath,
@@ -77,12 +79,12 @@ test('retries a busy file and reports the system error code when it stays blocke
     if (calls < 3) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
     await writeFile(target, data);
   };
-  const target = await writeOutputFile(root, '01/акт.pdf', bytes, { retryDelayMs: 1, write: busyTwice });
+  const target = await writeOutputFile(root, '01/акт.pdf', bytes, { retryDelayMs: 1, methods: [busyTwice] });
   assert.equal(calls, 3);
   assert.deepEqual(await readFile(target), bytes);
 
   const blocked = async () => { throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN' }); };
-  await assert.rejects(writeOutputFile(root, 'б.pdf', bytes, { retryDelayMs: 1, write: blocked }), /код UNKNOWN/);
+  await assert.rejects(writeOutputFile(root, 'б.pdf', bytes, { retryDelayMs: 1, methods: [blocked] }), /код UNKNOWN/);
   await assert.rejects(stat(path.join(root, 'б.pdf')), { code: 'ENOENT' });
 });
 
@@ -97,7 +99,7 @@ test('checks the result folder before processing and leaves nothing behind', asy
   await mkdir(bad);
   const write = async () => { throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN', syscall: 'open' }); };
   const explain = async () => 'Ответ Windows: ошибка 362 — поставщик облачных файлов не запущен.';
-  await assert.rejects(checkOutputFolder(bad, { retryDelayMs: 1, write, explain }), /код UNKNOWN, шаг «создание файла».*ошибка 362/);
+  await assert.rejects(checkOutputFolder(bad, { retryDelayMs: 1, methods: [write], explain }), /код UNKNOWN, шаг «создание файла».*ошибка 362/);
   await assert.rejects(stat(bad), { code: 'ENOENT' });
 });
 
@@ -119,7 +121,7 @@ test('waits for a disk that disappeared and says what is missing if it never ret
     await writeFile(target, data);
   };
   const quick = { retryDelayMs: 1, folderPollMs: 10, folderWaitMs: 2000 };
-  const target = await writeOutputFile(folder, '01-08/01-08-03/акт.pdf', bytes, { ...quick, write: dropOnce });
+  const target = await writeOutputFile(folder, '01-08/01-08-03/акт.pdf', bytes, { ...quick, methods: [dropOnce] });
   assert.deepEqual(await readFile(target), bytes);
   assert.equal(await describeMissingFolder(folder), '');
 
@@ -129,31 +131,92 @@ test('waits for a disk that disappeared and says what is missing if it never ret
   };
   const explain = () => assert.fail('причина уже известна');
   await assert.rejects(
-    writeOutputFile(folder, 'б.pdf', bytes, { ...quick, folderWaitMs: 30, write: dropForever, explain }),
+    writeOutputFile(folder, 'б.pdf', bytes, { ...quick, folderWaitMs: 30, methods: [dropForever], explain }),
     (error) => error.message.includes('пропала во время работы') && error.message.includes(`только «${root}»`),
   );
 });
 
+test('switches to another way of writing and remembers the one that worked', async (t) => {
+  const root = await sandbox(t);
+  const bytes = Buffer.from('готово');
+  const used = [];
+  const refuse = async (target) => {
+    used.push('целиком');
+    await writeFile(target, bytes.subarray(0, 4));
+    throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN', syscall: 'write' });
+  };
+  const works = async (target, data) => { used.push('порциями'); await writeFile(target, data); };
+  const options = { retryDelayMs: 1, methods: [refuse, works], memory: { method: 0 } };
+  await writeOutputFile(root, 'а.pdf', bytes, options);
+  await writeOutputFile(root, 'б.pdf', bytes, { ...options, attempts: 1 });
+  assert.deepEqual(used, ['целиком', 'порциями', 'порциями']);
+  assert.deepEqual(await readFile(path.join(root, 'а.pdf')), bytes);
+
+  await assert.rejects(
+    writeOutputFile(root, 'в.pdf', Buffer.alloc(3000), { retryDelayMs: 1, methods: [refuse], explain: async () => '' }),
+    /шаг «запись данных».*Записалось 0 из 3 КБ/,
+  );
+});
+
+test('every way of writing stores the same bytes', async (t) => {
+  const root = await sandbox(t);
+  const bytes = randomBytes(1_300_001);
+  for (const [index, method] of WRITE_METHODS.entries()) {
+    const target = path.join(root, `${index}.pdf`);
+    await method(target, bytes);
+    assert.ok(bytes.equals(await readFile(target)), `способ ${index}`);
+  }
+});
+
+test('continues a chunked write from the place where the disk failed', async (t) => {
+  const root = await sandbox(t);
+  const target = path.join(root, 'а.pdf');
+  const bytes = randomBytes(10_000);
+  const offsets = [];
+  const flaky = (failAt, times) => async (...args) => {
+    const file = await open(...args);
+    let left = times;
+    return {
+      write: async (data, from, length, position) => {
+        offsets.push(position);
+        if (position === failAt && left > 0) {
+          left -= 1;
+          throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN', syscall: 'write' });
+        }
+        return file.write(data, from, length, position);
+      },
+      close: () => file.close(),
+    };
+  };
+  await writeInChunks(target, bytes, 4096, { openFile: flaky(4096, 2), retryMs: 1 });
+  assert.deepEqual(offsets, [0, 4096, 4096, 4096, 8192]);
+  assert.ok(bytes.equals(await readFile(target)));
+  await assert.rejects(writeInChunks(target, bytes, 4096, { openFile: flaky(4096, 3), retryMs: 1 }), { code: 'UNKNOWN' });
+});
+
 test('recovers the Windows error code that Node.js reports as UNKNOWN', async () => {
   const text = Buffer.from('Файл заражён вирусом.\r\n').toString('base64');
-  const hresult = 0x80070000 + 225 - 2 ** 32;
-  assert.deepEqual(parseProbeOutput(`${hresult}|${text}\r\n`), { ok: false, code: '225', message: 'Файл заражён вирусом.' });
-  assert.equal(parseProbeOutput(`${0x80131620 - 2 ** 32}|${text}`).code, '0x80131620');
-  assert.equal(parseProbeOutput('не то'), null);
+  const failed = `DRIVE|Network|NTFS|1610612736\r\n${0x80070000 + 225 - 2 ** 32}|${text}\r\n`;
+  assert.deepEqual(parseProbeOutput(failed), { ok: false, code: '225', message: 'Файл заражён вирусом.', drive: 'сетевой диск, NTFS, свободно 1,5 ГБ' });
+  assert.equal(parseProbeOutput(`DRIVE|||\n${0x80131620 - 2 ** 32}|${text}`).code, '0x80131620');
+  assert.deepEqual(parseProbeOutput('DRIVE|||\r\nOK'), { ok: true, drive: '' });
+  assert.equal(parseProbeOutput('DRIVE|Fixed|NTFS|1'), null);
+  assert.equal(parseProbeOutput(''), null);
 
-  const kinds = [];
-  const ask = (error, target, output) => explainUnknownError(error, target, {
+  const bytes = Buffer.from('настоящий документ');
+  const seen = [];
+  const ask = (error, target, output) => explainUnknownError(error, target, bytes, {
     platform: 'win32',
-    run: async (_, kind) => { kinds.push(kind); return output; },
+    run: async (_, source) => { seen.push(source && await readFile(source, 'utf8')); return output; },
   });
-  const unknown = { code: 'UNKNOWN', syscall: 'open' };
-  assert.equal(await ask(unknown, 'D:\\а.pdf', `${hresult}|${text}`), 'Ответ Windows: ошибка 225 — Файл заражён вирусом.');
-  assert.match(await ask({ ...unknown, syscall: 'mkdir' }, 'D:\\а', 'OK'), /отказ временный либо защита/);
-  assert.equal(await ask(unknown, 'D:\\а.pdf', ''), '', 'PowerShell недоступен');
-  assert.deepEqual(kinds, ['file', 'mkdir', 'file']);
-  assert.equal(await ask({ code: 'EPERM' }, 'D:\\а.pdf', 'OK'), '');
-  assert.match(await ask(unknown, `D:\\${'а'.repeat(260)}`, 'OK'), /Длина пути — 263/);
-  assert.equal(kinds.length, 3, 'без лишних запусков');
+  const unknown = { code: 'UNKNOWN', syscall: 'write' };
+  assert.equal(await ask(unknown, 'Z:\\а.pdf', failed), 'Ответ Windows: ошибка 225 — Файл заражён вирусом. Путь: Z:\\а.pdf (сетевой диск, NTFS, свободно 1,5 ГБ).');
+  assert.match(await ask({ ...unknown, syscall: 'mkdir' }, 'Z:\\а', 'DRIVE|||\nOK'), /отказ временный либо защита/);
+  assert.equal(await ask(unknown, 'Z:\\а.pdf', ''), 'Путь: Z:\\а.pdf.', 'PowerShell недоступен');
+  assert.deepEqual(seen, ['настоящий документ', '', 'настоящий документ'], 'проверяется то же содержимое');
+  assert.equal(await ask({ code: 'EPERM' }, 'Z:\\а.pdf', 'OK'), '');
+  assert.match(await ask(unknown, `Z:\\${'а'.repeat(260)}`, 'OK'), /Длина пути — 263/);
+  assert.equal(seen.length, 3, 'без лишних запусков');
 });
 
 test('trusts only the app page opened on this computer', () => {

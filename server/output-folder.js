@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { siblingOutputFolderName } from '../src/output.js';
 import { explainUnknownError } from './windows-error.js';
+import { WRITE_METHODS } from './write-methods.js';
 
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
 const MAX_OPEN_FOLDERS = 20;
@@ -34,7 +35,7 @@ export function describeDiskError(error) {
     EROFS: 'Диск доступен только для чтения.',
     UNKNOWN: 'Windows отказала в записи по причине, для которой у приложения нет названия.',
   }[code] || 'Диск или сетевая папка вернули ошибку.';
-  const step = { mkdir: 'создание папки', open: 'создание файла', write: 'запись данных', close: 'завершение записи' }[error?.syscall];
+  const step = { mkdir: 'создание папки', open: 'создание файла', write: 'запись данных', close: 'завершение записи', copyfile: 'копирование файла' }[error?.syscall];
   return `Не удалось записать файл на диск (код ${code}${step ? `, шаг «${step}»` : ''}). ${reason}`;
 }
 
@@ -157,17 +158,24 @@ export async function describeMissingFolder(folder) {
   return `Папка результата «${folder}» пропала во время работы; сейчас доступна только «${available}». Возможно, её переместила другая программа или отключилось облачное хранилище.`;
 }
 
+/**
+ * Пишет файл, на каждой попытке пробуя следующий способ. Сработавший способ запоминается в memory:
+ * следующие файлы этой папки начинают с него и не тратят время на заведомый отказ.
+ */
 export async function writeOutputFile(folder, relativePath, bytes, {
   attempts = 4, retryDelayMs = 300, folderWaitMs = FOLDER_WAIT_MS, folderPollMs = FOLDER_POLL_MS,
-  write = writeFile, explain = explainUnknownError,
+  methods = WRITE_METHODS, memory = { method: 0 }, explain = explainUnknownError,
 } = {}) {
   const target = resolveOutputPath(folder, relativePath);
+  const firstMethod = memory.method;
   for (let attempt = 1; ; attempt += 1) {
+    const method = (firstMethod + attempt - 1) % methods.length;
     try {
       await mkdir(path.dirname(target), { recursive: true });
-      await write(target, bytes);
+      await methods[method](target, bytes);
       const { size } = await stat(target);
       if (size !== bytes.length) throw Object.assign(new Error('Размер файла на диске не совпадает.'), { code: 'EIO' });
+      memory.method = method;
       return target;
     } catch (error) {
       if (attempt < attempts && RETRYABLE_CODES.has(error.code)) {
@@ -175,15 +183,19 @@ export async function writeOutputFile(folder, relativePath, bytes, {
         // Саму папку результата mkdir создаст заново, а вот её родитель должен быть на месте.
         if (await waitForFolder(path.dirname(folder), folderWaitMs, folderPollMs)) continue;
       }
+      const written = ['write', 'copyfile'].includes(error.syscall) ? await stat(target).catch(() => null) : null;
+      const progress = written ? `Записалось ${Math.floor(written.size / 1024)} из ${Math.ceil(bytes.length / 1024)} КБ.` : '';
       await rm(target, { force: true }).catch(() => {});
       const details = await describeMissingFolder(folder)
-        || await explain(error, error.syscall === 'mkdir' ? path.dirname(target) : target);
-      throw badRequest([describeDiskError(error), details].filter(Boolean).join(' '), 422);
+        || await explain(error, error.syscall === 'mkdir' ? path.dirname(target) : target, bytes);
+      throw badRequest([describeDiskError(error), progress, details].filter(Boolean).join(' '), 422);
     }
   }
 }
 
 const PROBE_FOLDER = 'проверка записи';
+// Размер как у обычного PDF: крошечный файл принимают и диски, которые отказывают настоящим документам.
+const PROBE_BYTES = 2 * 1024 * 1024;
 
 /**
  * Пробная запись PDF во вложенную папку до начала обработки: если диск её не принимает, это
@@ -191,7 +203,7 @@ const PROBE_FOLDER = 'проверка записи';
  */
 export async function checkOutputFolder(folder, options) {
   try {
-    await writeOutputFile(folder, `${PROBE_FOLDER}/проверка.pdf`, Buffer.from('%PDF-1.4'), options);
+    await writeOutputFile(folder, `${PROBE_FOLDER}/проверка.pdf`, Buffer.concat([Buffer.from('%PDF-1.4\n'), randomBytes(PROBE_BYTES)]), options);
   } catch (error) {
     await rm(folder, { recursive: true, force: true }).catch(() => {});
     throw error;
@@ -202,8 +214,8 @@ export async function checkOutputFolder(folder, options) {
 /** Причину выясняет отдельный процесс: для одной папки и одного кода достаточно спросить один раз. */
 function explainOnce() {
   const answers = new Map();
-  return (error, target) => {
-    if (!answers.has(error?.code)) answers.set(error?.code, explainUnknownError(error, target));
+  return (error, target, bytes) => {
+    if (!answers.has(error?.code)) answers.set(error?.code, explainUnknownError(error, target, bytes));
     return answers.get(error?.code);
   };
 }
@@ -252,7 +264,7 @@ function sendJson(response, status, body) {
 }
 
 /** API записи результатов. Возвращает true, если запрос обработан. */
-export function createOutputFolderApi({ write } = {}) {
+export function createOutputFolderApi() {
   const folders = new Map();
   return async function handleOutputFolder(request, response, url) {
     if (!url.pathname.startsWith('/api/output/')) return false;
@@ -268,10 +280,10 @@ export function createOutputFolderApi({ write } = {}) {
       if (url.pathname === '/api/output/open') {
         const input = await readJson(request);
         const { name, folder } = await createOutputFolder(input?.parent, input?.source);
-        const explain = explainOnce();
-        await checkOutputFolder(folder, { write, explain });
+        const options = { explain: explainOnce(), memory: { method: 0 } };
+        await checkOutputFolder(folder, options);
         const token = randomUUID();
-        folders.set(token, { folder, explain });
+        folders.set(token, { folder, options });
         if (folders.size > MAX_OPEN_FOLDERS) folders.delete(folders.keys().next().value);
         sendJson(response, 200, { token, name, folder });
         return true;
@@ -282,7 +294,7 @@ export function createOutputFolderApi({ write } = {}) {
         if (!output) throw badRequest('Приложение было перезапущено — начните обработку заново.', 410);
         const bytes = await readBody(request, MAX_FILE_BYTES);
         const attempts = url.searchParams.get('attempts') === '1' ? 1 : 4;
-        await writeOutputFile(output.folder, url.searchParams.get('path'), bytes, { attempts, write, explain: output.explain });
+        await writeOutputFile(output.folder, url.searchParams.get('path'), bytes, { ...output.options, attempts });
         sendJson(response, 200, { ok: true });
         return true;
       }
