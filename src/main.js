@@ -28,7 +28,8 @@ const state = {
   previewPageCount: 1,
   pageIndex: 0,
   zoom: 0.85,
-  capabilities: { pdfExport: false, engine: null },
+  capabilities: { pdfExport: false, engine: null, hint: null },
+  capabilitiesLoading: false,
   processing: false,
   previewLoading: false,
   renderToken: 0,
@@ -70,6 +71,8 @@ const elements = {
   wordPdfNote: $('#wordPdfNote'),
   powerPointPdfNote: $('#powerPointPdfNote'),
   libreOfficeNotice: $('#libreOfficeNotice'),
+  libreOfficeNoticeText: $('#libreOfficeNoticeText'),
+  refreshPdfButton: $('#refreshPdfButton'),
   sampleSelect: $('#sampleSelect'),
   previewStatus: $('#previewStatus'),
   previewStatusText: $('#previewStatusText'),
@@ -273,28 +276,50 @@ function renderSampleSelect() {
 
 function updatePdfOptions() {
   const available = state.capabilities.pdfExport;
-  elements.wordPdfOption.disabled = !available || state.processing;
-  elements.powerPointPdfOption.disabled = !available || state.processing;
+  const local = isLocalAppOrigin();
+  elements.wordPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
+  elements.powerPointPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
   elements.libreOfficeNotice.hidden = available;
-  elements.wordPdfNote.textContent = available ? 'Дополнительная копия в PDF' : 'Для экспорта нужен LibreOffice';
-  elements.powerPointPdfNote.textContent = available ? 'Исходная презентация не меняется' : 'Для экспорта нужен LibreOffice';
-  elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного DOCX' : 'Установите LibreOffice для экспорта в PDF';
-  elements.powerPointPdfOption.title = available ? 'Создать PDF-копию исходной презентации' : 'Установите LibreOffice для экспорта в PDF';
+  elements.wordPdfNote.textContent = available ? 'Дополнительная копия в PDF' : 'PDF-экспорт недоступен';
+  elements.powerPointPdfNote.textContent = available ? 'Исходная презентация не меняется' : 'PDF-экспорт недоступен';
+  elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного DOCX' : 'Проверьте LibreOffice в среде запуска приложения';
+  elements.powerPointPdfOption.title = available ? 'Создать PDF-копию исходной презентации' : 'Проверьте LibreOffice в среде запуска приложения';
+  elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
+    ? 'Проверяем LibreOffice на компьютере, где запущено приложение…'
+    : !local
+      ? 'Открыто удалённое превью: сервер не видит LibreOffice на вашем компьютере. Запустите Start.bat локально.'
+      : state.capabilities.hint || 'LibreOffice не обнаружен. Если он установлен, нажмите «Проверить снова».';
+  elements.refreshPdfButton.disabled = state.capabilitiesLoading;
+  elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
   updateDirectSaveOption();
   updateProcessButton();
 }
 
-async function loadCapabilities() {
+async function loadCapabilities({ refresh = false } = {}) {
+  if (state.capabilitiesLoading) return;
   const previousPdfSupport = state.capabilities.pdfExport;
+  state.capabilitiesLoading = true;
+  updatePdfOptions();
   try {
-    const response = await fetch('/api/capabilities', { cache: 'no-store' });
+    const endpoint = refresh ? '/api/capabilities?refresh=1' : '/api/capabilities';
+    const response = await fetch(endpoint, { cache: 'no-store' });
     if (!response.ok) throw new Error('PDF API недоступен');
     const result = await response.json();
-    state.capabilities = { pdfExport: Boolean(result.pdfExport), engine: result.engine || null };
-  } catch {
-    state.capabilities = { pdfExport: false, engine: null };
+    state.capabilities = {
+      pdfExport: Boolean(result.pdfExport),
+      engine: result.engine || null,
+      hint: result.hint || null,
+    };
+  } catch (error) {
+    state.capabilities = {
+      pdfExport: false,
+      engine: null,
+      hint: `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`,
+    };
+  } finally {
+    state.capabilitiesLoading = false;
+    updatePdfOptions();
   }
-  updatePdfOptions();
   if (!previousPdfSupport && state.capabilities.pdfExport && isLocalAppOrigin() && state.sampleFile && state.previewMode === 'docx') {
     void loadPreview(state.sampleFile);
   }
@@ -1425,6 +1450,7 @@ function attachEvents() {
   };
   elements.wordPdfOption.addEventListener('change', onExportOptionChange);
   elements.powerPointPdfOption.addEventListener('change', onExportOptionChange);
+  elements.refreshPdfButton.addEventListener('click', () => { void loadCapabilities({ refresh: true }); });
   elements.directSaveOption.addEventListener('change', () => {
     invalidateResults();
     updateDirectSaveOption();

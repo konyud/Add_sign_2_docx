@@ -144,6 +144,10 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .option-row input:focus-visible + .toggle { outline: 3px solid rgba(38, 126, 118, .25); outline-offset: 2px; }
 .engine-notice { display: flex; align-items: flex-start; gap: 7px; margin: 8px 0 0; border-radius: 7px; background: #fbf7f1; color: #99714b; padding: 8px 8px; font-size: 8.5px; line-height: 1.45; }
 .engine-notice b { font-weight: 750; }
+.engine-notice #libreOfficeNoticeText { flex: 1; }
+.engine-refresh-button { flex: 0 0 auto; padding: 3px 6px; border: 1px solid #e8d7c3; border-radius: 5px; background: #fffaf4; color: #886544; font: inherit; font-size: 8px; cursor: pointer; }
+.engine-refresh-button:hover:not(:disabled) { background: #fff; }
+.engine-refresh-button:disabled { cursor: wait; opacity: .6; }
 .notice-dot { flex: 0 0 6px; height: 6px; margin: 4px 0 0; border-radius: 50%; background: #cf9d63; }
 
 .sidebar-footer { position: relative; flex: 0 0 auto; padding: 13px 21px 14px; border-top: 1px solid #e9eef0; background: rgba(255,255,255,.97); box-shadow: 0 -5px 14px rgba(38, 56, 68, .025); }

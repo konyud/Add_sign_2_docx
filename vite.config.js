@@ -8,15 +8,17 @@ import { defineConfig } from 'vite';
 const isWindows = process.platform === 'win32';
 const libreOfficeCandidates = [
   process.env.LIBREOFFICE_PATH,
+  process.env.SOFFICE_PATH,
   ...(isWindows
     ? [
         'soffice.exe',
         'soffice',
-        'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
-        'C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe',
+        path.join(process.env.ProgramFiles || 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe'),
+        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.exe'),
+        process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'LibreOffice', 'program', 'soffice.exe'),
       ]
     : ['libreoffice', 'soffice']),
-].filter(Boolean);
+].filter(Boolean).map((candidate) => String(candidate).trim().replace(/^['"]|['"]$/g, ''));
 
 function runProcess(command, args, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
@@ -48,13 +50,34 @@ function runProcess(command, args, timeoutMs = 10000) {
   });
 }
 
+async function windowsRegistryCandidates() {
+  if (!isWindows) return [];
+  const registryKeys = [
+    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soffice.exe',
+    'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soffice.exe',
+    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soffice.exe',
+  ];
+  const candidates = [];
+  for (const key of registryKeys) {
+    try {
+      const { stdout } = await runProcess('reg.exe', ['query', key, '/ve'], 3000);
+      const match = stdout.match(/REG_SZ\s+([^\r\n]+)/i);
+      if (match?.[1]) candidates.push(match[1].trim().replace(/^['"]|['"]$/g, ''));
+    } catch {
+      // The key may not exist or may not be readable; try the remaining locations.
+    }
+  }
+  return candidates;
+}
+
 let officeDetection;
-async function findLibreOffice() {
-  if (!officeDetection) {
+async function findLibreOffice(refresh = false) {
+  if (refresh || !officeDetection) {
     officeDetection = (async () => {
-      for (const candidate of libreOfficeCandidates) {
+      const candidates = [...libreOfficeCandidates, ...(await windowsRegistryCandidates())];
+      for (const candidate of [...new Set(candidates)]) {
         try {
-          await runProcess(candidate, ['--headless', '--version'], 5000);
+          await runProcess(candidate, ['--headless', '--version'], 15000);
           return { available: true, executable: candidate };
         } catch {
           // Try the next common executable name or path.
@@ -63,7 +86,10 @@ async function findLibreOffice() {
       return { available: false, executable: null };
     })();
   }
-  return officeDetection;
+  const detection = officeDetection;
+  const result = await detection;
+  if (!result.available && officeDetection === detection) officeDetection = null;
+  return result;
 }
 
 function sendJson(response, status, body) {
@@ -136,11 +162,11 @@ function localOfficeApi() {
     }
 
     if (url.pathname === '/api/capabilities' && request.method === 'GET') {
-      const office = await findLibreOffice();
+      const office = await findLibreOffice(url.searchParams.get('refresh') === '1');
       sendJson(response, 200, {
         pdfExport: office.available,
         engine: office.available ? 'LibreOffice' : null,
-        hint: office.available ? null : 'LibreOffice не найден. Установите его или укажите LIBREOFFICE_PATH.',
+        hint: office.available ? null : 'LibreOffice не найден на компьютере, где запущено приложение. Проверьте стандартный путь установки, затем нажмите «Проверить снова».',
       });
       return;
     }
