@@ -1,0 +1,1302 @@
+import { renderAsync } from 'docx-preview';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import JSZip from 'jszip';
+import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension } from './docx.js';
+import './style.css';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const $ = (selector) => document.querySelector(selector);
+const state = {
+  sourceFiles: [],
+  docxFiles: [],
+  powerPointFiles: [],
+  rootName: '',
+  folderSelected: false,
+  assets: [],
+  activeAssetId: null,
+  placements: [],
+  selectedPlacementId: null,
+  sampleFile: null,
+  wordAnalysis: null,
+  docxPages: [],
+  pdfDocument: null,
+  pdfPaper: null,
+  previewMode: null,
+  previewPageCount: 1,
+  pageIndex: 0,
+  zoom: 0.85,
+  capabilities: { pdfExport: false, engine: null },
+  processing: false,
+  previewLoading: false,
+  renderToken: 0,
+  lastZipBlob: null,
+  lastZipName: '',
+  lastResult: null,
+};
+
+const elements = {
+  folderInput: $('#folderInput'),
+  chooseFolderButton: $('#chooseFolderButton'),
+  emptyChooseFolderButton: $('#emptyChooseFolderButton'),
+  changeFolderButton: $('#changeFolderButton'),
+  folderName: $('#folderName'),
+  folderHint: $('#folderHint'),
+  fileSummary: $('#fileSummary'),
+  docxCount: $('#docxCount'),
+  pptCount: $('#pptCount'),
+  fileDetails: $('#fileDetails'),
+  fileDetailsLabel: $('#fileDetailsLabel'),
+  supportedFileList: $('#supportedFileList'),
+  imageInput: $('#imageInput'),
+  addImagesButton: $('#addImagesButton'),
+  assetList: $('#assetList'),
+  activeAssetHint: $('#activeAssetHint'),
+  activeAssetName: $('#activeAssetName'),
+  placeImageButton: $('#placeImageButton'),
+  keepDocxOption: $('#keepDocxOption'),
+  wordPdfOption: $('#wordPdfOption'),
+  powerPointPdfOption: $('#powerPointPdfOption'),
+  wordPdfNote: $('#wordPdfNote'),
+  powerPointPdfNote: $('#powerPointPdfNote'),
+  libreOfficeNotice: $('#libreOfficeNotice'),
+  sampleSelect: $('#sampleSelect'),
+  previewStatus: $('#previewStatus'),
+  previewStatusText: $('#previewStatusText'),
+  pageControl: $('#pageControl'),
+  previousPageButton: $('#previousPageButton'),
+  nextPageButton: $('#nextPageButton'),
+  currentPageNumber: $('#currentPageNumber'),
+  totalPageNumber: $('#totalPageNumber'),
+  zoomOutButton: $('#zoomOutButton'),
+  zoomInButton: $('#zoomInButton'),
+  zoomLabel: $('#zoomLabel'),
+  canvasArea: $('#canvasArea'),
+  emptyState: $('#emptyState'),
+  noDocxState: $('#noDocxState'),
+  previewLoading: $('#previewLoading'),
+  previewError: $('#previewError'),
+  previewErrorTitle: $('#previewErrorTitle'),
+  previewErrorText: $('#previewErrorText'),
+  previewHost: $('#previewHost'),
+  docxStyles: $('#docxStyles'),
+  docxPreviewMount: $('#docxPreviewMount'),
+  pdfPreviewMount: $('#pdfPreviewMount'),
+  placementGuidance: $('#placementGuidance'),
+  guidanceText: $('#guidanceText'),
+  placementTools: $('#placementTools'),
+  placementWidth: $('#placementWidth'),
+  placementWidthLabel: $('#placementWidthLabel'),
+  deletePlacementButton: $('#deletePlacementButton'),
+  placementCount: $('#placementCount'),
+  runHint: $('#runHint'),
+  processButton: $('#processButton'),
+  processButtonText: $('#processButtonText'),
+  processButtonArrow: $('#processButtonArrow'),
+  processSpinner: $('#processSpinner'),
+  resultsPanel: $('#resultsPanel'),
+  resultsTitle: $('#resultsTitle'),
+  resultsSummary: $('#resultsSummary'),
+  progressWrap: $('#progressWrap'),
+  progressFill: $('#progressFill'),
+  progressLabel: $('#progressLabel'),
+  resultList: $('#resultList'),
+  downloadAgainButton: $('#downloadAgainButton'),
+  helpButton: $('#helpButton'),
+  helpDialog: $('#helpDialog'),
+};
+
+function isSupportedDocument(file) {
+  const path = file.webkitRelativePath || file.name;
+  const parts = path.split('/');
+  if (parts.some((part) => part.startsWith('.') || part === '__MACOSX') || file.name.startsWith('~$')) return false;
+  const extension = file.name.split('.').pop()?.toLowerCase();
+  return ['docx', 'pptx', 'ppt'].includes(extension);
+}
+
+function extensionOf(file) {
+  return file.name.split('.').pop()?.toLowerCase() || '';
+}
+
+function relativePath(file) {
+  const path = file.webkitRelativePath || file.name;
+  const parts = path.split('/');
+  if (parts.length > 1) return parts.slice(1).join('/');
+  return file.name;
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 КБ';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+  return `${(bytes / 1024 / 1024).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} МБ`;
+}
+
+function showToast(message, kind = 'info') {
+  let toast = document.querySelector('.app-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.className = 'app-toast';
+    document.body.appendChild(toast);
+  }
+  toast.dataset.kind = kind;
+  toast.textContent = message;
+  toast.classList.add('visible');
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(() => toast.classList.remove('visible'), 3600);
+}
+
+function invalidateResults() {
+  if (state.processing) return;
+  state.lastZipBlob = null;
+  state.lastZipName = '';
+  state.lastResult = null;
+  elements.resultsPanel.hidden = true;
+  elements.downloadAgainButton.hidden = true;
+  updateProcessButton();
+}
+
+function setPreviewSurface({ empty = false, noDocx = false, loading = false, error = false, host = false } = {}) {
+  elements.emptyState.hidden = !empty;
+  elements.noDocxState.hidden = !noDocx;
+  elements.previewLoading.hidden = !loading;
+  elements.previewError.hidden = !error;
+  elements.previewHost.hidden = !host;
+}
+
+function renderFolderSummary() {
+  const count = state.docxFiles.length + state.powerPointFiles.length;
+  elements.fileSummary.hidden = !state.folderSelected;
+  elements.docxCount.textContent = String(state.docxFiles.length);
+  elements.pptCount.textContent = String(state.powerPointFiles.length);
+  elements.folderName.textContent = state.rootName || (count ? 'Выбрана папка' : 'Выберите папку');
+  elements.folderName.title = state.rootName || '';
+  if (count) {
+    elements.folderHint.textContent = `${count} поддерживаемых файлов · все подпапки`;
+  } else if (state.folderSelected) {
+    elements.folderHint.textContent = 'Поддерживаемые DOCX и PowerPoint не найдены';
+  } else {
+    elements.folderHint.textContent = 'DOCX и PowerPoint, включая подпапки';
+  }
+
+  const allFiles = [...state.docxFiles, ...state.powerPointFiles].sort((a, b) => relativePath(a).localeCompare(relativePath(b), 'ru'));
+  elements.fileDetails.hidden = allFiles.length === 0;
+  elements.fileDetailsLabel.textContent = `Показать список · ${allFiles.length}`;
+  elements.supportedFileList.replaceChildren();
+  for (const file of allFiles.slice(0, 120)) {
+    const item = document.createElement('li');
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 16 17');
+    const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    shape.setAttribute('d', 'M3 1.5h6l4 4v9H3zM9 1.8v4h3.7');
+    icon.appendChild(shape);
+    const name = document.createElement('span');
+    name.className = 'file-detail-name';
+    name.textContent = relativePath(file);
+    name.title = relativePath(file);
+    const size = document.createElement('small');
+    size.textContent = formatBytes(file.size);
+    item.append(icon, name, size);
+    elements.supportedFileList.appendChild(item);
+  }
+  if (allFiles.length > 120) {
+    const more = document.createElement('li');
+    more.textContent = `И ещё ${allFiles.length - 120} файлов`;
+    elements.supportedFileList.appendChild(more);
+  }
+}
+
+function renderSampleSelect() {
+  elements.sampleSelect.replaceChildren();
+  if (state.docxFiles.length === 0) {
+    const option = document.createElement('option');
+    option.textContent = state.sourceFiles.length ? 'Нет DOCX для предпросмотра' : 'Сначала выберите папку';
+    option.value = '';
+    elements.sampleSelect.appendChild(option);
+    elements.sampleSelect.disabled = true;
+    return;
+  }
+
+  state.docxFiles.forEach((file, index) => {
+    const option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = relativePath(file);
+    option.title = relativePath(file);
+    elements.sampleSelect.appendChild(option);
+  });
+  elements.sampleSelect.disabled = false;
+  const selectedIndex = state.docxFiles.indexOf(state.sampleFile);
+  elements.sampleSelect.value = String(Math.max(0, selectedIndex));
+}
+
+function updatePdfOptions() {
+  const available = state.capabilities.pdfExport;
+  elements.wordPdfOption.disabled = !available || state.processing;
+  elements.powerPointPdfOption.disabled = !available || state.processing;
+  elements.libreOfficeNotice.hidden = available;
+  elements.wordPdfNote.textContent = available ? 'Дополнительная копия в PDF' : 'Для экспорта нужен LibreOffice';
+  elements.powerPointPdfNote.textContent = available ? 'Исходная презентация не меняется' : 'Для экспорта нужен LibreOffice';
+  elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного DOCX' : 'Установите LibreOffice для экспорта в PDF';
+  elements.powerPointPdfOption.title = available ? 'Создать PDF-копию исходной презентации' : 'Установите LibreOffice для экспорта в PDF';
+  updateProcessButton();
+}
+
+async function loadCapabilities() {
+  const previousPdfSupport = state.capabilities.pdfExport;
+  try {
+    const response = await fetch('/api/capabilities', { cache: 'no-store' });
+    if (!response.ok) throw new Error('PDF API недоступен');
+    const result = await response.json();
+    state.capabilities = { pdfExport: Boolean(result.pdfExport), engine: result.engine || null };
+  } catch {
+    state.capabilities = { pdfExport: false, engine: null };
+  }
+  updatePdfOptions();
+  if (!previousPdfSupport && state.capabilities.pdfExport && state.sampleFile && state.previewMode === 'docx') {
+    void loadPreview(state.sampleFile);
+  }
+}
+
+function updateProcessButton() {
+  const hasWordFiles = state.docxFiles.length > 0;
+  const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && state.capabilities.pdfExport;
+  const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
+    && state.placements.every((placement) => placement.pageIndex < state.wordAnalysis.pageCount);
+  const canProcess = hasWordFiles ? Boolean(hasWordPlacement) : canMakePowerPointPdf;
+  elements.processButton.disabled = state.processing || !canProcess;
+
+  if (state.processing) {
+    elements.processButtonText.textContent = 'Обработка…';
+    elements.processButtonArrow.hidden = true;
+    elements.processSpinner.hidden = false;
+    elements.runHint.textContent = 'Подождите, пока документы будут обработаны и собраны в архив.';
+    return;
+  }
+  elements.processButtonText.textContent = state.lastZipBlob ? 'Собрать результат ещё раз' : 'Обработать документы';
+  elements.processButtonArrow.hidden = false;
+  elements.processSpinner.hidden = true;
+
+  if (hasWordFiles && !state.assets.length) {
+    elements.runHint.textContent = 'Добавьте PNG или JPG, затем перетащите изображение на образец.';
+  } else if (hasWordFiles && !state.placements.length) {
+    elements.runHint.textContent = 'Разместите хотя бы одно изображение на странице образца.';
+  } else if (hasWordFiles && state.placements.some((placement) => placement.pageIndex >= (state.wordAnalysis?.pageCount || 1))) {
+    elements.runHint.textContent = 'На выбранной странице нет сохранённого якоря в DOCX. Перейдите на доступную страницу.';
+  } else if (hasWordFiles) {
+    elements.runHint.textContent = `Будет создано копий DOCX: ${state.docxFiles.length}${elements.wordPdfOption.checked ? ' и PDF' : ''}.`;
+  } else if (canMakePowerPointPdf) {
+    elements.runHint.textContent = `Будут созданы PDF-копии презентаций: ${state.powerPointFiles.length}.`;
+  } else if (state.powerPointFiles.length && !state.capabilities.pdfExport) {
+    elements.runHint.textContent = 'Для создания PDF-копий PowerPoint нужен LibreOffice.';
+  } else if (state.folderSelected) {
+    elements.runHint.textContent = 'В выбранной папке нет DOCX или PowerPoint для обработки.';
+  } else {
+    elements.runHint.textContent = 'Выберите папку, изображение и укажите его положение на образце.';
+  }
+}
+
+function renderAssets() {
+  elements.assetList.replaceChildren();
+  if (state.assets.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'asset-empty';
+    empty.innerHTML = '<div class="asset-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m5.5 17 4.4-4.4 2.7 2.7 2.8-3.2 3.1 3.7"/></svg></div><span>Пока нет изображений</span><small>Добавьте файл, затем перетащите его на лист</small>';
+    elements.assetList.appendChild(empty);
+  } else {
+    for (const asset of state.assets) {
+      const card = document.createElement('div');
+      card.className = `asset-card${asset.id === state.activeAssetId ? ' active' : ''}`;
+      card.draggable = true;
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      card.setAttribute('aria-label', `${asset.name}. Перетащите на лист, чтобы разместить.`);
+      card.title = 'Перетащите изображение на лист или нажмите, чтобы выбрать';
+      card.addEventListener('click', () => selectAsset(asset.id));
+      card.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          selectAsset(asset.id);
+        }
+      });
+      card.addEventListener('dragstart', (event) => {
+        event.dataTransfer?.setData('application/x-docx-sign-asset', asset.id);
+        event.dataTransfer?.setData('text/plain', asset.id);
+        if (event.dataTransfer) event.dataTransfer.effectAllowed = 'copy';
+        card.classList.add('dragging');
+      });
+      card.addEventListener('dragend', () => card.classList.remove('dragging'));
+
+      const thumbWrap = document.createElement('div');
+      thumbWrap.className = 'asset-thumb-wrap';
+      const image = document.createElement('img');
+      image.src = asset.url;
+      image.alt = '';
+      thumbWrap.appendChild(image);
+      const info = document.createElement('div');
+      info.className = 'asset-info';
+      const name = document.createElement('strong');
+      name.textContent = asset.name;
+      name.title = asset.name;
+      const details = document.createElement('small');
+      details.textContent = `${asset.width} × ${asset.height} px · ${formatBytes(asset.file.size)}`;
+      info.append(name, details);
+      const active = document.createElement('span');
+      active.className = 'asset-active-indicator';
+      active.textContent = '✓';
+      const remove = document.createElement('button');
+      remove.className = 'asset-remove';
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Удалить ${asset.name}`);
+      remove.textContent = '×';
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        removeAsset(asset.id);
+      });
+      card.append(thumbWrap, info, active, remove);
+      elements.assetList.appendChild(card);
+    }
+  }
+
+  const active = state.assets.find((asset) => asset.id === state.activeAssetId);
+  elements.activeAssetHint.hidden = !active;
+  elements.activeAssetName.textContent = active?.name || '';
+  elements.placeImageButton.disabled = state.processing || !active || !state.sampleFile || !state.wordAnalysis || !canPlaceOnCurrentPage();
+  updateProcessButton();
+}
+
+function selectAsset(assetId) {
+  state.activeAssetId = assetId;
+  renderAssets();
+  renderPlacementOverlays();
+}
+
+function removeAsset(assetId) {
+  const asset = state.assets.find((candidate) => candidate.id === assetId);
+  if (asset) URL.revokeObjectURL(asset.url);
+  state.assets = state.assets.filter((candidate) => candidate.id !== assetId);
+  state.placements = state.placements.filter((placement) => placement.assetId !== assetId);
+  if (state.activeAssetId === assetId) state.activeAssetId = state.assets[0]?.id || null;
+  if (state.selectedPlacementId && !state.placements.some((placement) => placement.id === state.selectedPlacementId)) state.selectedPlacementId = null;
+  invalidateResults();
+  renderAssets();
+  renderPlacementOverlays();
+  updatePlacementTools();
+}
+
+async function imageDimensions(file, url) {
+  const image = new Image();
+  image.decoding = 'async';
+  image.src = url;
+  await image.decode();
+  if (!image.naturalWidth || !image.naturalHeight) throw new Error('Не удалось определить размер изображения.');
+  return { width: image.naturalWidth, height: image.naturalHeight, aspectRatio: image.naturalWidth / image.naturalHeight };
+}
+
+async function addImages(files) {
+  const additions = [];
+  const errors = [];
+  for (const file of files) {
+    const extension = getSupportedImageExtension(file);
+    if (!extension) {
+      errors.push(`${file.name}: нужен PNG или JPG`);
+      continue;
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      const dimensions = await imageDimensions(file, url);
+      additions.push({
+        id: crypto.randomUUID(),
+        file,
+        name: file.name,
+        extension,
+        url,
+        ...dimensions,
+      });
+    } catch (error) {
+      URL.revokeObjectURL(url);
+      errors.push(`${file.name}: ${error.message}`);
+    }
+  }
+  state.assets.push(...additions);
+  if (additions.length) invalidateResults();
+  if (!state.activeAssetId && additions.length) state.activeAssetId = additions[0].id;
+  renderAssets();
+  if (errors.length) showToast(errors.slice(0, 2).join(' · '), 'error');
+  else if (additions.length) showToast(`Добавлено изображений: ${additions.length}`);
+}
+
+function getSelectedPlacement() {
+  return state.placements.find((placement) => placement.id === state.selectedPlacementId) || null;
+}
+
+function getAsset(assetId) {
+  return state.assets.find((asset) => asset.id === assetId) || null;
+}
+
+function pageElementForCurrentPage() {
+  if (state.previewMode === 'pdf') return state.pdfPaper;
+  return state.docxPages[state.pageIndex] || null;
+}
+
+function canPlaceOnCurrentPage() {
+  return Boolean(state.wordAnalysis && state.pageIndex < state.wordAnalysis.pageCount);
+}
+
+function getPageDimensions(element) {
+  const rect = element?.getBoundingClientRect();
+  if (!rect || !rect.width || !rect.height) return { width: 0, height: 0 };
+  return { width: rect.width, height: rect.height };
+}
+
+function normalizedImageHeight(placement, asset, pageDimensions) {
+  if (!asset || !pageDimensions.width || !pageDimensions.height || !asset.aspectRatio) return 0;
+  return placement.width * pageDimensions.width / pageDimensions.height / asset.aspectRatio;
+}
+
+function clampPlacement(placement, asset, pageDimensions) {
+  placement.width = Math.max(0.08, Math.min(0.48, placement.width));
+  placement.x = Math.max(0, Math.min(1 - placement.width, placement.x));
+  const height = normalizedImageHeight(placement, asset, pageDimensions);
+  placement.y = Math.max(0, Math.min(Math.max(0, 1 - height), placement.y));
+}
+
+function refreshSelectionClasses() {
+  const layer = pageElementForCurrentPage()?.querySelector('.signature-layer');
+  if (!layer) return;
+  for (const item of layer.querySelectorAll('.signature-placement')) {
+    item.classList.toggle('is-selected', item.dataset.placementId === state.selectedPlacementId);
+  }
+}
+
+function updatePlacementTools() {
+  const placement = getSelectedPlacement();
+  const onCurrentPage = placement?.pageIndex === state.pageIndex;
+  elements.placementTools.hidden = !onCurrentPage;
+  elements.placementGuidance.hidden = Boolean(onCurrentPage);
+  if (onCurrentPage) {
+    const percent = Math.round(placement.width * 100);
+    elements.placementWidth.value = String(percent);
+    elements.placementWidthLabel.textContent = `${percent}%`;
+    const asset = getAsset(placement.assetId);
+    elements.guidanceText.textContent = asset ? `Перетаскивайте изображение за центр; размер меняется за нижний правый угол.` : 'Выберите изображение и перетащите его на лист.';
+  } else if (!state.sampleFile) {
+    elements.guidanceText.textContent = 'Изображение можно перетащить из списка слева прямо на страницу.';
+  } else if (!state.assets.length) {
+    elements.guidanceText.textContent = 'Добавьте PNG или JPG слева, затем перетащите его на лист.';
+  } else if (!canPlaceOnCurrentPage()) {
+    elements.guidanceText.textContent = 'На этой странице DOCX не хранит точку привязки. Выберите страницу с сохранённым разрывом.';
+  } else {
+    elements.guidanceText.textContent = 'Изображение можно перетащить из списка слева прямо на страницу.';
+  }
+  const count = state.placements.length;
+  elements.placementCount.innerHTML = `<strong>${count}</strong> ${count === 1 ? 'размещение' : count > 1 && count < 5 ? 'размещения' : 'размещений'}`;
+  refreshSelectionClasses();
+  updateProcessButton();
+}
+
+function updatePlacementElement(element, placement, pageRect) {
+  const asset = getAsset(placement.assetId);
+  clampPlacement(placement, asset, pageRect);
+  element.style.left = `${placement.x * 100}%`;
+  element.style.top = `${placement.y * 100}%`;
+  element.style.width = `${placement.width * 100}%`;
+}
+
+function removePlacement(placementId) {
+  state.placements = state.placements.filter((placement) => placement.id !== placementId);
+  if (state.selectedPlacementId === placementId) state.selectedPlacementId = null;
+  invalidateResults();
+  renderPlacementOverlays();
+  updatePlacementTools();
+}
+
+function attachPlacementInteractions(element, placement, pageElement) {
+  element.addEventListener('pointerdown', (event) => {
+    if (event.target.closest('.placement-remove')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const resize = Boolean(event.target.closest('.resize-handle'));
+    state.selectedPlacementId = placement.id;
+    refreshSelectionClasses();
+    updatePlacementTools();
+    const rect = pageElement.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startLeft = placement.x;
+    const startTop = placement.y;
+    const startWidth = placement.width;
+    const mode = resize ? 'resize' : 'move';
+    let invalidated = false;
+    element.setPointerCapture?.(event.pointerId);
+
+    const onMove = (moveEvent) => {
+      if (!invalidated) {
+        invalidateResults();
+        invalidated = true;
+      }
+      if (mode === 'move') {
+        placement.x = startLeft + (moveEvent.clientX - startX) / rect.width;
+        placement.y = startTop + (moveEvent.clientY - startY) / rect.height;
+      } else {
+        placement.width = startWidth + (moveEvent.clientX - startX) / rect.width;
+      }
+      updatePlacementElement(element, placement, rect);
+      const percent = Math.round(placement.width * 100);
+      elements.placementWidth.value = String(percent);
+      elements.placementWidthLabel.textContent = `${percent}%`;
+      updateProcessButton();
+    };
+    const finish = () => {
+      element.removeEventListener('pointermove', onMove);
+      element.removeEventListener('pointerup', finish);
+      element.removeEventListener('pointercancel', finish);
+      element.releasePointerCapture?.(event.pointerId);
+      updatePlacementTools();
+    };
+    element.addEventListener('pointermove', onMove);
+    element.addEventListener('pointerup', finish, { once: true });
+    element.addEventListener('pointercancel', finish, { once: true });
+  });
+
+  element.addEventListener('click', (event) => {
+    if (event.target.closest('.placement-remove')) return;
+    event.stopPropagation();
+    state.selectedPlacementId = placement.id;
+    refreshSelectionClasses();
+    updatePlacementTools();
+  });
+}
+
+function renderPlacementOverlays() {
+  const pageElement = pageElementForCurrentPage();
+  if (!pageElement || state.previewHost.hidden) return;
+  pageElement.querySelector('.signature-layer')?.remove();
+  const pageRect = getPageDimensions(pageElement);
+  const layer = document.createElement('div');
+  layer.className = 'signature-layer';
+  layer.setAttribute('aria-label', 'Слой размещённых изображений');
+  const current = state.placements.filter((placement) => placement.pageIndex === state.pageIndex);
+
+  for (const placement of current) {
+    const asset = getAsset(placement.assetId);
+    if (!asset) continue;
+    const item = document.createElement('div');
+    item.className = `signature-placement${placement.id === state.selectedPlacementId ? ' is-selected' : ''}`;
+    item.dataset.placementId = placement.id;
+    item.tabIndex = 0;
+    item.setAttribute('role', 'button');
+    item.setAttribute('aria-label', `${asset.name}, размещение ${Math.round(placement.x * 100)} процентов слева и ${Math.round(placement.y * 100)} процентов сверху`);
+    updatePlacementElement(item, placement, pageRect);
+
+    const image = document.createElement('img');
+    image.src = asset.url;
+    image.alt = asset.name;
+    image.draggable = false;
+    item.appendChild(image);
+
+    const remove = document.createElement('button');
+    remove.className = 'placement-remove';
+    remove.type = 'button';
+    remove.setAttribute('aria-label', `Удалить размещение ${asset.name}`);
+    remove.innerHTML = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3 3 6 6m0-6L3 9"/></svg>';
+    remove.addEventListener('pointerdown', (event) => event.stopPropagation());
+    remove.addEventListener('click', (event) => {
+      event.stopPropagation();
+      removePlacement(placement.id);
+    });
+    item.appendChild(remove);
+
+    const resize = document.createElement('span');
+    resize.className = 'resize-handle';
+    resize.setAttribute('aria-label', 'Изменить размер');
+    item.appendChild(resize);
+    attachPlacementInteractions(item, placement, pageElement);
+    layer.appendChild(item);
+  }
+
+  pageElement.appendChild(layer);
+  pageElement.onclick = (event) => {
+    if (!event.target.closest?.('.signature-placement')) {
+      state.selectedPlacementId = null;
+      updatePlacementTools();
+    }
+  };
+  updatePlacementTools();
+}
+
+function addPlacement(assetId, coordinates = null) {
+  const asset = getAsset(assetId);
+  const pageElement = pageElementForCurrentPage();
+  if (!asset || !pageElement || !state.sampleFile) return;
+  if (!canPlaceOnCurrentPage()) {
+    showToast('В DOCX нет сохранённой точки привязки для этой страницы. Выберите страницу с разрывом.', 'error');
+    return;
+  }
+  const pageDimensions = getPageDimensions(pageElement);
+  let width = 0.24;
+  const maxWidthForTallImage = 0.16 * asset.aspectRatio * (pageDimensions.height / Math.max(1, pageDimensions.width));
+  width = Math.min(width, maxWidthForTallImage);
+  width = Math.max(0.08, width);
+  const imageHeight = width * pageDimensions.width / Math.max(1, pageDimensions.height) / asset.aspectRatio;
+  const placement = {
+    id: crypto.randomUUID(),
+    assetId,
+    pageIndex: state.pageIndex,
+    x: coordinates?.center ? coordinates.x - width / 2 : coordinates?.x ?? 0.68,
+    y: coordinates?.center ? coordinates.y - imageHeight / 2 : coordinates?.y ?? 0.74,
+    width,
+  };
+  clampPlacement(placement, asset, pageDimensions);
+  invalidateResults();
+  state.placements.push(placement);
+  state.selectedPlacementId = placement.id;
+  renderPlacementOverlays();
+  updatePlacementTools();
+}
+
+function handleDrop(pageElement, event, pageIndex) {
+  event.preventDefault();
+  pageElement.classList.remove('page-drop-active');
+  const assetId = event.dataTransfer?.getData('application/x-docx-sign-asset') || event.dataTransfer?.getData('text/plain');
+  if (!assetId) return;
+  const asset = getAsset(assetId);
+  if (!asset) return;
+  const rect = pageElement.getBoundingClientRect();
+  const width = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  const height = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+  state.pageIndex = pageIndex;
+  if (state.previewMode === 'docx') {
+    state.docxPages.forEach((page, index) => { page.hidden = index !== pageIndex; });
+  }
+  updatePreviewControls();
+  renderPlacementOverlays();
+  addPlacement(assetId, { x: width, y: height, center: true });
+}
+
+function attachDropHandlers(pageElement, pageIndex) {
+  pageElement.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    pageElement.classList.add('page-drop-active');
+  });
+  pageElement.addEventListener('dragleave', (event) => {
+    if (!pageElement.contains(event.relatedTarget)) pageElement.classList.remove('page-drop-active');
+  });
+  pageElement.addEventListener('drop', (event) => handleDrop(pageElement, event, pageIndex));
+  pageElement.addEventListener('dblclick', (event) => {
+    if (!state.activeAssetId || event.target.closest('.signature-placement')) return;
+    const rect = pageElement.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    addPlacement(state.activeAssetId, { x, y, center: true });
+  });
+}
+
+function updatePreviewControls() {
+  const count = Math.max(1, state.previewPageCount || 1);
+  const page = Math.min(state.pageIndex + 1, count);
+  elements.pageControl.hidden = !state.sampleFile || count <= 1;
+  elements.currentPageNumber.textContent = String(page);
+  elements.totalPageNumber.textContent = String(count);
+  elements.previousPageButton.disabled = state.processing || state.pageIndex <= 0;
+  elements.nextPageButton.disabled = state.processing || state.pageIndex >= count - 1;
+  elements.zoomOutButton.disabled = state.processing || state.zoom <= 0.55;
+  elements.zoomInButton.disabled = state.processing || state.zoom >= 1.3;
+  elements.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+  elements.placeImageButton.disabled = state.processing || !state.activeAssetId || !state.sampleFile || !canPlaceOnCurrentPage();
+}
+
+function setPreviewStatus(text, approximate = false) {
+  elements.previewStatus.hidden = !text;
+  elements.previewStatus.classList.toggle('approximate', approximate);
+  elements.previewStatusText.textContent = text || '';
+}
+
+function setSampleFile(file) {
+  state.sampleFile = file;
+  state.pageIndex = 0;
+  state.docxPages = [];
+  state.pdfDocument = null;
+  state.pdfPaper = null;
+  state.wordAnalysis = null;
+  state.previewMode = null;
+  state.previewPageCount = 1;
+  state.selectedPlacementId = null;
+  elements.docxStyles.replaceChildren();
+  elements.docxPreviewMount.replaceChildren();
+  elements.pdfPreviewMount.replaceChildren();
+  elements.sampleSelect.value = String(state.docxFiles.indexOf(file));
+  updatePreviewControls();
+  updatePlacementTools();
+  updateProcessButton();
+  if (file) void loadPreview(file);
+}
+
+async function getWordAnalysis(file) {
+  const buffer = await file.arrayBuffer();
+  const zip = await JSZip.loadAsync(buffer);
+  const entry = zip.file('word/document.xml');
+  if (!entry) throw new Error('В архиве не найден документ Word (word/document.xml).');
+  const xml = new DOMParser().parseFromString(await entry.async('string'), 'application/xml');
+  const parseError = xml.getElementsByTagName('parsererror')[0];
+  if (parseError) throw new Error('Файл DOCX содержит повреждённый XML.');
+  return { analysis: analyzeWordXml(xml), buffer };
+}
+
+async function convertToPdf(blobOrFile, filename) {
+  const body = blobOrFile instanceof ArrayBuffer || blobOrFile instanceof Uint8Array
+    ? blobOrFile
+    : await blobOrFile.arrayBuffer();
+  const response = await fetch(`/api/convert-to-pdf?filename=${encodeURIComponent(filename)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body,
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.error || `Не удалось создать PDF (${response.status}).`);
+  }
+  return response.blob();
+}
+
+async function renderPdfDocument(pdfBlob, token) {
+  const data = new Uint8Array(await pdfBlob.arrayBuffer());
+  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  if (token !== state.renderToken) return false;
+  state.pdfDocument = pdf;
+  state.previewMode = 'pdf';
+  state.previewPageCount = pdf.numPages;
+  state.pageIndex = Math.min(state.pageIndex, pdf.numPages - 1);
+  elements.docxPreviewMount.hidden = true;
+  elements.pdfPreviewMount.hidden = false;
+  elements.docxPreviewMount.replaceChildren();
+  elements.docxStyles.replaceChildren();
+  setPreviewStatus('Точный просмотр · LibreOffice', false);
+  await renderCurrentPdfPage(token);
+  return true;
+}
+
+async function renderCurrentPdfPage(expectedToken = state.renderToken) {
+  if (!state.pdfDocument || expectedToken !== state.renderToken) return;
+  const pageNumber = Math.min(state.pageIndex + 1, state.pdfDocument.numPages);
+  const page = await state.pdfDocument.getPage(pageNumber);
+  if (expectedToken !== state.renderToken) return;
+  const baseViewport = page.getViewport({ scale: 1 });
+  const availableWidth = Math.max(280, elements.canvasArea.clientWidth - 80);
+  const fitScale = Math.min(1.35, availableWidth / baseViewport.width);
+  const displayScale = fitScale * state.zoom;
+  const viewport = page.getViewport({ scale: displayScale });
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  const paper = document.createElement('div');
+  paper.className = 'pdf-paper';
+  paper.style.width = `${viewport.width}px`;
+  paper.style.height = `${viewport.height}px`;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(viewport.width * pixelRatio);
+  canvas.height = Math.round(viewport.height * pixelRatio);
+  canvas.style.width = `${viewport.width}px`;
+  canvas.style.height = `${viewport.height}px`;
+  const context = canvas.getContext('2d', { alpha: false });
+  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  paper.appendChild(canvas);
+  elements.pdfPreviewMount.replaceChildren(paper);
+  state.pdfPaper = paper;
+  attachDropHandlers(paper, state.pageIndex);
+  const layer = document.createElement('div');
+  layer.className = 'signature-layer';
+  paper.appendChild(layer);
+  await page.render({ canvasContext: context, viewport }).promise;
+  if (expectedToken !== state.renderToken) return;
+  renderPlacementOverlays();
+}
+
+async function renderDocxFallback(file, token) {
+  const buffer = await file.arrayBuffer();
+  if (token !== state.renderToken) return false;
+  elements.pdfPreviewMount.hidden = true;
+  elements.docxPreviewMount.hidden = false;
+  elements.docxPreviewMount.replaceChildren();
+  elements.docxStyles.replaceChildren();
+  await renderAsync(buffer, elements.docxPreviewMount, elements.docxStyles, {
+    breakPages: true,
+    ignoreLastRenderedPageBreak: false,
+    ignoreWidth: false,
+    ignoreHeight: false,
+    renderHeaders: true,
+    renderFooters: true,
+    renderFootnotes: true,
+    renderEndnotes: true,
+  });
+  if (token !== state.renderToken) return false;
+  state.previewMode = 'docx';
+  state.docxPages = Array.from(elements.docxPreviewMount.querySelectorAll('section.docx'));
+  state.docxPages.forEach((page, index) => {
+    page.hidden = index !== state.pageIndex;
+    attachDropHandlers(page, index);
+  });
+  state.previewPageCount = Math.max(1, state.docxPages.length);
+  elements.docxPreviewMount.style.zoom = String(state.zoom);
+  setPreviewStatus('Структурный просмотр · вёрстка может отличаться', true);
+  updatePreviewControls();
+  renderPlacementOverlays();
+  return true;
+}
+
+async function loadPreview(file) {
+  state.renderToken += 1;
+  const token = state.renderToken;
+  state.previewLoading = true;
+  state.previewMode = null;
+  state.pdfDocument = null;
+  state.pdfPaper = null;
+  state.docxPages = [];
+  setPreviewStatus('', false);
+  elements.previewError.hidden = true;
+  elements.previewLoading.hidden = false;
+  elements.previewHost.hidden = true;
+  elements.emptyState.hidden = true;
+  elements.noDocxState.hidden = true;
+  elements.docxPreviewMount.replaceChildren();
+  elements.pdfPreviewMount.replaceChildren();
+  elements.docxStyles.replaceChildren();
+  elements.docxPreviewMount.hidden = true;
+  elements.pdfPreviewMount.hidden = true;
+  elements.sampleSelect.title = relativePath(file);
+  try {
+    const { analysis, buffer } = await getWordAnalysis(file);
+    if (token !== state.renderToken) return;
+    state.wordAnalysis = analysis;
+    state.pageIndex = 0;
+    elements.previewHost.hidden = false;
+
+    if (state.capabilities.pdfExport) {
+      try {
+        const pdf = await convertToPdf(buffer, file.name);
+        if (token !== state.renderToken) return;
+        await renderPdfDocument(pdf, token);
+        if (token !== state.renderToken) return;
+        state.previewLoading = false;
+        elements.previewLoading.hidden = true;
+        updatePreviewControls();
+        updatePlacementTools();
+        updateProcessButton();
+        return;
+      } catch (error) {
+        if (token !== state.renderToken) return;
+        console.warn('PDF preview unavailable, falling back to DOCX renderer:', error);
+      }
+    }
+
+    const rendered = await renderDocxFallback(file, token);
+    if (!rendered || token !== state.renderToken) return;
+    state.previewLoading = false;
+    elements.previewLoading.hidden = true;
+    elements.previewHost.hidden = false;
+    updatePreviewControls();
+    updatePlacementTools();
+    updateProcessButton();
+  } catch (error) {
+    if (token !== state.renderToken) return;
+    state.previewLoading = false;
+    elements.previewLoading.hidden = true;
+    elements.previewHost.hidden = true;
+    elements.previewError.hidden = false;
+    elements.previewErrorTitle.textContent = 'Не удалось открыть документ';
+    elements.previewErrorText.textContent = error.message || 'Проверьте, что файл не повреждён и имеет формат DOCX.';
+    setPreviewStatus('', false);
+    updateProcessButton();
+  }
+}
+
+function changePage(nextPage) {
+  const target = Math.max(0, Math.min(state.previewPageCount - 1, nextPage));
+  if (target === state.pageIndex) return;
+  state.pageIndex = target;
+  state.selectedPlacementId = null;
+  if (state.previewMode === 'docx') {
+    state.docxPages.forEach((page, index) => { page.hidden = index !== state.pageIndex; });
+    renderPlacementOverlays();
+  } else if (state.previewMode === 'pdf') {
+    renderCurrentPdfPage(state.renderToken).catch((error) => showToast(error.message, 'error'));
+  }
+  updatePreviewControls();
+  updatePlacementTools();
+}
+
+function changeZoom(delta) {
+  state.zoom = Math.max(0.55, Math.min(1.3, Math.round((state.zoom + delta) * 100) / 100));
+  elements.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+  if (state.previewMode === 'docx') {
+    elements.docxPreviewMount.style.zoom = String(state.zoom);
+  } else if (state.previewMode === 'pdf') {
+    renderCurrentPdfPage(state.renderToken).catch((error) => showToast(error.message, 'error'));
+  }
+}
+
+function processSourceFolder(files) {
+  state.folderSelected = true;
+  state.sourceFiles = files.filter(isSupportedDocument).sort((a, b) => {
+    const aPath = a.webkitRelativePath || a.name;
+    const bPath = b.webkitRelativePath || b.name;
+    return aPath.localeCompare(bPath, 'ru');
+  });
+  state.docxFiles = state.sourceFiles.filter((file) => extensionOf(file) === 'docx');
+  state.powerPointFiles = state.sourceFiles.filter((file) => ['ppt', 'pptx'].includes(extensionOf(file)));
+  state.rootName = files.find((file) => file.webkitRelativePath)?.webkitRelativePath.split('/')[0] || 'Выбранная папка';
+  state.placements = [];
+  state.selectedPlacementId = null;
+  state.lastZipBlob = null;
+  state.lastResult = null;
+  elements.resultsPanel.hidden = true;
+  elements.downloadAgainButton.hidden = true;
+  renderFolderSummary();
+  renderSampleSelect();
+  if (state.docxFiles.length) {
+    elements.emptyState.hidden = true;
+    elements.noDocxState.hidden = true;
+    setSampleFile(state.docxFiles[0]);
+  } else {
+    state.sampleFile = null;
+    state.wordAnalysis = null;
+    state.previewMode = null;
+    state.previewPageCount = 1;
+    state.docxPages = [];
+    state.pdfDocument = null;
+    elements.previewHost.hidden = true;
+    elements.previewLoading.hidden = true;
+    elements.previewError.hidden = true;
+    elements.emptyState.hidden = true;
+    elements.noDocxState.hidden = false;
+    setPreviewStatus('', false);
+  }
+  updatePlacementTools();
+  updateProcessButton();
+  if (!state.sourceFiles.length) showToast('В папке не найдены DOCX, PPTX или PPT.', 'error');
+}
+
+function setProcessing(value) {
+  state.processing = value;
+  elements.progressWrap.hidden = !value;
+  elements.resultsPanel.hidden = !value && !state.lastResult;
+  elements.chooseFolderButton.disabled = value;
+  elements.changeFolderButton.disabled = value;
+  elements.emptyChooseFolderButton.disabled = value;
+  elements.folderInput.disabled = value;
+  elements.addImagesButton.disabled = value;
+  elements.imageInput.disabled = value;
+  elements.sampleSelect.disabled = value || state.docxFiles.length === 0;
+  elements.wordPdfOption.disabled = value || !state.capabilities.pdfExport;
+  elements.powerPointPdfOption.disabled = value || !state.capabilities.pdfExport;
+  elements.previewHost.style.pointerEvents = value ? 'none' : '';
+  elements.assetList.classList.toggle('locked', value);
+  elements.placementWidth.disabled = value;
+  elements.deletePlacementButton.disabled = value;
+  updatePreviewControls();
+  updateProcessButton();
+}
+
+function updateProgress(completed, total, label) {
+  const percentage = total > 0 ? Math.round((completed / total) * 100) : 0;
+  elements.progressFill.style.width = `${percentage}%`;
+  elements.progressLabel.textContent = label;
+}
+
+function addResultLine(name, status, message = '') {
+  const item = document.createElement('li');
+  item.className = status;
+  const marker = document.createElement('span');
+  marker.className = 'result-status';
+  marker.textContent = status === 'error' ? '×' : status === 'warning' ? '!' : '✓';
+  const label = document.createElement('span');
+  label.className = 'result-name';
+  label.textContent = message ? `${name} — ${message}` : name;
+  item.append(marker, label);
+  elements.resultList.appendChild(item);
+}
+
+function outputPathFor(file) {
+  return relativePath(file).replace(/^\/+/, '');
+}
+
+function siblingPdfPath(file) {
+  const path = outputPathFor(file);
+  return path.replace(/\.(docx|pptx|ppt)$/i, '.pdf');
+}
+
+function uniqueArchivePath(zip, requestedPath, label = 'копия') {
+  if (!zip.file(requestedPath)) return requestedPath;
+  const slash = requestedPath.lastIndexOf('/');
+  const directory = slash >= 0 ? requestedPath.slice(0, slash + 1) : '';
+  const filename = slash >= 0 ? requestedPath.slice(slash + 1) : requestedPath;
+  const dot = filename.lastIndexOf('.');
+  const base = dot > 0 ? filename.slice(0, dot) : filename;
+  const extension = dot > 0 ? filename.slice(dot) : '';
+  let index = 1;
+  let candidate = `${directory}${base} (${label})${extension}`;
+  while (zip.file(candidate)) {
+    index += 1;
+    candidate = `${directory}${base} (${label} ${index})${extension}`;
+  }
+  return candidate;
+}
+
+async function convertFileToPdfBytes(input, name) {
+  const pdfBlob = await convertToPdf(input, name);
+  return new Uint8Array(await pdfBlob.arrayBuffer());
+}
+
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function dateStamp() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+async function processBatch() {
+  if (state.processing) return;
+  if (state.docxFiles.length && !state.placements.length) {
+    showToast('Сначала разместите изображение на странице образца.', 'error');
+    return;
+  }
+  if (state.docxFiles.length && (!state.wordAnalysis || state.placements.some((placement) => placement.pageIndex >= state.wordAnalysis.pageCount))) {
+    showToast('Выберите страницу с сохранённой точкой привязки в DOCX.', 'error');
+    return;
+  }
+  const doWordPdf = state.capabilities.pdfExport && elements.wordPdfOption.checked;
+  const doPowerPointPdf = state.capabilities.pdfExport && elements.powerPointPdfOption.checked;
+  if (!state.docxFiles.length && !(state.powerPointFiles.length && doPowerPointPdf)) {
+    showToast('Выберите DOCX для обработки или включите PDF для PowerPoint.', 'error');
+    return;
+  }
+  const wordFiles = [...state.docxFiles];
+  const powerPointFiles = [...state.powerPointFiles];
+  const placements = state.placements.map((placement) => ({ ...placement }));
+  const assets = [...state.assets];
+
+  const zip = new JSZip();
+  const report = [];
+  const tasks = wordFiles.length + (doPowerPointPdf ? powerPointFiles.length : 0);
+  let completed = 0;
+  state.lastZipBlob = null;
+  state.lastResult = null;
+  elements.resultList.replaceChildren();
+  elements.resultsTitle.textContent = 'Обработка документов';
+  elements.resultsSummary.textContent = `0 из ${tasks}`;
+  elements.downloadAgainButton.hidden = true;
+  elements.resultsPanel.hidden = false;
+  setProcessing(true);
+  updateProgress(0, tasks, 'Подготовка файлов…');
+
+  try {
+    if (wordFiles.length) {
+      for (const file of wordFiles) {
+        const displayName = outputPathFor(file);
+        try {
+          updateProgress(completed, tasks, `Добавляем изображения: ${displayName}`);
+          const input = await file.arrayBuffer();
+          const modified = await addImagesToDocx(input, placements, assets);
+          zip.file(displayName, modified);
+          report.push({ name: displayName, status: 'success', message: 'DOCX создан' });
+          addResultLine(displayName, 'success', 'DOCX');
+
+          if (doWordPdf) {
+            try {
+              updateProgress(completed, tasks, `Создаём PDF: ${displayName}`);
+              const pdfBytes = await convertFileToPdfBytes(modified, file.name);
+              const pdfPath = uniqueArchivePath(zip, siblingPdfPath(file), 'Word PDF');
+              zip.file(pdfPath, pdfBytes);
+              report.push({ name: pdfPath, status: 'success', message: 'PDF создан' });
+              addResultLine(pdfPath, 'success', 'PDF');
+            } catch (error) {
+              report.push({ name: displayName, status: 'warning', message: `DOCX готов, PDF не создан: ${error.message}` });
+              addResultLine(displayName, 'warning', `PDF не создан: ${error.message}`);
+            }
+          }
+        } catch (error) {
+          report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось обработать DOCX' });
+          addResultLine(displayName, 'error', error.message || 'Не удалось обработать DOCX');
+        }
+        completed += 1;
+        updateProgress(completed, tasks, `Обработано ${completed} из ${tasks}`);
+        elements.resultsSummary.textContent = `${completed} из ${tasks}`;
+      }
+    }
+
+    if (doPowerPointPdf) {
+      for (const file of powerPointFiles) {
+        const requestedPath = siblingPdfPath(file);
+        let displayName = requestedPath;
+        try {
+          updateProgress(completed, tasks, `Экспорт PowerPoint в PDF: ${outputPathFor(file)}`);
+          const pdfBytes = await convertFileToPdfBytes(file, file.name);
+          displayName = uniqueArchivePath(zip, requestedPath, 'PowerPoint');
+          zip.file(displayName, pdfBytes);
+          report.push({ name: displayName, status: 'success', message: 'PDF создан, презентация не изменена' });
+          addResultLine(displayName, 'success', 'PDF · исходный файл не изменён');
+        } catch (error) {
+          report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось создать PDF' });
+          addResultLine(displayName, 'error', error.message || 'Не удалось создать PDF');
+        }
+        completed += 1;
+        updateProgress(completed, tasks, `Обработано ${completed} из ${tasks}`);
+        elements.resultsSummary.textContent = `${completed} из ${tasks}`;
+      }
+    }
+
+    const outputCount = Object.keys(zip.files).filter((name) => !zip.files[name].dir).length;
+    if (outputCount === 0) {
+      state.lastResult = { report, outputCount: 0 };
+      elements.resultsTitle.textContent = 'Не удалось создать результат';
+      elements.resultsSummary.textContent = 'Нет файлов для архива';
+      if (!report.length) addResultLine('Нет созданных файлов', 'error');
+      throw new Error('Ни один файл не был обработан. Проверьте сообщения выше.');
+    }
+
+    updateProgress(completed, tasks, 'Упаковываем результаты в ZIP…');
+    const archive = await zip.generateAsync({
+      type: 'blob',
+      mimeType: 'application/zip',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 5 },
+    }, (metadata) => {
+      elements.progressFill.style.width = `${Math.max(0, Math.min(100, Math.round(metadata.percent)))}%`;
+      elements.progressLabel.textContent = `Собираем архив… ${Math.round(metadata.percent)}%`;
+    });
+    const archiveName = `Результат-${dateStamp()}.zip`;
+    state.lastZipBlob = archive;
+    state.lastZipName = archiveName;
+    state.lastResult = { report, outputCount };
+    triggerDownload(archive, archiveName);
+    const errors = report.filter((item) => item.status === 'error').length;
+    const warnings = report.filter((item) => item.status === 'warning').length;
+    elements.resultsTitle.textContent = errors || warnings ? 'Архив собран с замечаниями' : 'Готово — архив скачан';
+    elements.resultsSummary.textContent = `${outputCount} файлов · ${formatBytes(archive.size)}`;
+    elements.downloadAgainButton.hidden = false;
+    updateProgress(tasks, tasks, `Архив ${archiveName} скачан`);
+    elements.runHint.textContent = errors ? `Архив создан; ошибок: ${errors}. Проверьте отчёт.` : 'Архив готов. Оригиналы в выбранной папке не изменялись.';
+  } catch (error) {
+    if (!state.lastResult) {
+      state.lastResult = { report, outputCount: 0 };
+      elements.resultsTitle.textContent = 'Обработка остановлена';
+      elements.resultsSummary.textContent = error.message || 'Не удалось собрать архив';
+    }
+    if (report.length === 0) addResultLine('Обработка', 'error', error.message || 'Не удалось создать архив');
+  } finally {
+    setProcessing(false);
+    elements.progressWrap.hidden = false;
+  }
+}
+
+function maybeClearPlacementsForSampleChange() {
+  if (!state.placements.length) return true;
+  const accepted = window.confirm('Положение изображений задано по образцу. При смене образца размещения будут удалены. Продолжить?');
+  if (!accepted) return false;
+  state.placements = [];
+  state.selectedPlacementId = null;
+  return true;
+}
+
+function attachEvents() {
+  const openFolderPicker = () => elements.folderInput.click();
+  elements.chooseFolderButton.addEventListener('click', openFolderPicker);
+  elements.changeFolderButton.addEventListener('click', openFolderPicker);
+  elements.emptyChooseFolderButton.addEventListener('click', openFolderPicker);
+  elements.folderInput.addEventListener('change', () => {
+    const files = Array.from(elements.folderInput.files || []);
+    if (!files.length) return;
+    processSourceFolder(files);
+    elements.folderInput.value = '';
+  });
+
+  elements.addImagesButton.addEventListener('click', () => elements.imageInput.click());
+  elements.imageInput.addEventListener('change', async () => {
+    const files = Array.from(elements.imageInput.files || []);
+    if (files.length) await addImages(files);
+    elements.imageInput.value = '';
+  });
+
+  elements.sampleSelect.addEventListener('change', () => {
+    const index = Number(elements.sampleSelect.value);
+    const file = state.docxFiles[index];
+    if (!file || file === state.sampleFile) return;
+    if (!maybeClearPlacementsForSampleChange()) {
+      renderSampleSelect();
+      return;
+    }
+    invalidateResults();
+    setSampleFile(file);
+  });
+
+  elements.placeImageButton.addEventListener('click', () => {
+    if (state.activeAssetId) addPlacement(state.activeAssetId);
+  });
+  elements.previousPageButton.addEventListener('click', () => changePage(state.pageIndex - 1));
+  elements.nextPageButton.addEventListener('click', () => changePage(state.pageIndex + 1));
+  elements.zoomOutButton.addEventListener('click', () => changeZoom(-0.1));
+  elements.zoomInButton.addEventListener('click', () => changeZoom(0.1));
+  elements.placementWidth.addEventListener('input', () => {
+    const placement = getSelectedPlacement();
+    if (!placement || placement.pageIndex !== state.pageIndex) return;
+    const page = pageElementForCurrentPage();
+    invalidateResults();
+    placement.width = Number(elements.placementWidth.value) / 100;
+    const pageRect = getPageDimensions(page);
+    const element = page?.querySelector(`[data-placement-id="${CSS.escape(placement.id)}"]`);
+    if (element) updatePlacementElement(element, placement, pageRect);
+    elements.placementWidthLabel.textContent = `${Math.round(placement.width * 100)}%`;
+    updateProcessButton();
+  });
+  elements.deletePlacementButton.addEventListener('click', () => {
+    if (state.selectedPlacementId) removePlacement(state.selectedPlacementId);
+  });
+  elements.processButton.addEventListener('click', () => { void processBatch(); });
+  elements.downloadAgainButton.addEventListener('click', () => {
+    if (state.lastZipBlob) triggerDownload(state.lastZipBlob, state.lastZipName || `Результат-${dateStamp()}.zip`);
+  });
+  const onExportOptionChange = () => {
+    invalidateResults();
+    updateProcessButton();
+  };
+  elements.wordPdfOption.addEventListener('change', onExportOptionChange);
+  elements.powerPointPdfOption.addEventListener('change', onExportOptionChange);
+  elements.helpButton.addEventListener('click', () => elements.helpDialog.showModal());
+  elements.helpDialog.addEventListener('click', (event) => {
+    if (event.target === elements.helpDialog) elements.helpDialog.close();
+  });
+  document.addEventListener('keydown', (event) => {
+    if ((event.key === 'Delete' || event.key === 'Backspace') && state.selectedPlacementId && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+      event.preventDefault();
+      removePlacement(state.selectedPlacementId);
+    }
+    if (event.key === 'Escape' && elements.helpDialog.open) elements.helpDialog.close();
+  });
+  if ('ResizeObserver' in window) {
+    const resize = new ResizeObserver(() => {
+      if (state.previewMode === 'pdf' && !state.previewLoading) {
+        clearTimeout(resize.timer);
+        resize.timer = setTimeout(() => renderCurrentPdfPage(state.renderToken).catch(() => {}), 100);
+      }
+    });
+    resize.observe(elements.canvasArea);
+  }
+}
+
+attachEvents();
+renderAssets();
+renderFolderSummary();
+updatePreviewControls();
+setPreviewSurface({ empty: true });
+loadCapabilities();
