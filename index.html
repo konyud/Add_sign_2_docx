@@ -24,9 +24,9 @@
           </div>
         </div>
         <div class="topbar-right">
-          <div class="privacy-badge" title="Документы обрабатываются приложением на этом устройстве">
+          <div class="privacy-badge" id="privacyBadge" title="Проверяем место запуска приложения">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.4 3.8 5v4.3c0 4 2.7 6.8 6.2 8.3 3.5-1.5 6.2-4.3 6.2-8.3V5L10 2.4Z"/><path d="m7.4 9.8 1.7 1.7 3.6-3.8"/></svg>
-            <span>Файлы не загружаются в облако</span>
+            <span id="privacyMessage">Проверяем место запуска…</span>
           </div>
           <button class="icon-button help-button" id="helpButton" type="button" aria-label="Как это работает" title="Как это работает">
             <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.25"/><path d="M7.9 7.5a2.2 2.2 0 1 1 3.1 2c-.7.3-1 .8-1 1.5M10 13.7v.1"/></svg>
@@ -128,6 +128,12 @@
                   <input type="checkbox" id="powerPointPdfOption" />
                   <span class="toggle" aria-hidden="true"></span>
                 </label>
+                <label class="option-row direct-save-row" id="directSaveRow">
+                  <span class="option-icon direct-option-icon" aria-hidden="true">↧</span>
+                  <span class="option-copy"><strong>Сохранять сразу в папку</strong><small id="directSaveNote">Для тысяч файлов — без большого ZIP</small></span>
+                  <input type="checkbox" id="directSaveOption" />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
               </div>
               <div id="libreOfficeNotice" class="engine-notice" hidden>
                 <span class="notice-dot"></span>
@@ -155,7 +161,7 @@
               <span id="processButtonText">Обработать документы</span>
               <svg id="processButtonArrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>
             </button>
-            <div class="output-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 3 3.9v3.5c0 3.2 2.2 5.4 5 6.7 2.8-1.3 5-3.5 5-6.7V3.9L8 1.8Z"/><path d="m6 7.8 1.3 1.3 2.8-3"/></svg>Результат — ZIP-архив. Оригиналы не перезаписываются.</div>
+            <div class="output-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 3 3.9v3.5c0 3.2 2.2 5.4 5 6.7 2.8-1.3 5-3.5 5-6.7V3.9L8 1.8Z"/><path d="m6 7.8 1.3 1.3 2.8-3"/></svg><span id="outputNote">Результат — ZIP-архив. Оригиналы не перезаписываются.</span></div>
           </div>
         </aside>
 
@@ -217,6 +223,8 @@
               <div class="error-icon">!</div>
               <strong id="previewErrorTitle">Не удалось открыть документ</strong>
               <p id="previewErrorText"></p>
+              <button id="retryPreviewButton" class="retry-preview-button" type="button">Попробовать снова</button>
+              <small>Если ошибка повторится, пришлите её точный текст и обезличенный DOCX для проверки.</small>
             </div>
 
             <div id="previewHost" class="preview-host" hidden>
@@ -251,9 +259,9 @@
         <ol>
           <li><b>Выберите папку.</b> Приложение найдёт DOCX и PowerPoint во всех вложенных папках.</li>
           <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Размер можно изменить за уголок или ползунком.</li>
-          <li><b>Соберите результат.</b> Скачайте ZIP с копиями документов и выбранными PDF. Исходники не перезаписываются.</li>
+          <li><b>Соберите результат.</b> По умолчанию скачивается ZIP; режим прямого сохранения создаёт отдельную папку с копиями. Исходники не перезаписываются.</li>
         </ol>
-        <p class="dialog-note">Файлы обрабатываются в браузере. Для экспорта PDF нужен LibreOffice на компьютере, где запущено приложение.</p>
+        <p class="dialog-note">Для полностью локальной работы откройте приложение на localhost. Для тысяч файлов включите прямое сохранение: DOCX обрабатываются по одному без большого ZIP в памяти. PDF-предпросмотр и экспорт используют API приложения: на localhost данные остаются на этом компьютере, в Arena-превью образец (для просмотра) и файлы (для PDF-экспорта) отправляются удалённому серверу. Не выбирайте там реальные документы.</p>
         <button class="dialog-ok" value="close">Понятно</button>
       </form>
     </dialog>

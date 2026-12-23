@@ -43,7 +43,9 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .brand-copy span { color: var(--muted); font-size: 10px; letter-spacing: .035em; }
 .topbar-right { display: flex; align-items: center; gap: 15px; }
 .privacy-badge { display: inline-flex; align-items: center; gap: 7px; color: #5f807c; font-size: 11px; font-weight: 570; background: #f3f8f7; border: 1px solid #e2efed; border-radius: 20px; padding: 7px 10px; }
-.privacy-badge svg { width: 16px; height: 16px; fill: none; stroke: #368b81; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
+.privacy-badge svg { width: 16px; height: 16px; flex: 0 0 16px; fill: none; stroke: #368b81; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
+.privacy-badge[data-mode="remote"] { color: #966f48; background: #fbf7f1; border-color: #efe4d5; }
+.privacy-badge[data-mode="remote"] svg { stroke: #b88957; }
 .icon-button { border: 0; background: transparent; display: grid; place-items: center; color: #718493; width: 34px; height: 34px; cursor: pointer; border-radius: 10px; transition: background .18s, color .18s; }
 .icon-button:hover { background: #f0f4f5; color: var(--ink); }
 .icon-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
@@ -121,11 +123,13 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 
 .export-section { border-bottom: 0; padding-bottom: 6px; margin-bottom: 8px; }
 .export-options { display: grid; gap: 4px; }
+.direct-save-row { margin-top: 4px; padding-top: 8px; border-top: 1px solid #edf1f0; }
 .option-row { position: relative; display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 5px 2px; cursor: pointer; }
 .option-icon { display: grid; place-items: center; width: 27px; height: 27px; flex: 0 0 27px; border-radius: 7px; font-weight: 800; font-size: 11px; letter-spacing: -.04em; }
 .docx-option-icon { background: #e8f0f8; color: #49749a; }
 .pdf-option-icon { background: #fff1ed; color: #bf695c; font-size: 7px; letter-spacing: .03em; }
 .ppt-option-icon { background: #fff5e9; color: #bd7c42; }
+.direct-option-icon { background: #e8f3ef; color: #3f8278; font-size: 18px; font-weight: 600; line-height: 1; }
 .option-copy { min-width: 0; display: grid; gap: 3px; flex: 1; }
 .option-copy strong { color: #4c6071; font-size: 9.5px; font-weight: 630; line-height: 1.25; }
 .option-copy small { color: #98a4ad; font-size: 8.5px; line-height: 1.2; }
@@ -168,6 +172,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .result-list li .result-status { flex: 0 0 12px; font-weight: 800; color: #4c9a90; }
 .result-list li.error .result-status { color: #c76a70; }
 .result-list li.warning .result-status { color: #b88852; }
+.result-list li.result-omitted { color: #9a8071; font-style: italic; }
 .result-list li .result-name { min-width: 0; overflow-wrap: anywhere; }
 .download-again-button { width: 100%; min-height: 30px; display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; border: 1px solid #c7dcd8; border-radius: 7px; background: #fff; color: #347c74; font-size: 9px; font-weight: 660; cursor: pointer; }
 .download-again-button:hover { background: #f1f8f7; }
@@ -235,7 +240,10 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .preview-error { display: flex; align-items: center; flex-direction: column; justify-content: center; max-width: 390px; padding: 24px; text-align: center; }
 .error-icon { display: grid; place-items: center; width: 33px; height: 33px; margin-bottom: 9px; border-radius: 50%; background: #fff1ef; color: #bf716b; font-size: 17px; font-weight: 700; }
 .preview-error strong { color: #536a79; font-size: 12px; }
-.preview-error p { margin: 6px 0 0; color: #87969f; font-size: 10px; line-height: 1.5; }
+.preview-error p { margin: 6px 0 0; color: #87969f; font-size: 10px; line-height: 1.5; overflow-wrap: anywhere; }
+.retry-preview-button { margin-top: 12px; padding: 7px 12px; border: 1px solid #d7e4e2; border-radius: 8px; background: #fff; color: #477d76; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; }
+.retry-preview-button:hover { background: #f2f8f7; }
+.preview-error small { margin-top: 9px; max-width: 300px; color: #9aa7ad; font-size: 9px; line-height: 1.45; }
 .preview-host { width: 100%; height: 100%; min-height: 0; display: flex; justify-content: center; align-items: flex-start; overflow: auto; position: relative; z-index: 1; }
 .docx-styles { display: none; }
 .docx-preview-mount { width: max-content; min-width: 100%; height: max-content; display: flex; justify-content: center; }
