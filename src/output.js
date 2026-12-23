@@ -94,14 +94,16 @@ export async function writeFileToDirectory(rootHandle, relativeName, bytes, { at
     // На каждой попытке заново получаем хэндлы: свежий хэндл перечитывает состояние файла
     // с диска. Это обход InvalidStateError («state cached in an interface object…»),
     // когда файл между операциями меняет синхронизация или антивирус.
-    let directory = rootHandle;
-    for (const part of parts.slice(0, -1)) {
-      directory = await directory.getDirectoryHandle(part, { create: true });
-    }
-    const fileName = parts.at(-1);
-    const fileHandle = await directory.getFileHandle(fileName, { create: true });
+    let directory = null;
     let writable = null;
+    const fileName = parts.at(-1);
     try {
+      let current = rootHandle;
+      for (const part of parts.slice(0, -1)) {
+        current = await current.getDirectoryHandle(part, { create: true });
+      }
+      directory = current;
+      const fileHandle = await directory.getFileHandle(fileName, { create: true });
       writable = await fileHandle.createWritable();
       await writable.write(bytes);
       await writable.close();
@@ -117,7 +119,7 @@ export async function writeFileToDirectory(rootHandle, relativeName, bytes, { at
     } catch (error) {
       lastError = error;
       if (writable && typeof writable.abort === 'function') await writable.abort().catch(() => {});
-      await removeEmptyFile(directory, fileName);
+      if (directory) await removeEmptyFile(directory, fileName);
       if (attempt < attempts && isTransientSaveError(error)) {
         await wait(retryDelayMs * attempt);
         continue;

@@ -146,3 +146,37 @@ test('reports an unfinished write when the saved size does not match', async () 
   );
   assert.equal(root.files.has('broken.pdf'), false, 'пустой результат не должен остаться на диске');
 });
+
+test('retries when the folder or file handle itself cannot be opened yet', async () => {
+  const root = fakeDirectory();
+  const bytes = new Uint8Array([1, 2, 3]);
+  const failOnce = (target, method) => {
+    const original = target[method].bind(target);
+    let failed = false;
+    target[method] = async (...args) => {
+      if (!failed) {
+        failed = true;
+        throw stateChangedError();
+      }
+      return original(...args);
+    };
+  };
+
+  failOnce(root, 'getDirectoryHandle');
+  await writeFileToDirectory(root, 'Архив/акт.docx', bytes, { attempts: 2, retryDelayMs: 1 });
+  const archive = root.directories.get('Архив');
+  assert.deepEqual(archive.files.get('акт.docx').bytes, bytes);
+
+  failOnce(archive, 'getFileHandle');
+  await writeFileToDirectory(root, 'Архив/акт.pdf', bytes, { attempts: 2, retryDelayMs: 1 });
+  assert.deepEqual(archive.files.get('акт.pdf').bytes, bytes);
+});
+
+test('explains the failure when the result folder stays unavailable', async () => {
+  const root = fakeDirectory();
+  root.getDirectoryHandle = async () => { throw stateChangedError(); };
+  await assert.rejects(
+    writeFileToDirectory(root, 'Архив/акт.docx', new Uint8Array([1]), { attempts: 2, retryDelayMs: 1 }),
+    /синхронизация/i,
+  );
+});
