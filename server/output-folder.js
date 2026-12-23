@@ -3,6 +3,7 @@ import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { siblingOutputFolderName } from '../src/output.js';
+import { explainUnknownError } from './windows-error.js';
 
 const MAX_FILE_BYTES = 500 * 1024 * 1024;
 const MAX_OPEN_FOLDERS = 20;
@@ -25,8 +26,10 @@ export function describeDiskError(error) {
     ENOSPC: 'На диске закончилось место.',
     EDQUOT: 'Исчерпана квота на диске.',
     EROFS: 'Диск доступен только для чтения.',
+    UNKNOWN: 'Windows отказала в записи по причине, для которой у приложения нет названия.',
   }[code] || 'Диск или сетевая папка вернули ошибку.';
-  return `Не удалось записать файл на диск (код ${code}). ${reason}`;
+  const step = { mkdir: 'создание папки', open: 'создание файла', write: 'запись данных', close: 'завершение записи' }[error?.syscall];
+  return `Не удалось записать файл на диск (код ${code}${step ? `, шаг «${step}»` : ''}). ${reason}`;
 }
 
 /** «Копировать как путь» в Проводнике добавляет кавычки — убираем их и пробелы по краям. */
@@ -126,7 +129,7 @@ export function resolveOutputPath(folder, relativePath) {
   return path.join(folder, ...parts);
 }
 
-export async function writeOutputFile(folder, relativePath, bytes, { attempts = 4, retryDelayMs = 300, write = writeFile } = {}) {
+export async function writeOutputFile(folder, relativePath, bytes, { attempts = 4, retryDelayMs = 300, write = writeFile, explain = explainUnknownError } = {}) {
   const target = resolveOutputPath(folder, relativePath);
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -141,9 +144,36 @@ export async function writeOutputFile(folder, relativePath, bytes, { attempts = 
         continue;
       }
       await rm(target, { force: true }).catch(() => {});
-      throw badRequest(describeDiskError(error), 422);
+      const details = await explain(error, error.syscall === 'mkdir' ? path.dirname(target) : target);
+      throw badRequest([describeDiskError(error), details].filter(Boolean).join(' '), 422);
     }
   }
+}
+
+const PROBE_FOLDER = 'проверка записи';
+
+/**
+ * Пробная запись PDF во вложенную папку до начала обработки: если диск её не принимает, это
+ * выясняется сразу, а не после конвертации всего пакета. При отказе созданная папка удаляется.
+ */
+export async function checkOutputFolder(folder, options) {
+  try {
+    await writeOutputFile(folder, `${PROBE_FOLDER}/проверка.pdf`, Buffer.from('%PDF-1.4'), options);
+  } catch (error) {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+  await rm(path.join(folder, PROBE_FOLDER), { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+}
+
+/** Причину UNKNOWN выясняет отдельный процесс: для одной папки достаточно спросить её один раз. */
+function explainOnce() {
+  let answer;
+  return (error, target) => {
+    if (error?.code !== 'UNKNOWN') return '';
+    answer ??= explainUnknownError(error, target);
+    return answer;
+  };
 }
 
 /**
@@ -190,7 +220,7 @@ function sendJson(response, status, body) {
 }
 
 /** API записи результатов. Возвращает true, если запрос обработан. */
-export function createOutputFolderApi() {
+export function createOutputFolderApi({ write } = {}) {
   const folders = new Map();
   return async function handleOutputFolder(request, response, url) {
     if (!url.pathname.startsWith('/api/output/')) return false;
@@ -206,19 +236,21 @@ export function createOutputFolderApi() {
       if (url.pathname === '/api/output/open') {
         const input = await readJson(request);
         const { name, folder } = await createOutputFolder(input?.parent, input?.source);
+        const explain = explainOnce();
+        await checkOutputFolder(folder, { write, explain });
         const token = randomUUID();
-        folders.set(token, folder);
+        folders.set(token, { folder, explain });
         if (folders.size > MAX_OPEN_FOLDERS) folders.delete(folders.keys().next().value);
         sendJson(response, 200, { token, name, folder });
         return true;
       }
 
       if (url.pathname === '/api/output/file') {
-        const folder = folders.get(request.headers['x-output-token']);
-        if (!folder) throw badRequest('Приложение было перезапущено — начните обработку заново.', 410);
+        const output = folders.get(request.headers['x-output-token']);
+        if (!output) throw badRequest('Приложение было перезапущено — начните обработку заново.', 410);
         const bytes = await readBody(request, MAX_FILE_BYTES);
         const attempts = url.searchParams.get('attempts') === '1' ? 1 : 4;
-        await writeOutputFile(folder, url.searchParams.get('path'), bytes, { attempts });
+        await writeOutputFile(output.folder, url.searchParams.get('path'), bytes, { attempts, write, explain: output.explain });
         sendJson(response, 200, { ok: true });
         return true;
       }

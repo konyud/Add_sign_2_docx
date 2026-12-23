@@ -222,8 +222,8 @@ function lastFolderPath() {
 }
 
 /** Окно выбора папки результата. Возвращает путь или '' при отмене. */
-async function pickFolderPath() {
-  const path = await chooseLocalFolder({ startPath: elements.folderPathInput.value.trim() || lastFolderPath(), sourceName: state.rootName });
+async function pickFolderPath(problem = '') {
+  const path = await chooseLocalFolder({ startPath: elements.folderPathInput.value.trim() || lastFolderPath(), sourceName: state.rootName, problem });
   if (path) {
     elements.folderPathInput.value = path;
     rememberFolderPath(path);
@@ -241,8 +241,16 @@ async function openResultDirectory() {
     if (error.noApi && typeof window.showDirectoryPicker === 'function') return chooseOutputDirectory();
     throw error;
   }
-  if (!path) throw new DOMException('Выбор папки отменён.', 'AbortError');
-  return openLocalFolder(path, state.rootName);
+  while (path) {
+    elements.runHint.textContent = 'Проверяем, принимает ли папка файлы…';
+    try {
+      return await openLocalFolder(path, state.rootName);
+    } catch (error) {
+      // Папка не принимает файлы: показываем причину и сразу даём выбрать другую.
+      path = await pickFolderPath(`${error.message} Обработка не начата — выберите другую папку, например на диске C:.`);
+    }
+  }
+  throw new DOMException('Выбор папки отменён.', 'AbortError');
 }
 
 function updateDirectSaveOption() {

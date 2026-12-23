@@ -6,9 +6,9 @@ const $ = (selector) => document.querySelector(selector);
 /**
  * Окно выбора папки на диске. Стандартное окно браузера не сообщает путь, а без него записать
  * файлы может только сам браузер — через временные .crswap, которые часть папок не принимает.
- * Возвращает путь или '' при отмене. Если API недоступно, ошибка возникает до показа окна.
+ * problem — почему не подошла прежняя папка. Возвращает путь или '' при отмене. Если API недоступно, ошибка возникает до показа окна.
  */
-export async function chooseLocalFolder({ startPath = '', sourceName = '' } = {}) {
+export async function chooseLocalFolder({ startPath = '', sourceName = '', problem = '' } = {}) {
   const dialog = $('#folderDialog');
   const list = $('#folderDialogList');
   const note = $('#folderDialogNote');
@@ -51,6 +51,11 @@ export async function chooseLocalFolder({ startPath = '', sourceName = '' } = {}
         : `Здесь появится папка «${resultName}».`;
   };
 
+  const showProblem = (message) => {
+    note.classList.add('is-error');
+    note.textContent = message;
+  };
+
   const open = async (path) => {
     request += 1;
     const own = request;
@@ -62,8 +67,7 @@ export async function chooseLocalFolder({ startPath = '', sourceName = '' } = {}
     } catch (error) {
       if (own !== request) return;
       show(current);
-      note.classList.add('is-error');
-      note.textContent = error.message;
+      showProblem(error.message);
     }
   };
 
@@ -91,6 +95,7 @@ export async function chooseLocalFolder({ startPath = '', sourceName = '' } = {}
     }, { once: true });
     dialog.showModal();
     show(first);
+    if (problem) showProblem(problem);
     $('#folderDialogOk').focus();
   });
 }

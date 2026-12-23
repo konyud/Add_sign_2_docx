@@ -4,7 +4,9 @@ import { createServer, request as httpRequest } from 'node:http';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { explainUnknownError, parseProbeOutput } from '../server/windows-error.js';
 import {
+  checkOutputFolder,
   cleanFolderPath,
   createOutputFolder,
   createOutputFolderApi,
@@ -81,6 +83,43 @@ test('retries a busy file and reports the system error code when it stays blocke
   const blocked = async () => { throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN' }); };
   await assert.rejects(writeOutputFile(root, 'б.pdf', bytes, { retryDelayMs: 1, write: blocked }), /код UNKNOWN/);
   await assert.rejects(stat(path.join(root, 'б.pdf')), { code: 'ENOENT' });
+});
+
+test('checks the result folder before processing and leaves nothing behind', async (t) => {
+  const root = await sandbox(t);
+  const good = path.join(root, 'А_доб');
+  await mkdir(good);
+  await checkOutputFolder(good);
+  assert.deepEqual(await readdir(good), []);
+
+  const bad = path.join(root, 'Б_доб');
+  await mkdir(bad);
+  const write = async () => { throw Object.assign(new Error('unknown error'), { code: 'UNKNOWN', syscall: 'open' }); };
+  const explain = async () => 'Ответ Windows: ошибка 362 — поставщик облачных файлов не запущен.';
+  await assert.rejects(checkOutputFolder(bad, { retryDelayMs: 1, write, explain }), /код UNKNOWN, шаг «создание файла».*ошибка 362/);
+  await assert.rejects(stat(bad), { code: 'ENOENT' });
+});
+
+test('recovers the Windows error code that Node.js reports as UNKNOWN', async () => {
+  const text = Buffer.from('Файл заражён вирусом.\r\n').toString('base64');
+  const hresult = 0x80070000 + 225 - 2 ** 32;
+  assert.deepEqual(parseProbeOutput(`${hresult}|${text}\r\n`), { ok: false, code: '225', message: 'Файл заражён вирусом.' });
+  assert.equal(parseProbeOutput(`${0x80131620 - 2 ** 32}|${text}`).code, '0x80131620');
+  assert.equal(parseProbeOutput('не то'), null);
+
+  const kinds = [];
+  const ask = (error, target, output) => explainUnknownError(error, target, {
+    platform: 'win32',
+    run: async (_, kind) => { kinds.push(kind); return output; },
+  });
+  const unknown = { code: 'UNKNOWN', syscall: 'open' };
+  assert.equal(await ask(unknown, 'D:\\а.pdf', `${hresult}|${text}`), 'Ответ Windows: ошибка 225 — Файл заражён вирусом.');
+  assert.match(await ask({ ...unknown, syscall: 'mkdir' }, 'D:\\а', 'OK'), /отказ временный либо защита/);
+  assert.equal(await ask(unknown, 'D:\\а.pdf', ''), '', 'PowerShell недоступен');
+  assert.deepEqual(kinds, ['file', 'mkdir', 'file']);
+  assert.equal(await ask({ code: 'EPERM' }, 'D:\\а.pdf', 'OK'), '');
+  assert.match(await ask(unknown, `D:\\${'а'.repeat(260)}`, 'OK'), /Длина пути — 263/);
+  assert.equal(kinds.length, 3, 'без лишних запусков');
 });
 
 test('trusts only the app page opened on this computer', () => {
