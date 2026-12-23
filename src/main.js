@@ -5,6 +5,7 @@ import JSZip from 'jszip';
 import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension } from './docx.js';
 import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from './output.js';
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
+import { buildRunLogCsv, runLogFileName } from './report-log.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -85,6 +86,8 @@ const elements = {
   placeImageButton: $('#placeImageButton'),
   placeImageButtonText: $('#placeImageButtonText'),
   keepDocxOption: $('#keepDocxOption'),
+  keepDocxNote: $('#keepDocxNote'),
+  cellFallbackOption: $('#cellFallbackOption'),
   wordPdfOption: $('#wordPdfOption'),
   powerPointPdfOption: $('#powerPointPdfOption'),
   wordPdfNote: $('#wordPdfNote'),
@@ -305,6 +308,19 @@ function renderSampleSelect() {
   elements.sampleSelect.value = String(Math.max(0, selectedIndex));
 }
 
+function updateKeepDocxOption() {
+  const pdfReady = state.capabilities.pdfExport && !state.capabilitiesLoading;
+  const canDisable = pdfReady && elements.wordPdfOption.checked && !state.processing;
+  if ((!state.capabilities.pdfExport || !elements.wordPdfOption.checked) && !elements.keepDocxOption.checked) {
+    // Без копии Word и без PDF результата бы не было — возвращаем копию Word.
+    elements.keepDocxOption.checked = true;
+  }
+  elements.keepDocxOption.disabled = !canDisable;
+  elements.keepDocxNote.textContent = canDisable
+    ? 'Можно отключить — результатом будет только PDF'
+    : state.capabilities.pdfExport ? 'Чтобы отключить, включите PDF для Word' : 'Нужен доступный PDF-экспорт';
+}
+
 function updatePdfOptions() {
   const available = state.capabilities.pdfExport;
   const local = isLocalAppOrigin();
@@ -322,6 +338,7 @@ function updatePdfOptions() {
       : state.capabilities.hint || 'LibreOffice не обнаружен. Если он установлен, нажмите «Проверить снова».';
   elements.refreshPdfButton.disabled = state.capabilitiesLoading;
   elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
+  updateKeepDocxOption();
   updateDirectSaveOption();
   updateProcessButton();
 }
@@ -358,10 +375,12 @@ async function loadCapabilities({ refresh = false } = {}) {
 
 function updateProcessButton() {
   const hasWordFiles = state.docxFiles.length > 0;
+  const keepDocx = elements.keepDocxOption.checked;
+  const canMakeWordPdf = hasWordFiles && elements.wordPdfOption.checked && state.capabilities.pdfExport;
   const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && state.capabilities.pdfExport;
   const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
     && state.placements.every((placement) => placement.cellAnchor || placement.pageIndex < state.wordAnalysis.pageCount);
-  const canProcess = hasWordFiles ? Boolean(hasWordPlacement) : canMakePowerPointPdf;
+  const canProcess = hasWordFiles ? Boolean(hasWordPlacement && (keepDocx || canMakeWordPdf)) : canMakePowerPointPdf;
   elements.processButton.disabled = state.processing || !canProcess;
 
   if (state.processing) {
@@ -399,7 +418,10 @@ function updateProcessButton() {
   } else if (hasWordFiles && state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= (state.wordAnalysis?.pageCount || 1))) {
     elements.runHint.textContent = 'На выбранной странице нет сохранённого якоря в DOCX. Перейдите на доступную страницу или укажите ячейку таблицы.';
   } else if (hasWordFiles) {
-    elements.runHint.textContent = `Будет создано копий DOCX: ${state.docxFiles.length}${elements.wordPdfOption.checked ? ' и PDF' : ''}.`;
+    const pdfEnabled = elements.wordPdfOption.checked && state.capabilities.pdfExport;
+    elements.runHint.textContent = !keepDocx && pdfEnabled
+      ? `Будут созданы только PDF-копии: ${state.docxFiles.length}.`
+      : `Будет создано копий DOCX: ${state.docxFiles.length}${pdfEnabled ? ' и PDF' : ''}.`;
   } else if (canMakePowerPointPdf) {
     elements.runHint.textContent = `Будут созданы PDF-копии презентаций: ${state.powerPointFiles.length}.`;
   } else if (state.powerPointFiles.length && !state.capabilities.pdfExport) {
@@ -1377,6 +1399,8 @@ function setProcessing(value) {
   elements.sampleSelect.disabled = value || state.docxFiles.length === 0;
   elements.wordPdfOption.disabled = value || !state.capabilities.pdfExport;
   elements.powerPointPdfOption.disabled = value || !state.capabilities.pdfExport;
+  elements.cellFallbackOption.disabled = value;
+  updateKeepDocxOption();
   updateDirectSaveOption();
   elements.previewHost.style.pointerEvents = value ? 'none' : '';
   elements.assetList.classList.toggle('locked', value);
@@ -1665,8 +1689,14 @@ async function processBatch() {
   }
   const doWordPdf = state.capabilities.pdfExport && elements.wordPdfOption.checked;
   const doPowerPointPdf = state.capabilities.pdfExport && elements.powerPointPdfOption.checked;
+  const keepDocx = elements.keepDocxOption.checked;
+  const cellFallback = elements.cellFallbackOption.checked;
   if (!state.docxFiles.length && !(state.powerPointFiles.length && doPowerPointPdf)) {
     showToast('Выберите DOCX для обработки или включите PDF для PowerPoint.', 'error');
+    return;
+  }
+  if (state.docxFiles.length && !keepDocx && !doWordPdf) {
+    showToast('Для DOCX не выбран результат: включите «Копию Word с изображениями» или PDF для Word.', 'error');
     return;
   }
 
@@ -1695,6 +1725,17 @@ async function processBatch() {
   const zip = directSave ? null : new JSZip();
   const usedOutputPaths = new Set();
   const report = [];
+  const logRows = [];
+  const logRowByFile = new Map();
+  const ensureLogRow = (file) => {
+    let row = logRowByFile.get(file);
+    if (!row) {
+      row = { file: outputPathFor(file), insertion: '—', docx: '—', pdf: '—', note: '' };
+      logRowByFile.set(file, row);
+      logRows.push(row);
+    }
+    return row;
+  };
   let outputCount = 0;
   const tasks = wordFiles.length + (doPowerPointPdf ? powerPointFiles.length : 0);
   let completed = 0;
@@ -1718,22 +1759,29 @@ async function processBatch() {
   };
   const pdfJobName = (job) => job.kind === 'word' ? job.displayName : job.sourcePath;
   const recordPdfFailure = (job, message) => {
-    const status = job.kind === 'word' ? 'warning' : 'error';
-    const text = job.kind === 'word' ? `DOCX готов, PDF не создан: ${message}` : message;
+    const wordResultLost = job.kind === 'word' && !job.keepDocx;
+    const status = job.kind === 'word' && !wordResultLost ? 'warning' : 'error';
+    const text = job.kind === 'word'
+      ? (wordResultLost ? `Вставка выполнена, но результат не сохранён — PDF не создан: ${message}` : `DOCX готов, PDF не создан: ${message}`)
+      : message;
     report.push({ name: pdfJobName(job), status, message: text });
     addResultLine(pdfJobName(job), status, text);
+    if (job.logRow) job.logRow.pdf = `ошибка: ${message}`;
     finishTask();
   };
   const recordPdfSuccess = async (job, bytes) => {
     try {
       const path = reservePath(job.requestedPath, job.kind === 'word' ? 'Word PDF' : 'PowerPoint');
       await saveOutput(path, bytes);
+      if (job.logRow) job.logRow.pdf = 'создан';
       report.push({
         name: path,
         status: 'success',
-        message: job.kind === 'word' ? 'PDF создан' : 'PDF создан, презентация не изменена',
+        message: job.kind === 'word'
+          ? (job.keepDocx ? 'PDF создан' : 'PDF создан (копия Word не сохранялась)')
+          : 'PDF создан, презентация не изменена',
       });
-      addResultLine(path, 'success', job.kind === 'word' ? 'PDF' : 'PDF · исходный файл не изменён');
+      addResultLine(path, 'success', job.kind === 'word' ? (job.keepDocx ? 'PDF' : 'PDF · только PDF') : 'PDF · исходный файл не изменён');
     } catch (error) {
       recordPdfFailure(job, error.message || 'Не удалось сохранить PDF.');
       return;
@@ -1741,7 +1789,10 @@ async function processBatch() {
     finishTask();
   };
   const markPdfJobsStopped = (jobs) => {
-    for (const job of jobs) recordPdfFailure(job, 'Остановлено пользователем до сохранения PDF.');
+    for (const job of jobs) {
+      recordPdfFailure(job, 'Остановлено пользователем до сохранения PDF.');
+      if (job.logRow) job.logRow.pdf = 'остановлено пользователем';
+    }
   };
   const flushPdfJobs = async (jobs) => {
     const batches = chunkPdfJobs(jobs);
@@ -1795,6 +1846,28 @@ async function processBatch() {
   const markPendingPowerPointPdfsStopped = () => {
     if (pendingPowerPointPdfs.length) markPdfJobsStopped(pendingPowerPointPdfs.splice(0));
   };
+  let runLogWritten = false;
+  const writeRunLog = async () => {
+    if (runLogWritten || !logRows.length) return;
+    runLogWritten = true;
+    try {
+      const csv = buildRunLogCsv(logRows, { stopped: state.stopRequested });
+      let logPath;
+      if (directSave) {
+        logPath = reserveUniqueFilePath(usedOutputPaths, runLogFileName(new Date()), 'лог');
+        await writeFileToDirectory(outputDirectory.handle, logPath, csv);
+      } else {
+        logPath = uniqueArchivePath(zip, runLogFileName(new Date()), 'лог');
+        zip.file(logPath, csv);
+      }
+      report.push({ name: logPath, status: 'success', message: 'таблица обработки (CSV)' });
+      addResultLine(logPath, 'success', 'таблица обработки (CSV)');
+    } catch (error) {
+      const message = `Не удалось записать табличный лог: ${error.message || 'ошибка записи.'}`;
+      report.push({ name: 'Лог обработки', status: 'warning', message });
+      addResultLine('Лог обработки', 'warning', message);
+    }
+  };
 
   state.lastZipBlob = null;
   state.lastZipName = '';
@@ -1819,16 +1892,41 @@ async function processBatch() {
           if (!continuing) break;
         }
         const requestedPath = outputPathFor(file);
-        const displayName = directSave ? reservePath(requestedPath, 'DOCX') : requestedPath;
+        const row = ensureLogRow(file);
+        const displayName = keepDocx
+          ? (directSave ? reservePath(requestedPath, 'DOCX') : requestedPath)
+          : requestedPath;
         let modified = null;
+        let inserted = false;
         try {
           updateProgress(completed, tasks, `Добавляем изображения: ${displayName}`);
           let input = await file.arrayBuffer();
-          modified = await addImagesToDocx(input, placements, assets);
+          const insertEvents = [];
+          modified = await addImagesToDocx(input, placements, assets, {
+            cellAnchorFallback: cellFallback ? 'page' : 'error',
+            events: insertEvents,
+          });
           input = null;
-          await saveOutput(displayName, modified);
-          report.push({ name: displayName, status: 'success', message: 'DOCX создан' });
-          addResultLine(displayName, 'success', 'DOCX');
+          inserted = true;
+          const hasCellAnchor = placements.some((placement) => placement.cellAnchor);
+          if (insertEvents.length) {
+            row.insertion = 'по позиции страницы (ячейка не найдена)';
+            row.note = insertEvents.map((event) => event.message).join(' | ');
+          } else {
+            row.insertion = hasCellAnchor ? 'по ячейке' : 'по странице';
+          }
+          if (keepDocx) {
+            await saveOutput(displayName, modified);
+            row.docx = 'создан';
+            report.push({
+              name: displayName,
+              status: 'success',
+              message: insertEvents.length ? 'DOCX создан (ячейка не найдена — вставка по позиции страницы)' : 'DOCX создан',
+            });
+            addResultLine(displayName, 'success', insertEvents.length ? 'DOCX · ячейка не найдена, вставка по странице' : 'DOCX');
+          } else {
+            row.docx = 'не сохранялся (только PDF)';
+          }
 
           if (doWordPdf) {
             pendingWordPdfs.push({
@@ -1837,13 +1935,23 @@ async function processBatch() {
               displayName,
               requestedPath: siblingPdfPath(file),
               bytes: modified,
+              keepDocx,
+              logRow: row,
             });
           } else {
             finishTask();
           }
         } catch (error) {
-          report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось обработать DOCX' });
-          addResultLine(displayName, 'error', error.message || 'Не удалось обработать DOCX');
+          const message = error.message || 'Не удалось обработать DOCX';
+          if (inserted) {
+            row.docx = `ошибка: ${message}`;
+          } else {
+            row.insertion = `ошибка: ${message}`;
+            row.docx = 'не создан';
+          }
+          row.note = message;
+          report.push({ name: displayName, status: 'error', message });
+          addResultLine(displayName, 'error', message);
           finishTask();
         } finally {
           modified = null;
@@ -1869,6 +1977,7 @@ async function processBatch() {
         }
         try {
           updateProgress(completed, tasks, `Подготавливаем PDF: ${outputPathFor(file)}`);
+          const row = ensureLogRow(file);
           const bytes = new Uint8Array(await file.arrayBuffer());
           pendingPowerPointPdfs.push({
             kind: 'powerpoint',
@@ -1876,10 +1985,14 @@ async function processBatch() {
             sourcePath: outputPathFor(file),
             requestedPath: siblingPdfPath(file),
             bytes,
+            logRow: row,
           });
         } catch (error) {
-          report.push({ name: outputPathFor(file), status: 'error', message: error.message || 'Не удалось прочитать презентацию.' });
-          addResultLine(outputPathFor(file), 'error', error.message || 'Не удалось прочитать презентацию.');
+          const message = error.message || 'Не удалось прочитать презентацию.';
+          const row = ensureLogRow(file);
+          row.pdf = `ошибка: ${message}`;
+          report.push({ name: outputPathFor(file), status: 'error', message });
+          addResultLine(outputPathFor(file), 'error', message);
           finishTask();
         }
         if (shouldFlush(pendingPowerPointPdfs)) {
@@ -1929,6 +2042,7 @@ async function processBatch() {
       return;
     }
 
+    await writeRunLog();
     updateProgress(completed, tasks, stopped ? 'Собираем архив частичного результата…' : 'Упаковываем результаты в ZIP…');
     const archive = await generateArchiveWithProgress(zip, (metadata) => {
       elements.progressFill.style.width = `${Math.max(0, Math.min(100, Math.round(metadata.percent)))}%`;
@@ -1959,6 +2073,7 @@ async function processBatch() {
     }
     if (report.length === 0) addResultLine('Обработка', state.stopRequested ? 'warning' : 'error', error.message || 'Не удалось создать результат');
   } finally {
+    if (directSave && outputDirectory) await writeRunLog();
     addOmittedResultSummary();
     state.directSaveRun = false;
     setProcessing(false);
@@ -2089,8 +2204,13 @@ function attachEvents() {
     invalidateResults();
     updateProcessButton();
   };
-  elements.wordPdfOption.addEventListener('change', onExportOptionChange);
+  elements.wordPdfOption.addEventListener('change', () => {
+    updateKeepDocxOption();
+    onExportOptionChange();
+  });
   elements.powerPointPdfOption.addEventListener('change', onExportOptionChange);
+  elements.keepDocxOption.addEventListener('change', onExportOptionChange);
+  elements.cellFallbackOption.addEventListener('change', onExportOptionChange);
   elements.refreshPdfButton.addEventListener('click', () => { void loadCapabilities({ refresh: true }); });
   elements.directSaveOption.addEventListener('change', () => {
     invalidateResults();
