@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import JSZip from 'jszip';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -25,6 +25,52 @@ const libreOfficeCandidates = [
       ]
     : ['libreoffice', 'soffice']),
 ].filter(Boolean).map((candidate) => String(candidate).trim().replace(/^['"]|['"]$/g, ''));
+
+const wordPdfBatchScript = String.raw`param([string]$InputDirectory, [string]$OutputDirectory)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+$word = $null
+$results = @{}
+try {
+  $word = New-Object -ComObject Word.Application
+  $word.Visible = $false
+  $word.DisplayAlerts = 0
+  try { $word.AutomationSecurity = 3 } catch {}
+  $documents = Get-ChildItem -LiteralPath $InputDirectory -Filter '*.docx' -File | Sort-Object Name
+  foreach ($inputFile in $documents) {
+    $document = $null
+    $outputPath = Join-Path $OutputDirectory ($inputFile.BaseName + '.pdf')
+    try {
+      $document = $word.Documents.Open($inputFile.FullName, $false, $true, $false)
+      [void]$document.ExportAsFixedFormat($outputPath, 17)
+      if (Test-Path -LiteralPath $outputPath) {
+        $results[$inputFile.BaseName] = @{ ok = $true }
+      } else {
+        throw 'Microsoft Word did not create a PDF file.'
+      }
+    } catch {
+      $results[$inputFile.BaseName] = @{ ok = $false; error = [string]$_.Exception.Message }
+    } finally {
+      if ($null -ne $document) {
+        try { [void]$document.Close(0) } catch {}
+        try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($document) } catch {}
+      }
+    }
+  }
+} catch {
+  [Console]::Error.WriteLine([string]$_.Exception.Message)
+  exit 1
+} finally {
+  if ($null -ne $word) {
+    try { [void]$word.Quit(0) } catch {}
+    try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {}
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+  }
+}
+Write-Output (ConvertTo-Json -InputObject @{ files = $results } -Compress -Depth 5)
+`;
 
 function runProcess(command, args, timeoutMs = 10000, { signal } = {}) {
   return new Promise((resolve, reject) => {
@@ -57,7 +103,7 @@ function runProcess(command, args, timeoutMs = 10000, { signal } = {}) {
     };
     const timer = setTimeout(() => {
       if (settled || terminationError) return;
-      terminationError = new Error('Превышено время ожидания LibreOffice.');
+      terminationError = new Error('Превышено время ожидания приложения Office.');
       killChild();
     }, timeoutMs);
     child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
@@ -123,6 +169,28 @@ async function findLibreOffice(refresh = false) {
   const detection = officeDetection;
   const result = await detection;
   if (!result.available && officeDetection === detection) officeDetection = null;
+  return result;
+}
+
+let wordDetection;
+async function findMicrosoftWord(refresh = false) {
+  if (!isWindows) return { available: false };
+  if (refresh || !wordDetection) {
+    wordDetection = (async () => {
+      const script = "$ErrorActionPreference='Stop'; $word=$null; try { $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; Write-Output 'WORD_AVAILABLE' } catch { [Console]::Error.WriteLine([string]$_.Exception.Message); exit 1 } finally { if($null -ne $word) { try { [void]$word.Quit(0) } catch {}; try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {} } }";
+      try {
+        const { stdout } = await runProcess('powershell.exe', [
+          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
+        ], 30000);
+        return { available: stdout.includes('WORD_AVAILABLE') };
+      } catch {
+        return { available: false };
+      }
+    })();
+  }
+  const detection = wordDetection;
+  const result = await detection;
+  if (!result.available && wordDetection === detection) wordDetection = null;
   return result;
 }
 
@@ -227,6 +295,87 @@ async function convertBufferToPdf(buffer, filename, executable, { signal } = {})
   }
 }
 
+async function convertBufferToWordPdf(buffer, filename, { signal } = {}) {
+  if (path.extname(filename).toLowerCase() !== '.docx') {
+    throw new Error('Microsoft Word можно выбрать для PDF документов DOCX; PowerPoint обрабатывается через LibreOffice.');
+  }
+  const [result] = await convertBatchBuffersToWordPdfs([
+    { id: '0000', filename: '0000.docx', buffer },
+  ], { signal });
+  if (!result?.pdf) throw new Error(result?.error || 'Microsoft Word не создал PDF.');
+  return result.pdf;
+}
+
+async function convertBatchBuffersToWordPdfs(inputs, { signal } = {}) {
+  if (!inputs.length) return [];
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-word-pdf-'));
+  const inputDirectory = path.join(directory, 'input');
+  const outputDirectory = path.join(directory, 'output');
+  const scriptPath = path.join(directory, 'convert-word-pdf.ps1');
+  try {
+    await Promise.all([mkdir(inputDirectory), mkdir(outputDirectory)]);
+    for (const input of inputs) {
+      if (path.extname(input.filename).toLowerCase() !== '.docx' || !/^\d{4}$/.test(input.id)) {
+        throw new Error('Microsoft Word принимает только DOCX с корректным идентификатором пакета.');
+      }
+      await writeFile(path.join(inputDirectory, `${input.id}.docx`), input.buffer);
+    }
+    await writeFile(scriptPath, wordPdfBatchScript, 'utf8');
+    const { stdout } = await runProcess('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
+      '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
+    ], 120000, { signal });
+    let manifest;
+    try {
+      manifest = JSON.parse(stdout.trim());
+    } catch {
+      throw new Error('Microsoft Word не вернул отчёт о создании PDF.');
+    }
+    const results = [];
+    for (const input of inputs) {
+      const record = manifest.files?.[input.id];
+      const outputPath = path.join(outputDirectory, `${input.id}.pdf`);
+      const pdf = record?.ok ? await readFile(outputPath).catch(() => null) : null;
+      results.push(pdf && pdf.length >= 100
+        ? { id: input.id, pdf, error: null }
+        : { id: input.id, pdf: null, error: record?.error || 'Microsoft Word не создал PDF. Проверьте документ и установку Office.' });
+    }
+    return results;
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function convertBatchBuffersToPdfsWithEngine(inputs, { engine, libreOffice }, { signal } = {}) {
+  if (engine !== 'word') return convertBatchBuffersToPdfs(inputs, libreOffice.executable, { signal });
+  const wordInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() === '.docx');
+  const powerPointInputs = inputs.filter((input) => ['.ppt', '.pptx'].includes(path.extname(input.filename).toLowerCase()));
+  const resultsById = new Map();
+  for (const result of await convertBatchBuffersToWordPdfs(wordInputs, { signal })) {
+    resultsById.set(result.id, result);
+  }
+  if (powerPointInputs.length) {
+    if (libreOffice.available) {
+      for (const result of await convertBatchBuffersToPdfs(powerPointInputs, libreOffice.executable, { signal })) {
+        resultsById.set(result.id, result);
+      }
+    } else {
+      for (const input of powerPointInputs) {
+        resultsById.set(input.id, {
+          id: input.id,
+          pdf: null,
+          error: 'Для PDF PowerPoint нужен LibreOffice; Microsoft Word используется только для документов Word.',
+        });
+      }
+    }
+  }
+  return inputs.map((input) => resultsById.get(input.id) || {
+    id: input.id,
+    pdf: null,
+    error: 'Для этого типа файла выбранный PDF-движок не поддерживается.',
+  });
+}
+
 async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
   if (!inputs.length) return [];
   const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-pdf-batch-'));
@@ -305,12 +454,18 @@ function localOfficeApi() {
     }
 
     if (url.pathname === '/api/capabilities' && request.method === 'GET') {
-      const office = await findLibreOffice(url.searchParams.get('refresh') === '1');
+      const refresh = url.searchParams.get('refresh') === '1';
+      const [office, word] = await Promise.all([findLibreOffice(refresh), findMicrosoftWord(refresh)]);
       sendJson(response, 200, {
         pdfExport: office.available,
         docxConversion: office.available,
-        engine: office.available ? 'LibreOffice' : null,
-        hint: office.available ? null : 'LibreOffice не найден на компьютере, где запущено приложение. Проверьте стандартный путь установки, затем нажмите «Проверить снова».',
+        pdfEngines: { libreoffice: office.available, word: word.available },
+        engine: office.available ? 'LibreOffice' : word.available ? 'Microsoft Word' : null,
+        hint: office.available
+          ? null
+          : word.available
+            ? 'LibreOffice не найден: Microsoft Word доступен для PDF документов, но старые DOC и PDF PowerPoint требуют LibreOffice.'
+            : 'Microsoft Word и LibreOffice не найдены на компьютере, где запущено приложение. Установите один из них и нажмите «Проверить снова».',
       });
       return;
     }
@@ -362,11 +517,22 @@ function localOfficeApi() {
     }
 
     if (url.pathname === '/api/convert-to-pdf-batch' && request.method === 'POST') {
-      const office = await findLibreOffice();
-      if (response.destroyed) return;
-      if (!office.available) {
-        sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
-        return;
+      const engine = url.searchParams.get('engine') === 'word' ? 'word' : 'libreoffice';
+      let office = null;
+      if (engine === 'libreoffice') {
+        office = await findLibreOffice();
+        if (response.destroyed) return;
+        if (!office.available) {
+          sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
+          return;
+        }
+      } else {
+        const word = await findMicrosoftWord();
+        if (response.destroyed) return;
+        if (!word.available) {
+          sendJson(response, 503, { error: 'Microsoft Word не найден. Установите его на компьютере, где запущено приложение.' });
+          return;
+        }
       }
       const controller = new AbortController();
       const abortIfDisconnected = () => {
@@ -424,7 +590,14 @@ function localOfficeApi() {
           inputs.push({ id, filename: `${id}.${extension}`, buffer });
         }
 
-        const converted = await convertBatchBuffersToPdfs(inputs, office.executable, { signal: controller.signal });
+        if (engine === 'word' && inputs.some((input) => ['.ppt', '.pptx'].includes(path.extname(input.filename).toLowerCase()))) {
+          office = await findLibreOffice();
+        }
+        const converted = await convertBatchBuffersToPdfsWithEngine(
+          inputs,
+          { engine, libreOffice: office || { available: false, executable: null } },
+          { signal: controller.signal },
+        );
         if (controller.signal.aborted || response.destroyed) return;
         const outputZip = new JSZip();
         const manifest = { files: {} };
@@ -443,7 +616,7 @@ function localOfficeApi() {
           'content-type': 'application/zip',
           'content-length': output.length,
           'cache-control': 'no-store',
-          'x-conversion-engine': 'LibreOffice',
+          'x-conversion-engine': engine === 'word' ? 'Microsoft Word; LibreOffice for PowerPoint' : 'LibreOffice',
           'access-control-allow-origin': '*',
         });
         response.end(output);
@@ -455,11 +628,22 @@ function localOfficeApi() {
     }
 
     if (url.pathname === '/api/convert-to-pdf' && request.method === 'POST') {
-      const office = await findLibreOffice();
-      if (response.destroyed) return;
-      if (!office.available) {
-        sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
-        return;
+      const engine = url.searchParams.get('engine') === 'word' ? 'word' : 'libreoffice';
+      let office = null;
+      if (engine === 'word') {
+        const word = await findMicrosoftWord();
+        if (response.destroyed) return;
+        if (!word.available) {
+          sendJson(response, 503, { error: 'Microsoft Word не найден. Установите его на компьютере, где запущено приложение.' });
+          return;
+        }
+      } else {
+        office = await findLibreOffice();
+        if (response.destroyed) return;
+        if (!office.available) {
+          sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
+          return;
+        }
       }
       const controller = new AbortController();
       const abortIfDisconnected = () => {
@@ -483,13 +667,15 @@ function localOfficeApi() {
       }
       const filename = cleanFilename(url.searchParams.get('filename'));
       try {
-        const pdf = await convertBufferToPdf(body, filename, office.executable, { signal: controller.signal });
+        const pdf = engine === 'word'
+          ? await convertBufferToWordPdf(body, filename, { signal: controller.signal })
+          : await convertBufferToPdf(body, filename, office.executable, { signal: controller.signal });
         if (controller.signal.aborted || response.destroyed) return;
         response.writeHead(200, {
           'content-type': 'application/pdf',
           'content-length': pdf.length,
           'cache-control': 'no-store',
-          'x-conversion-engine': 'LibreOffice',
+          'x-conversion-engine': engine === 'word' ? 'Microsoft Word' : 'LibreOffice',
           'access-control-allow-origin': '*',
         });
         response.end(pdf);

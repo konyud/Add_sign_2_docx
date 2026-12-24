@@ -123,6 +123,11 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 
 .export-section { border-bottom: 0; padding-bottom: 6px; margin-bottom: 8px; }
 .export-options { display: grid; gap: 4px; }
+.pdf-engine-picker { display: grid; gap: 5px; margin: 2px 0 3px; padding: 8px 9px; border: 1px solid #e7ecee; border-radius: 8px; background: #fbfcfc; }
+.pdf-engine-picker label { color: #647784; font-size: 8.5px; font-weight: 680; }
+.pdf-engine-picker select { width: 100%; min-height: 30px; padding: 4px 8px; border: 1px solid #d8e2e5; border-radius: 6px; background: #fff; color: #334b5b; font-size: 9px; }
+.pdf-engine-picker select:disabled { color: #88979f; background: #f4f6f6; }
+.pdf-engine-picker small { color: #8b999e; font-size: 8px; line-height: 1.4; }
 .direct-save-row { margin-top: 4px; padding-top: 8px; border-top: 1px solid #edf1f0; }
 .output-directory-picker { display: grid; gap: 7px; margin-top: 2px; padding: 9px; border: 1px solid #e3ecea; border-radius: 9px; background: #f8fbfa; }
 .output-directory-heading { display: grid; gap: 3px; min-width: 0; }
