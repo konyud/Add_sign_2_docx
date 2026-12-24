@@ -1,10 +1,25 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { isCompletePdf } from '../src/pdf-batch.js';
 
 export const CONVERTIBLE = new Set(['.docx', '.pptx', '.ppt']);
 const MINUTE = 60_000;
+
+const DAY = 24 * 60 * MINUTE;
+
+/**
+ * Удаляет временные папки приложения старше суток. Они остаются, если компьютер выключили или
+ * зависший конвертер не отпустил файлы, и на больших пакетах занимают гигабайты системного диска.
+ */
+export async function removeStaleTemp(directory = os.tmpdir(), now = Date.now()) {
+  const names = (await readdir(directory).catch(() => [])).filter((name) => /^docx-sign-(pdf|copy)-/.test(name));
+  await Promise.all(names.map(async (name) => {
+    const target = path.join(directory, name);
+    const info = await stat(target).catch(() => null);
+    if (info?.isDirectory() && now - info.mtimeMs > DAY) await rm(target, { recursive: true, force: true }).catch(() => {});
+  }));
+}
 
 /** Сколько ждать один файл: презентации с картинками преобразуются дольше документов Word. */
 export function conversionLimitMs(extension, bytes) {
@@ -66,6 +81,6 @@ export async function convertToPdfs(inputs, engine, { signal } = {}) {
     }
     return files.map(({ id }) => ({ id, pdf: pdfs.get(id) ?? null, error: pdfs.has(id) ? null : errors.get(id) }));
   } finally {
-    await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }).catch(() => {});
   }
 }

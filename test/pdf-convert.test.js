@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createLibreOfficeEngine } from '../server/libreoffice.js';
 import { createMsOfficeEngine, createOfficeOutputParser } from '../server/msoffice.js';
 import { localOfficeApi } from '../server/pdf-api.js';
-import { conversionLimitMs, convertToPdfs } from '../server/pdf-convert.js';
+import { conversionLimitMs, convertToPdfs, removeStaleTemp } from '../server/pdf-convert.js';
 import { runProcess } from '../server/run-process.js';
 
 const PDF = Buffer.from(`%PDF-1.7\n${'x'.repeat(200)}\n%%EOF\n`);
@@ -49,6 +49,18 @@ test('после сбоя программы файлы пробуются по 
   const result = await convertToPdfs(['0000', '0001', '0002'].map((id) => input(id)), engine);
   assert.deepEqual(result.map(({ error }) => error), ['нет Word', 'сбой 0001', null]);
   assert.deepEqual(runs, [['0000', '0001', '0002'], ['0001'], ['0002']]);
+});
+
+test('старые временные папки приложения удаляются, свежие и чужие остаются', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'stale-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const name of ['docx-sign-pdf-old', 'docx-sign-pdf-new', 'other-old']) {
+    await mkdir(path.join(directory, name));
+    await writeFile(path.join(directory, name, 'file'), 'x');
+    if (name.endsWith('old')) await utimes(path.join(directory, name), new Date(0), new Date(0));
+  }
+  await removeStaleTemp(directory);
+  assert.deepEqual((await readdir(directory)).sort(), ['docx-sign-pdf-new', 'other-old']);
 });
 
 test('отсчёт времени начинается заново с каждым готовым файлом', async () => {
@@ -102,13 +114,20 @@ test('вывод скрипта Office разбирается, даже если
 
 test('Microsoft Office: зависший процесс закрывается, остальные файлы готовы', async () => {
   const killed = [];
+  let killing = false;
   const lists = [];
   const engine = createMsOfficeEngine({
     platform: 'win32',
     registered: async (progId) => progId === 'PowerPoint.Application',
-    kill: (pids) => killed.push(...pids),
+    async kill(pids) {
+      killing = true;
+      killed.push(...pids);
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      killing = false;
+    },
     async run(command, args, limit, { env, onStdout, onKill }) {
       assert.equal(command, 'powershell.exe');
+      assert.equal(killing, false, 'новый запуск ждёт закрытия прошлого Office');
       const jobs = (await readFile(env.SIGN_OFFICE_JOBS, 'utf8')).split('\r\n').map((line) => line.split('|'));
       lists.push(jobs.map(([id, kind]) => `${id} ${kind}`));
       onStdout('PID|77\r\n');

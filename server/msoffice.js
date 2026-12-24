@@ -17,8 +17,12 @@ $ErrorActionPreference = 'Stop'
 $script:apps = @{}
 $script:owned = @{}
 $script:security = @{}
+$script:pids = @{ word = @(); powerpoint = @() }
 $progIds = @{ word = 'Word.Application'; powerpoint = 'PowerPoint.Application' }
 $images = @{ word = 'WINWORD'; powerpoint = 'POWERPNT' }
+# Office занят: 0x80010001, 0x8001010A. Office закрылся или ещё не запустился: 0x800706BA, 0x800706BE, 0x80010108, 0x80080005.
+$busyCodes = @(-2147418111, -2147417846)
+$goneCodes = @(-2147023174, -2147023170, -2147417848, -2146959355)
 
 function Say($text) {
   [Console]::Out.WriteLine($text)
@@ -27,14 +31,26 @@ function Say($text) {
 
 function Start-App($kind) {
   $image = $images[$kind]
-  $before = @(Get-Process -Name $image -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+  $running = @(Get-Process -Name $image -ErrorAction SilentlyContinue)
+  if ($kind -eq 'powerpoint') {
+    # PowerPoint без окна остался от прошлого пакета и закрывается: подключаться к нему нельзя.
+    for ($i = 0; ($i -lt 20) -and @($running | Where-Object { $_.MainWindowHandle -eq 0 }).Count; $i++) {
+      Start-Sleep -Milliseconds 500
+      $running = @(Get-Process -Name $image -ErrorAction SilentlyContinue)
+    }
+  }
+  $before = @($running | ForEach-Object { $_.Id })
+  $visible = @($running | Where-Object { $_.MainWindowHandle -ne 0 })
   $app = New-Object -ComObject $progIds[$kind]
   $script:apps[$kind] = $app
-  $script:owned[$kind] = ($kind -eq 'word') -or ($before.Count -eq 0)
+  $script:owned[$kind] = ($kind -eq 'word') -or ($visible.Count -eq 0)
   if ($script:owned[$kind]) {
     $fresh = @(Get-CimInstance Win32_Process -Filter "Name='$image.EXE'" -ErrorAction SilentlyContinue |
       Where-Object { ($before -notcontains $_.ProcessId) -and ($_.CommandLine -match 'automation|embedding') })
-    foreach ($process in $fresh) { Say ('PID|{0}' -f $process.ProcessId) }
+    foreach ($process in $fresh) {
+      $script:pids[$kind] += $process.ProcessId
+      Say ('PID|{0}' -f $process.ProcessId)
+    }
   }
 }
 
@@ -68,6 +84,17 @@ function Convert-One($kind, $source, $target) {
   }
 }
 
+# Следующий пакет запустит Office снова: ждём, пока этот экземпляр закроется, иначе они накапливаются.
+function Wait-Closed($kind) {
+  foreach ($id in $script:pids[$kind]) {
+    $process = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if ((-not $process) -or ($process.ProcessName -ne $images[$kind])) { continue }
+    if ($process.WaitForExit(15000)) { continue }
+    $process.Refresh()
+    if ($process.MainWindowHandle -eq 0) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 function Test-App($kind) {
   if (-not $script:apps[$kind]) { return $false }
   try {
@@ -91,8 +118,13 @@ try {
         break
       } catch {
         $cause = $_.Exception.GetBaseException()
-        if (($cause.HResult -eq -2147418111) -and ($attempt -lt 5)) {
+        if (($busyCodes -contains $cause.HResult) -and ($attempt -lt 5)) {
           Start-Sleep -Seconds 2
+          continue
+        }
+        if (($goneCodes -contains $cause.HResult) -and ($attempt -lt 3)) {
+          $script:apps[$kind] = $null
+          Start-Sleep -Seconds 3
           continue
         }
         Say ('ERR|{0}|{1}|{2}' -f $id, $cause.HResult, [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($cause.Message)))
@@ -101,17 +133,24 @@ try {
     }
   }
 } finally {
+  $closing = @()
   foreach ($kind in @('word', 'powerpoint')) {
     if (-not (Test-App $kind)) { continue }
     $app = $script:apps[$kind]
     try {
       if ($null -ne $script:security[$kind]) { $app.AutomationSecurity = $script:security[$kind] }
-      if ($script:owned[$kind] -and (($kind -eq 'word') -or ($app.Presentations.Count -eq 0))) { $app.Quit() }
+      if ($script:owned[$kind] -and (($kind -eq 'word') -or ($app.Presentations.Count -eq 0))) {
+        $app.Quit()
+        $closing += $kind
+      }
     } catch { }
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app)
+    $script:apps[$kind] = $null
   }
+  $app = $null
   [GC]::Collect()
   [GC]::WaitForPendingFinalizers()
+  foreach ($kind in $closing) { Wait-Closed $kind }
 }
 `;
 
@@ -142,11 +181,10 @@ function explainOfficeError(program, { code, message }) {
   return `${program} не создал PDF: ${message || 'неизвестная ошибка'} (код ${code})`;
 }
 
-function killProcesses(pids) {
-  for (const pid of pids) {
-    spawn('taskkill', ['/PID', pid, '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {});
-  }
-}
+/** Ждём окончания: следующий запуск не должен подключиться к закрываемой программе. */
+const killProcesses = (pids) => Promise.all(pids.map((pid) => new Promise((resolve) => {
+  spawn('taskkill', ['/PID', pid, '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', resolve).on('close', resolve);
+})));
 
 async function isRegistered(progId) {
   try {
@@ -167,6 +205,7 @@ export function createMsOfficeEngine({ platform = process.platform, registered =
     await writeFile(list, files.map((file) => [file.id, kindOf(file), file.input, file.output].join('|')).join('\r\n'), 'utf8');
     const parser = createOfficeOutputParser();
     let error = null;
+    let killing = null;
     try {
       await run('powershell.exe', [
         '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(OFFICE_SCRIPT, 'utf16le').toString('base64'),
@@ -176,11 +215,12 @@ export function createMsOfficeEngine({ platform = process.platform, registered =
         onStdout: parser.push,
         progress: () => parser.state.steps,
         // Word и PowerPoint — не дочерние процессы скрипта: завершаем только те, что он сам запустил.
-        onKill: () => kill(parser.state.pids),
+        onKill: () => { killing = kill(parser.state.pids); },
       });
     } catch (runError) {
       error = runError;
     }
+    await killing;
     const failed = new Map(files.filter((file) => parser.state.failed.has(file.id))
       .map((file) => [file.id, explainOfficeError(PROGRAMS[kindOf(file)], parser.state.failed.get(file.id))]));
     return { failed, error };

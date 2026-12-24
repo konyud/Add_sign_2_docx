@@ -4,7 +4,7 @@ import { MAX_PDF_BATCH_FILES } from '../src/pdf-batch.js';
 import { createLibreOfficeEngine } from './libreoffice.js';
 import { createMsOfficeEngine } from './msoffice.js';
 import { createOutputFolderApi, isTrustedLocalRequest } from './output-folder.js';
-import { convertToPdfs } from './pdf-convert.js';
+import { convertToPdfs, removeStaleTemp } from './pdf-convert.js';
 
 function sendJson(response, status, body) {
   response.writeHead(status, {
@@ -211,9 +211,11 @@ export function localOfficeApi({ engines = { libreoffice: createLibreOfficeEngin
   return {
     name: 'local-office-pdf-api',
     configureServer(server) {
+      void removeStaleTemp();
       server.middlewares.use((request, response, next) => { void handle(request, response, next); });
     },
     configurePreviewServer(server) {
+      void removeStaleTemp();
       server.middlewares.use((request, response, next) => { void handle(request, response, next); });
     },
   };
