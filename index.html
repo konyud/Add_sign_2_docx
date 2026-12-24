@@ -171,7 +171,7 @@
               </div>
               <div id="progressWrap" class="progress-wrap" hidden>
                 <div class="progress-track"><span id="progressFill"></span></div>
-                <div class="progress-meta"><small id="progressLabel">Подготовка…</small><span class="elapsed-time">Время: <b id="elapsedTime">00:00</b></span></div>
+                <div class="progress-meta"><small id="progressLabel">Подготовка…</small></div>
                 <div class="batch-controls" id="batchControls" hidden>
                   <button id="pauseButton" class="batch-control-button" type="button">Пауза</button>
                   <button id="stopButton" class="batch-control-button stop-control-button" type="button">Стоп</button>
@@ -185,6 +185,10 @@
             </section>
           </div>
           <div class="sidebar-footer">
+            <div class="processing-timer" role="timer" aria-live="off" aria-label="Время работы">
+              <span>Время работы</span>
+              <strong id="elapsedTime">00:00</strong>
+            </div>
             <div id="runHint" class="run-hint">Выберите папку, изображение и укажите его положение на образце.</div>
             <button id="processButton" class="process-button" type="button" disabled>
               <span id="processSpinner" class="spinner" hidden></span>

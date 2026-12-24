@@ -165,6 +165,9 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .notice-dot { flex: 0 0 6px; height: 6px; margin: 4px 0 0; border-radius: 50%; background: #cf9d63; }
 
 .sidebar-footer { position: relative; flex: 0 0 auto; padding: 13px 21px 14px; border-top: 1px solid #e9eef0; background: rgba(255,255,255,.97); box-shadow: 0 -5px 14px rgba(38, 56, 68, .025); }
+.processing-timer { width: 100%; min-width: 0; min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; padding: 6px 10px; border: 1px solid #dceae7; border-radius: 8px; background: #f4faf8; color: #6e8984; font-size: 9px; line-height: 1.2; }
+.processing-timer > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.processing-timer strong { flex: 0 0 64px; color: #2d746b; text-align: right; font-size: 13px; font-weight: 740; font-variant-numeric: tabular-nums; letter-spacing: .035em; white-space: nowrap; }
 .run-hint { min-height: 26px; margin: 0 0 8px; color: #86949e; font-size: 9px; line-height: 1.45; }
 .process-button { width: 100%; min-height: 43px; display: flex; align-items: center; justify-content: center; gap: 9px; border: 0; border-radius: 9px; background: var(--teal); color: #fff; cursor: pointer; font-size: 11px; font-weight: 710; box-shadow: 0 4px 8px rgba(38,126,118,.16); transition: background .16s, transform .16s, box-shadow .16s; }
 .process-button:hover:not(:disabled) { background: var(--teal-dark); box-shadow: 0 6px 13px rgba(38,126,118,.2); transform: translateY(-1px); }
@@ -184,10 +187,9 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .progress-wrap { margin-top: 9px; }
 .progress-track { height: 4px; border-radius: 20px; overflow: hidden; background: #e6eeec; }
 .progress-track span { display: block; height: 100%; width: 0; border-radius: inherit; background: #4d9b91; transition: width .18s; }
-.progress-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 5px; }
+.progress-meta { min-width: 0; margin-top: 5px; }
 .progress-wrap small { display: block; margin-top: 0; color: #82938f; font-size: 8px; }
-.elapsed-time { color: #82938f; font-size: 8px; white-space: nowrap; }
-.elapsed-time b { color: #59756f; font-variant-numeric: tabular-nums; font-weight: 700; }
+.progress-meta #progressLabel { max-width: 100%; overflow-wrap: anywhere; line-height: 1.4; }
 .batch-controls { display: flex; gap: 6px; margin-top: 7px; }
 .batch-controls[hidden] { display: none; }
 .batch-control-button { min-height: 24px; padding: 3px 9px; border: 1px solid #d5e4e1; border-radius: 6px; background: #fff; color: #477d76; font: inherit; font-size: 8px; font-weight: 650; cursor: pointer; }
