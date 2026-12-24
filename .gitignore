@@ -1,5 +1,6 @@
 node_modules/
 dist/
 .vite/
+Add_sign_2_docx.zip
 *.log
 .DS_Store

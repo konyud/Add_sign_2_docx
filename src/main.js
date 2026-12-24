@@ -2,8 +2,10 @@ import { renderAsync } from 'docx-preview';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
-import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension } from './docx.js';
+import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension, pageCoordinateFallbackPlacements } from './docx.js';
+import { buildProcessingLogCsv } from './log.js';
 import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from './output.js';
+import { powerPointPdfOutputPath, reservePowerPointPdfOutputPath, siblingPdfOutputPath, wordDocxOutputPath } from './file-paths.js';
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
 import './style.css';
 
@@ -12,7 +14,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 const $ = (selector) => document.querySelector(selector);
 const state = {
   sourceFiles: [],
-  docxFiles: [],
+  wordFiles: [],
   powerPointFiles: [],
   rootName: '',
   folderSelected: false,
@@ -32,7 +34,7 @@ const state = {
   previewPageCount: 1,
   pageIndex: 0,
   zoom: 0.85,
-  capabilities: { pdfExport: false, engine: null, hint: null },
+  capabilities: { pdfExport: false, docxConversion: false, engine: null, hint: null },
   capabilitiesLoading: false,
   processing: false,
   pauseRequested: false,
@@ -58,6 +60,8 @@ const state = {
   resultLinesShown: { success: 0, issues: 0 },
   omittedResultLines: { success: 0, issues: 0 },
 };
+const legacyDocxCache = new WeakMap();
+const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 const elements = {
   privacyBadge: $('#privacyBadge'),
@@ -86,6 +90,8 @@ const elements = {
   placeImageButtonText: $('#placeImageButtonText'),
   keepDocxOption: $('#keepDocxOption'),
   wordPdfOption: $('#wordPdfOption'),
+  cellFallbackOption: $('#cellFallbackOption'),
+  cellFallbackNote: $('#cellFallbackNote'),
   powerPointPdfOption: $('#powerPointPdfOption'),
   wordPdfNote: $('#wordPdfNote'),
   powerPointPdfNote: $('#powerPointPdfNote'),
@@ -153,7 +159,7 @@ function isSupportedDocument(file) {
   const parts = path.split('/');
   if (parts.some((part) => part.startsWith('.') || part === '__MACOSX') || file.name.startsWith('~$')) return false;
   const extension = file.name.split('.').pop()?.toLowerCase();
-  return ['docx', 'pptx', 'ppt'].includes(extension);
+  return ['doc', 'docx', 'pptx', 'ppt'].includes(extension);
 }
 
 function extensionOf(file) {
@@ -183,8 +189,8 @@ function updatePrivacyNotice() {
   elements.privacyBadge.dataset.mode = local ? 'local' : 'remote';
   elements.privacyMessage.textContent = local ? 'Обработка локальная' : 'Удалённый сервер';
   elements.privacyBadge.title = local
-    ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере; если PDF поддерживается, образец для PDF-предпросмотра и документы для экспорта передаются локальному API на этом же компьютере.'
-    : 'DOCX обрабатываются и показываются в браузере. На удалённый сервер файлы отправляются только при явно включённом PDF-экспорте. Для полностью локальной PDF-конвертации запустите приложение на localhost.';
+    ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере, а старые DOC локально преобразуются в DOCX; PDF-предпросмотр и экспорт используют API этого компьютера.'
+    : 'DOCX обрабатываются и показываются в браузере. Старые DOC не отправляются на удалённый сервер и требуют локального запуска. Остальные документы передаются серверу только при явно включённом PDF-экспорте.';
 }
 
 function supportsDirectFolderSave() {
@@ -203,9 +209,18 @@ function updateDirectSaveOption() {
   elements.directSaveOption.title = supported
     ? `Сначала выберите родительскую папку исходной «${state.rootName || 'папки'}». Результаты запишутся в соседнюю «${siblingName}» без большого ZIP.`
     : 'Запустите приложение локально на localhost в актуальном Chrome или Edge.';
-  elements.outputNote.textContent = elements.directSaveOption.checked
-    ? `Выберите родительскую папку исходной; создастся «${siblingName}», структура подпапок сохранится.`
-    : 'Результат — ZIP-архив. Оригиналы не перезаписываются.';
+  const wordOutput = state.wordFiles.length
+    ? !elements.keepDocxOption.checked
+      ? elements.wordPdfOption.checked && state.capabilities.pdfExport ? 'Word будет сохранён только в PDF.' : 'Копия Word отключена — включите PDF для Word.'
+      : elements.wordPdfOption.checked && state.capabilities.pdfExport ? 'Будут созданы DOCX и PDF.' : 'Будут созданы копии DOCX.'
+    : 'Исходные документы не перезаписываются.';
+  const destination = elements.directSaveOption.checked
+    ? `Выберите родительскую папку исходной; рядом создастся «${siblingName}».`
+    : 'Результат будет собран в ZIP-архив.';
+  const legacyDocNote = state.wordFiles.some((file) => extensionOf(file) === 'doc')
+    ? 'Файлы DOC преобразуются в DOCX перед обработкой.'
+    : '';
+  elements.outputNote.textContent = `${destination} ${wordOutput} ${legacyDocNote} Табличный CSV-журнал будет добавлен к результатам.`;
 }
 
 function showToast(message, kind = 'info') {
@@ -241,21 +256,22 @@ function setPreviewSurface({ empty = false, noDocx = false, loading = false, err
 }
 
 function renderFolderSummary() {
-  const count = state.docxFiles.length + state.powerPointFiles.length;
+  const count = state.wordFiles.length + state.powerPointFiles.length;
   elements.fileSummary.hidden = !state.folderSelected;
-  elements.docxCount.textContent = String(state.docxFiles.length);
+  elements.docxCount.textContent = String(state.wordFiles.length);
   elements.pptCount.textContent = String(state.powerPointFiles.length);
   elements.folderName.textContent = state.rootName || (count ? 'Выбрана папка' : 'Выберите папку');
   elements.folderName.title = state.rootName || '';
   if (count) {
-    elements.folderHint.textContent = `${count} поддерживаемых файлов · все подпапки`;
+    const legacyDocNote = state.wordFiles.some((file) => extensionOf(file) === 'doc') ? ' · DOC локально преобразуется через LibreOffice' : '';
+    elements.folderHint.textContent = `${count} поддерживаемых файлов · все подпапки${legacyDocNote}`;
   } else if (state.folderSelected) {
-    elements.folderHint.textContent = 'Поддерживаемые DOCX и PowerPoint не найдены';
+    elements.folderHint.textContent = 'Поддерживаемые DOC, DOCX и PowerPoint не найдены';
   } else {
-    elements.folderHint.textContent = 'DOCX и PowerPoint, включая подпапки';
+    elements.folderHint.textContent = 'DOC/DOCX и PowerPoint, включая подпапки';
   }
 
-  const allFiles = [...state.docxFiles, ...state.powerPointFiles].sort((a, b) => relativePath(a).localeCompare(relativePath(b), 'ru'));
+  const allFiles = [...state.wordFiles, ...state.powerPointFiles].sort((a, b) => relativePath(a).localeCompare(relativePath(b), 'ru'));
   elements.fileDetails.hidden = allFiles.length === 0;
   elements.fileDetailsLabel.textContent = `Показать список · ${allFiles.length}`;
   elements.supportedFileList.replaceChildren();
@@ -284,16 +300,16 @@ function renderFolderSummary() {
 
 function renderSampleSelect() {
   elements.sampleSelect.replaceChildren();
-  if (state.docxFiles.length === 0) {
+  if (state.wordFiles.length === 0) {
     const option = document.createElement('option');
-    option.textContent = state.sourceFiles.length ? 'Нет DOCX для предпросмотра' : 'Сначала выберите папку';
+    option.textContent = state.sourceFiles.length ? 'Нет DOC/DOCX для предпросмотра' : 'Сначала выберите папку';
     option.value = '';
     elements.sampleSelect.appendChild(option);
     elements.sampleSelect.disabled = true;
     return;
   }
 
-  state.docxFiles.forEach((file, index) => {
+  state.wordFiles.forEach((file, index) => {
     const option = document.createElement('option');
     option.value = String(index);
     option.textContent = relativePath(file);
@@ -301,7 +317,7 @@ function renderSampleSelect() {
     elements.sampleSelect.appendChild(option);
   });
   elements.sampleSelect.disabled = false;
-  const selectedIndex = state.docxFiles.indexOf(state.sampleFile);
+  const selectedIndex = state.wordFiles.indexOf(state.sampleFile);
   elements.sampleSelect.value = String(Math.max(0, selectedIndex));
 }
 
@@ -310,10 +326,17 @@ function updatePdfOptions() {
   const local = isLocalAppOrigin();
   elements.wordPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
   elements.powerPointPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
+  elements.keepDocxOption.disabled = state.processing;
+  elements.cellFallbackOption.disabled = state.processing;
   elements.libreOfficeNotice.hidden = available;
-  elements.wordPdfNote.textContent = available ? `PDF пакетами до ${MAX_PDF_BATCH_FILES} файлов за запуск LibreOffice` : 'PDF-экспорт недоступен';
-  elements.powerPointPdfNote.textContent = available ? `До ${MAX_PDF_BATCH_FILES} за запуск; оригинал не меняется` : 'PDF-экспорт недоступен';
-  elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного DOCX' : 'Проверьте LibreOffice в среде запуска приложения';
+  elements.wordPdfNote.textContent = available ? `Для документов Word; до ${MAX_PDF_BATCH_FILES} файлов за запуск LibreOffice` : 'PDF-экспорт недоступен';
+  elements.cellFallbackNote.textContent = !available
+    ? 'По координатам страницы; для PDF нужен установленный LibreOffice'
+    : local
+      ? 'Все изображения — по координатам страницы; PDF для такого файла создаётся автоматически'
+      : 'Все изображения — по координатам страницы; PDF — только при включённом экспорте Word';
+  elements.powerPointPdfNote.textContent = available ? 'Отдельный PDF с пометкой «(PowerPoint)»; имена с Word не сопоставляются' : 'PDF-экспорт недоступен';
+  elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного документа Word' : 'Проверьте LibreOffice в среде запуска приложения';
   elements.powerPointPdfOption.title = available ? 'Создать PDF-копию исходной презентации' : 'Проверьте LibreOffice в среде запуска приложения';
   elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
     ? 'Проверяем LibreOffice на компьютере, где запущено приложение…'
@@ -329,6 +352,7 @@ function updatePdfOptions() {
 async function loadCapabilities({ refresh = false } = {}) {
   if (state.capabilitiesLoading) return;
   const previousPdfSupport = state.capabilities.pdfExport;
+  const previousDocxConversion = state.capabilities.docxConversion;
   state.capabilitiesLoading = true;
   updatePdfOptions();
   try {
@@ -338,12 +362,14 @@ async function loadCapabilities({ refresh = false } = {}) {
     const result = await response.json();
     state.capabilities = {
       pdfExport: Boolean(result.pdfExport),
+      docxConversion: Boolean(result.docxConversion),
       engine: result.engine || null,
       hint: result.hint || null,
     };
   } catch (error) {
     state.capabilities = {
       pdfExport: false,
+      docxConversion: false,
       engine: null,
       hint: `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`,
     };
@@ -351,17 +377,26 @@ async function loadCapabilities({ refresh = false } = {}) {
     state.capabilitiesLoading = false;
     updatePdfOptions();
   }
-  if (!previousPdfSupport && state.capabilities.pdfExport && isLocalAppOrigin() && state.sampleFile && state.previewMode === 'docx') {
+  const pdfPreviewBecameAvailable = !previousPdfSupport && state.capabilities.pdfExport && state.previewMode === 'docx';
+  const legacyConversionBecameAvailable = !previousDocxConversion
+    && state.capabilities.docxConversion
+    && state.sampleFile
+    && extensionOf(state.sampleFile) === 'doc';
+  if (isLocalAppOrigin() && state.sampleFile && (pdfPreviewBecameAvailable || legacyConversionBecameAvailable)) {
     void loadPreview(state.sampleFile);
   }
 }
 
 function updateProcessButton() {
-  const hasWordFiles = state.docxFiles.length > 0;
+  const hasWordFiles = state.wordFiles.length > 0;
+  const legacyDocFiles = state.wordFiles.filter((file) => extensionOf(file) === 'doc');
+  const canConvertLegacyDocs = isLocalAppOrigin() && state.capabilities.docxConversion;
+  const canMakeWordPdf = elements.wordPdfOption.checked && state.capabilities.pdfExport;
   const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && state.capabilities.pdfExport;
   const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
     && state.placements.every((placement) => placement.cellAnchor || placement.pageIndex < state.wordAnalysis.pageCount);
-  const canProcess = hasWordFiles ? Boolean(hasWordPlacement) : canMakePowerPointPdf;
+  const hasWordOutput = elements.keepDocxOption.checked || canMakeWordPdf;
+  const canProcess = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
   elements.processButton.disabled = state.processing || !canProcess;
 
   if (state.processing) {
@@ -392,20 +427,42 @@ function updateProcessButton() {
     return;
   }
 
-  if (hasWordFiles && !state.assets.length) {
+  if (legacyDocFiles.length && !canConvertLegacyDocs && legacyDocFiles.length === state.wordFiles.length) {
+    elements.runHint.textContent = isLocalAppOrigin()
+      ? 'Для предпросмотра и обработки старых DOC нужен установленный LibreOffice. После установки нажмите «Проверить снова».'
+      : 'Файлы DOC преобразуются только локально. Запустите приложение через Start.bat на компьютере с LibreOffice.';
+  } else if (legacyDocFiles.length && !canConvertLegacyDocs) {
+    elements.runHint.textContent = isLocalAppOrigin()
+      ? 'В пакете есть DOC: без LibreOffice они будут отмечены ошибкой, а DOCX обработаются.'
+      : 'В пакете есть DOC: для их обработки запустите приложение локально через Start.bat; DOCX можно обработать здесь.';
+  } else if (hasWordFiles && !state.assets.length) {
     elements.runHint.textContent = 'Добавьте PNG или JPG, затем перетащите изображение на образец.';
   } else if (hasWordFiles && !state.placements.length) {
     elements.runHint.textContent = 'Разместите хотя бы одно изображение на странице образца.';
+  } else if (hasWordFiles && !elements.keepDocxOption.checked && !canMakeWordPdf) {
+    elements.runHint.textContent = 'Чтобы получить только PDF, включите «PDF для документов Word» и установите LibreOffice.';
+  } else if (hasWordFiles && elements.cellFallbackOption.checked && state.placements.some((placement) => placement.cellAnchor) && !state.capabilities.pdfExport) {
+    elements.runHint.textContent = 'Для PDF при резервном размещении ячейки нужен LibreOffice; без него файл будет отмечен в журнале.';
+  } else if (hasWordFiles && elements.cellFallbackOption.checked && state.placements.some((placement) => placement.cellAnchor) && !isLocalAppOrigin() && !elements.wordPdfOption.checked) {
+    elements.runHint.textContent = 'В удалённом превью PDF создаётся только при явном включении «PDF для документов Word».';
   } else if (hasWordFiles && state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= (state.wordAnalysis?.pageCount || 1))) {
     elements.runHint.textContent = 'На выбранной странице нет сохранённого якоря в DOCX. Перейдите на доступную страницу или укажите ячейку таблицы.';
   } else if (hasWordFiles) {
-    elements.runHint.textContent = `Будет создано копий DOCX: ${state.docxFiles.length}${elements.wordPdfOption.checked ? ' и PDF' : ''}.`;
+    const outputs = [];
+    if (elements.keepDocxOption.checked) outputs.push(`DOCX (${state.wordFiles.length})`);
+    if (canMakeWordPdf) outputs.push(`PDF (${state.wordFiles.length})`);
+    const conditionalFallbackPdf = !canMakeWordPdf
+      && elements.cellFallbackOption.checked
+      && state.placements.some((placement) => placement.cellAnchor)
+      && state.capabilities.pdfExport
+      && isLocalAppOrigin();
+    elements.runHint.textContent = `Будут созданы ${outputs.join(' и ')}.${conditionalFallbackPdf ? ' PDF также будет создан для документов, где ячейка не найдётся.' : ''}`;
   } else if (canMakePowerPointPdf) {
     elements.runHint.textContent = `Будут созданы PDF-копии презентаций: ${state.powerPointFiles.length}.`;
   } else if (state.powerPointFiles.length && !state.capabilities.pdfExport) {
     elements.runHint.textContent = 'Для создания PDF-копий PowerPoint нужен LibreOffice.';
   } else if (state.folderSelected) {
-    elements.runHint.textContent = 'В выбранной папке нет DOCX или PowerPoint для обработки.';
+    elements.runHint.textContent = 'В выбранной папке нет DOC, DOCX или PowerPoint для обработки.';
   } else {
     elements.runHint.textContent = 'Выберите папку, изображение и укажите его положение на образце.';
   }
@@ -1011,6 +1068,7 @@ function setPreviewStatus(text, approximate = false) {
 }
 
 function setSampleFile(file) {
+  if (state.sampleFile && state.sampleFile !== file) legacyDocxCache.delete(state.sampleFile);
   state.sampleFile = file;
   state.pageIndex = 0;
   state.docxPages = [];
@@ -1026,22 +1084,60 @@ function setSampleFile(file) {
   elements.docxStyles.replaceChildren();
   elements.docxPreviewMount.replaceChildren();
   elements.pdfPreviewMount.replaceChildren();
-  elements.sampleSelect.value = String(state.docxFiles.indexOf(file));
+  elements.sampleSelect.value = String(state.wordFiles.indexOf(file));
   updatePreviewControls();
   updatePlacementTools();
   updateProcessButton();
   if (file) void loadPreview(file);
 }
 
+async function convertLegacyWordFile(file) {
+  if (!isLocalAppOrigin()) {
+    throw new Error('Старый формат DOC можно преобразовать только локально. Запустите приложение через Start.bat на компьютере с LibreOffice.');
+  }
+  const response = await fetch(`/api/convert-to-docx?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream' },
+    body: await file.arrayBuffer(),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.error || `Не удалось преобразовать DOC в DOCX (${response.status}).`);
+  }
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength < 100) throw new Error('LibreOffice вернул пустой или повреждённый DOCX.');
+  return new File([bytes], wordDocxOutputPath(file.name), { type: DOCX_MIME_TYPE });
+}
+
+async function getEditableWordFile(file, { useCache = file === state.sampleFile } = {}) {
+  const extension = extensionOf(file);
+  if (extension === 'docx') return file;
+  if (extension !== 'doc') throw new Error('Для обработки Word поддерживаются файлы DOC и DOCX.');
+  if (!useCache) return convertLegacyWordFile(file);
+
+  let conversion = legacyDocxCache.get(file);
+  if (!conversion) {
+    conversion = convertLegacyWordFile(file);
+    legacyDocxCache.set(file, conversion);
+  }
+  try {
+    return await conversion;
+  } catch (error) {
+    legacyDocxCache.delete(file);
+    throw error;
+  }
+}
+
 async function getWordAnalysis(file) {
-  const buffer = await file.arrayBuffer();
+  const editableFile = await getEditableWordFile(file);
+  const buffer = await editableFile.arrayBuffer();
   const zip = await JSZip.loadAsync(buffer);
   const entry = zip.file('word/document.xml');
   if (!entry) throw new Error('В архиве не найден документ Word (word/document.xml).');
   const xml = new DOMParser().parseFromString(await entry.async('string'), 'application/xml');
   const parseError = xml.getElementsByTagName('parsererror')[0];
   if (parseError) throw new Error('Файл DOCX содержит повреждённый XML.');
-  return { analysis: analyzeWordXml(xml), buffer };
+  return { analysis: analyzeWordXml(xml), buffer, editableFile };
 }
 
 async function convertToPdf(blobOrFile, filename, { signal } = {}) {
@@ -1128,7 +1224,8 @@ async function restorePdfPreview() {
 }
 
 async function renderDocxFallback(file, token) {
-  const buffer = await file.arrayBuffer();
+  const editableFile = await getEditableWordFile(file);
+  const buffer = await editableFile.arrayBuffer();
   if (token !== state.renderToken) return false;
   elements.pdfPreviewMount.hidden = true;
   elements.docxPreviewMount.hidden = false;
@@ -1184,7 +1281,7 @@ async function loadPreview(file) {
   elements.pdfPreviewMount.hidden = true;
   elements.sampleSelect.title = relativePath(file);
   try {
-    const { analysis, buffer } = await getWordAnalysis(file);
+    const { analysis, buffer, editableFile } = await getWordAnalysis(file);
     if (token !== state.renderToken) return;
     state.wordAnalysis = analysis;
     state.pageIndex = 0;
@@ -1192,7 +1289,7 @@ async function loadPreview(file) {
 
     if (state.capabilities.pdfExport && isLocalAppOrigin()) {
       try {
-        const pdf = await convertToPdf(buffer, file.name);
+        const pdf = await convertToPdf(buffer, editableFile.name);
         if (token !== state.renderToken) return;
         await renderPdfDocument(pdf, token);
         if (token !== state.renderToken) return;
@@ -1208,7 +1305,7 @@ async function loadPreview(file) {
       }
     }
 
-    const rendered = await renderDocxFallback(file, token);
+    const rendered = await renderDocxFallback(editableFile, token);
     if (!rendered || token !== state.renderToken) return;
     state.previewLoading = false;
     elements.previewLoading.hidden = true;
@@ -1223,8 +1320,8 @@ async function loadPreview(file) {
     elements.previewHost.hidden = true;
     elements.previewError.hidden = false;
     elements.previewErrorTitle.textContent = 'Не удалось открыть документ';
-    elements.previewErrorText.textContent = `${relativePath(file)}: ${error?.message || 'Проверьте, что файл не повреждён и имеет формат DOCX.'}`;
-    console.error(`Не удалось открыть DOCX «${relativePath(file)}» для предпросмотра:`, error);
+    elements.previewErrorText.textContent = `${relativePath(file)}: ${error?.message || 'Проверьте, что файл не повреждён и имеет формат DOC или DOCX.'}`;
+    console.error(`Не удалось открыть Word-документ «${relativePath(file)}» для предпросмотра:`, error);
     setPreviewStatus('', false);
     updateProcessButton();
   }
@@ -1262,7 +1359,7 @@ function processSourceFolder(files) {
     const bPath = b.webkitRelativePath || b.name;
     return aPath.localeCompare(bPath, 'ru');
   });
-  state.docxFiles = state.sourceFiles.filter((file) => extensionOf(file) === 'docx');
+  state.wordFiles = state.sourceFiles.filter((file) => ['doc', 'docx'].includes(extensionOf(file)));
   state.powerPointFiles = state.sourceFiles.filter((file) => ['ppt', 'pptx'].includes(extensionOf(file)));
   state.rootName = files.find((file) => file.webkitRelativePath)?.webkitRelativePath.split('/')[0] || 'Выбранная папка';
   state.placements = [];
@@ -1276,10 +1373,11 @@ function processSourceFolder(files) {
   elements.downloadAgainButton.hidden = true;
   renderFolderSummary();
   renderSampleSelect();
-  if (state.docxFiles.length) {
+  if (state.wordFiles.length) {
     elements.emptyState.hidden = true;
     elements.noDocxState.hidden = true;
-    setSampleFile(state.docxFiles[0]);
+    const sampleFile = state.wordFiles.find((file) => extensionOf(file) === 'docx') || state.wordFiles[0];
+    setSampleFile(sampleFile);
   } else {
     state.sampleFile = null;
     state.wordAnalysis = null;
@@ -1296,7 +1394,7 @@ function processSourceFolder(files) {
   }
   updatePlacementTools();
   updateProcessButton();
-  if (!state.sourceFiles.length) showToast('В папке не найдены DOCX, PPTX или PPT.', 'error');
+  if (!state.sourceFiles.length) showToast('В папке не найдены DOC, DOCX, PPTX или PPT.', 'error');
 }
 
 function formatElapsedTime(milliseconds) {
@@ -1374,9 +1472,11 @@ function setProcessing(value) {
   elements.folderInput.disabled = value;
   elements.addImagesButton.disabled = value;
   elements.imageInput.disabled = value;
-  elements.sampleSelect.disabled = value || state.docxFiles.length === 0;
+  elements.sampleSelect.disabled = value || state.wordFiles.length === 0;
   elements.wordPdfOption.disabled = value || !state.capabilities.pdfExport;
   elements.powerPointPdfOption.disabled = value || !state.capabilities.pdfExport;
+  elements.keepDocxOption.disabled = value;
+  elements.cellFallbackOption.disabled = value;
   updateDirectSaveOption();
   elements.previewHost.style.pointerEvents = value ? 'none' : '';
   elements.assetList.classList.toggle('locked', value);
@@ -1505,9 +1605,16 @@ function outputPathFor(file) {
   return relativePath(file).replace(/^\/+/, '');
 }
 
+function wordCopyPathFor(file) {
+  return wordDocxOutputPath(outputPathFor(file));
+}
+
 function siblingPdfPath(file) {
-  const path = outputPathFor(file);
-  return path.replace(/\.(docx|pptx|ppt)$/i, '.pdf');
+  return siblingPdfOutputPath(outputPathFor(file));
+}
+
+function powerPointPdfPath(file) {
+  return powerPointPdfOutputPath(outputPathFor(file));
 }
 
 function uniqueNamedPath(requestedPath, label, isTaken) {
@@ -1655,18 +1762,24 @@ function generateArchiveWithProgress(zip, onProgress) {
 
 async function processBatch() {
   if (state.processing) return;
-  if (state.docxFiles.length && !state.placements.length) {
+  if (state.wordFiles.length && !state.placements.length) {
     showToast('Сначала разместите изображение на странице образца.', 'error');
     return;
   }
-  if (state.docxFiles.length && (!state.wordAnalysis || state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= state.wordAnalysis.pageCount))) {
-    showToast('Выберите страницу с сохранённой точкой привязки в DOCX или укажите целевую ячейку таблицы.', 'error');
+  if (state.wordFiles.length && (!state.wordAnalysis || state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= state.wordAnalysis.pageCount))) {
+    showToast('Выберите страницу с сохранённой точкой привязки в Word или укажите целевую ячейку таблицы.', 'error');
     return;
   }
+  const keepDocxCopy = elements.keepDocxOption.checked;
+  const fallbackOnMissingCell = elements.cellFallbackOption.checked;
   const doWordPdf = state.capabilities.pdfExport && elements.wordPdfOption.checked;
   const doPowerPointPdf = state.capabilities.pdfExport && elements.powerPointPdfOption.checked;
-  if (!state.docxFiles.length && !(state.powerPointFiles.length && doPowerPointPdf)) {
-    showToast('Выберите DOCX для обработки или включите PDF для PowerPoint.', 'error');
+  if (state.wordFiles.length && !keepDocxCopy && !doWordPdf) {
+    showToast('Чтобы получить только PDF, включите «PDF для документов Word» и установите LibreOffice.', 'error');
+    return;
+  }
+  if (!state.wordFiles.length && !(state.powerPointFiles.length && doPowerPointPdf)) {
+    showToast('Выберите DOC/DOCX для обработки или включите PDF для PowerPoint.', 'error');
     return;
   }
 
@@ -1688,14 +1801,59 @@ async function processBatch() {
     state.processing = false;
   }
 
-  const wordFiles = [...state.docxFiles];
+  const wordFiles = [...state.wordFiles];
   const powerPointFiles = [...state.powerPointFiles];
   const placements = state.placements.map((placement) => ({ ...placement }));
   const assets = [...state.assets];
   const zip = directSave ? null : new JSZip();
   const usedOutputPaths = new Set();
   const report = [];
+  const cellPlacementsExist = placements.some((placement) => placement.cellAnchor);
+  const pagePlacementsExist = placements.some((placement) => !placement.cellAnchor);
+  const initialPlacementMode = cellPlacementsExist
+    ? (pagePlacementsExist ? 'Ячейка и координаты страницы' : 'Ячейка таблицы')
+    : 'Координаты страницы';
+  const mayForceFallbackPdf = fallbackOnMissingCell
+    && cellPlacementsExist
+    && state.capabilities.pdfExport
+    && (isLocalAppOrigin() || elements.wordPdfOption.checked);
+  const mayQueueWordPdf = doWordPdf || mayForceFallbackPdf;
+  const logRows = [];
+  const logRowByFile = new Map();
+  for (const file of wordFiles) {
+    const logRow = {
+      sourcePath: outputPathFor(file),
+      insertionResult: 'Не обработан',
+      docxCopyResult: keepDocxCopy ? 'Ожидает создания' : 'Не сохраняется (режим PDF)',
+      pdfResult: doWordPdf ? 'Ожидает конвертации' : mayForceFallbackPdf ? 'PDF при резервном размещении' : 'Не запрашивался',
+      placementMode: initialPlacementMode,
+      docxOutputPath: '',
+      pdfOutputPath: '',
+      notes: '',
+    };
+    logRows.push(logRow);
+    logRowByFile.set(file, logRow);
+  }
+  for (const file of powerPointFiles) {
+    const logRow = {
+      sourcePath: outputPathFor(file),
+      insertionResult: '—',
+      docxCopyResult: '—',
+      pdfResult: doPowerPointPdf ? 'Ожидает конвертации' : 'Не запрашивался',
+      placementMode: '—',
+      docxOutputPath: '',
+      pdfOutputPath: '',
+      notes: '',
+    };
+    logRows.push(logRow);
+    logRowByFile.set(file, logRow);
+  }
+  const appendLogNote = (row, text) => {
+    if (!row || !text) return;
+    row.notes = row.notes ? `${row.notes} | ${text}` : text;
+  };
   let outputCount = 0;
+  let logWritten = false;
   const tasks = wordFiles.length + (doPowerPointPdf ? powerPointFiles.length : 0);
   let completed = 0;
   const pendingWordPdfs = [];
@@ -1706,6 +1864,14 @@ async function processBatch() {
   const reservePath = (requestedPath, label = 'копия') => directSave
     ? reserveUniqueFilePath(usedOutputPaths, requestedPath, label)
     : uniqueArchivePath(zip, requestedPath, label);
+  const reservePowerPointPdfPath = (requestedPath) => {
+    const isTaken = directSave
+      ? (candidate) => usedOutputPaths.has(candidate.toLowerCase())
+      : (candidate) => Boolean(zip.file(candidate));
+    const path = reservePowerPointPdfOutputPath(requestedPath, isTaken);
+    if (directSave) usedOutputPaths.add(path.toLowerCase());
+    return path;
+  };
   const saveOutput = async (name, bytes) => {
     if (directSave) await writeFileToDirectory(outputDirectory.handle, name, bytes);
     else zip.file(name, bytes);
@@ -1718,16 +1884,29 @@ async function processBatch() {
   };
   const pdfJobName = (job) => job.kind === 'word' ? job.displayName : job.sourcePath;
   const recordPdfFailure = (job, message) => {
-    const status = job.kind === 'word' ? 'warning' : 'error';
-    const text = job.kind === 'word' ? `DOCX готов, PDF не создан: ${message}` : message;
+    const docxReady = job.kind === 'word' && job.logRow?.docxCopyResult === 'Сохранена';
+    const status = docxReady ? 'warning' : 'error';
+    const text = job.kind === 'word'
+      ? `${docxReady ? 'DOCX сохранён; ' : ''}PDF не создан: ${message}`
+      : message;
+    if (job.logRow) {
+      job.logRow.pdfResult = `Ошибка: ${message}`;
+      appendLogNote(job.logRow, text);
+    }
     report.push({ name: pdfJobName(job), status, message: text });
     addResultLine(pdfJobName(job), status, text);
     finishTask();
   };
   const recordPdfSuccess = async (job, bytes) => {
     try {
-      const path = reservePath(job.requestedPath, job.kind === 'word' ? 'Word PDF' : 'PowerPoint');
+      const path = job.kind === 'word'
+        ? reservePath(job.requestedPath, 'Word PDF')
+        : reservePowerPointPdfPath(job.requestedPath);
       await saveOutput(path, bytes);
+      if (job.logRow) {
+        job.logRow.pdfResult = 'Создан';
+        job.logRow.pdfOutputPath = path;
+      }
       report.push({
         name: path,
         status: 'success',
@@ -1795,6 +1974,28 @@ async function processBatch() {
   const markPendingPowerPointPdfsStopped = () => {
     if (pendingPowerPointPdfs.length) markPdfJobsStopped(pendingPowerPointPdfs.splice(0));
   };
+  const writeProcessingLog = async () => {
+    if (logWritten) return;
+    for (const row of logRows) {
+      if (row.insertionResult === 'Не обработан') {
+        row.insertionResult = state.stopRequested ? 'Не выполнена (остановлено)' : 'Не выполнена';
+        if (row.docxCopyResult === 'Ожидает создания') row.docxCopyResult = 'Не создана';
+        if (row.pdfResult === 'Ожидает конвертации' || row.pdfResult === 'PDF при резервном размещении') {
+          row.pdfResult = state.stopRequested ? 'Не выполнена (остановлено)' : 'Не выполнялась';
+        }
+      } else if (row.insertionResult === '—' && row.pdfResult === 'Ожидает конвертации') {
+        row.pdfResult = state.stopRequested ? 'Не выполнена (остановлено)' : 'Не выполнялась';
+      }
+    }
+    const now = new Date();
+    const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map((part) => String(part).padStart(2, '0')).join('-');
+    const requestedName = `Журнал-обработки-${dateStamp()}-${time}.csv`;
+    const path = reservePath(requestedName, 'журнал');
+    await saveOutput(path, new TextEncoder().encode(buildProcessingLogCsv(logRows)));
+    logWritten = true;
+    report.push({ name: path, status: 'success', message: 'Табличный журнал CSV создан' });
+    addResultLine(path, 'success', 'табличный журнал CSV');
+  };
 
   state.lastZipBlob = null;
   state.lastZipName = '';
@@ -1814,41 +2015,102 @@ async function processBatch() {
     if (wordFiles.length) {
       for (const file of wordFiles) {
         if (!await waitForProcessingResume()) break;
-        if (doWordPdf && pendingWordPdfs.length && shouldFlushBefore(pendingWordPdfs, file.size || 0)) {
+        if (mayQueueWordPdf && pendingWordPdfs.length && shouldFlushBefore(pendingWordPdfs, file.size || 0)) {
           const continuing = await flushPdfJobs(pendingWordPdfs.splice(0));
           if (!continuing) break;
         }
         const requestedPath = outputPathFor(file);
-        const displayName = directSave ? reservePath(requestedPath, 'DOCX') : requestedPath;
+        const docxOutputPath = wordCopyPathFor(file);
+        const displayName = keepDocxCopy ? reservePath(docxOutputPath, 'DOCX') : docxOutputPath;
+        const logRow = logRowByFile.get(file);
         let modified = null;
+        let insertionSucceeded = false;
+        let fallbackUsed = false;
+        let fallbackAttempted = false;
         try {
-          updateProgress(completed, tasks, `Добавляем изображения: ${displayName}`);
-          let input = await file.arrayBuffer();
-          modified = await addImagesToDocx(input, placements, assets);
-          input = null;
-          await saveOutput(displayName, modified);
-          report.push({ name: displayName, status: 'success', message: 'DOCX создан' });
-          addResultLine(displayName, 'success', 'DOCX');
+          updateProgress(completed, tasks, `Добавляем изображения: ${requestedPath}`);
+          const editableFile = await getEditableWordFile(file, { useCache: file === state.sampleFile });
+          const input = await editableFile.arrayBuffer();
+          try {
+            modified = await addImagesToDocx(input, placements, assets);
+          } catch (error) {
+            if (!fallbackOnMissingCell || error.code !== 'DOCX_CELL_NOT_FOUND') throw error;
+            fallbackAttempted = true;
+            const pagePlacements = pageCoordinateFallbackPlacements(placements);
+            try {
+              modified = await addImagesToDocx(input, pagePlacements, assets);
+              fallbackUsed = true;
+            } catch (fallbackError) {
+              appendLogNote(logRow, `Ячейка не найдена; резервная вставка по странице не удалась: ${fallbackError.message || 'ошибка.'}`);
+              throw fallbackError;
+            }
+          }
+          insertionSucceeded = true;
+          logRow.insertionResult = fallbackUsed ? 'Вставлено с резервом' : 'Вставлено';
+          logRow.placementMode = fallbackUsed ? 'Координаты страницы (ячейка не найдена)' : initialPlacementMode;
+          if (fallbackUsed) {
+            const message = 'Ячейка не найдена; все изображения размещены по координатам страницы';
+            appendLogNote(logRow, message);
+            report.push({ name: requestedPath, status: 'warning', message });
+            addResultLine(requestedPath, 'warning', message);
+          }
 
-          if (doWordPdf) {
+          if (keepDocxCopy) {
+            try {
+              await saveOutput(displayName, modified);
+              logRow.docxCopyResult = 'Сохранена';
+              logRow.docxOutputPath = displayName;
+              report.push({ name: displayName, status: 'success', message: 'DOCX создан' });
+              addResultLine(displayName, 'success', 'DOCX');
+            } catch (error) {
+              logRow.docxCopyResult = 'Ошибка сохранения';
+              appendLogNote(logRow, `Не удалось сохранить DOCX: ${error.message || 'ошибка записи.'}`);
+              report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось сохранить DOCX.' });
+              addResultLine(displayName, 'error', error.message || 'Не удалось сохранить DOCX.');
+            }
+          } else {
+            logRow.docxCopyResult = 'Не сохранялась (режим PDF)';
+          }
+
+          const shouldCreatePdf = doWordPdf || (fallbackUsed && mayForceFallbackPdf);
+          if (shouldCreatePdf) {
+            logRow.pdfResult = 'Ожидает конвертации';
             pendingWordPdfs.push({
               kind: 'word',
-              file,
+              file: editableFile,
               displayName,
               requestedPath: siblingPdfPath(file),
               bytes: modified,
+              logRow,
             });
+          } else if (fallbackUsed) {
+            const message = !state.capabilities.pdfExport
+              ? 'Резервная вставка выполнена, но PDF не создан: LibreOffice недоступен.'
+              : 'Резервная вставка выполнена; для PDF в удалённом превью включите «PDF для документов Word».';
+            logRow.pdfResult = state.capabilities.pdfExport ? 'Не запрошивался (удалённый экспорт выключен)' : 'Недоступно';
+            appendLogNote(logRow, message);
+            report.push({ name: requestedPath, status: 'warning', message });
+            addResultLine(requestedPath, 'warning', message);
+            finishTask();
           } else {
+            logRow.pdfResult = 'Не запрашивался';
             finishTask();
           }
         } catch (error) {
+          if (!insertionSucceeded) {
+            logRow.insertionResult = 'Ошибка';
+            logRow.placementMode = fallbackAttempted ? 'Резерв по координатам страницы — ошибка' : initialPlacementMode;
+            logRow.docxCopyResult = keepDocxCopy ? 'Не создана' : 'Не сохранялась (ошибка вставки)';
+            logRow.pdfResult = 'Не выполнялась';
+          }
+          appendLogNote(logRow, error.message || 'Не удалось обработать DOCX.');
           report.push({ name: displayName, status: 'error', message: error.message || 'Не удалось обработать DOCX' });
           addResultLine(displayName, 'error', error.message || 'Не удалось обработать DOCX');
           finishTask();
         } finally {
           modified = null;
         }
-        if (doWordPdf && shouldFlush(pendingWordPdfs)) {
+        if (pendingWordPdfs.length && shouldFlush(pendingWordPdfs)) {
           const continuing = await flushPdfJobs(pendingWordPdfs.splice(0));
           if (!continuing) break;
         }
@@ -1863,6 +2125,7 @@ async function processBatch() {
     if (doPowerPointPdf && !state.stopRequested) {
       for (const file of powerPointFiles) {
         if (!await waitForProcessingResume()) break;
+        const logRow = logRowByFile.get(file);
         if (pendingPowerPointPdfs.length && shouldFlushBefore(pendingPowerPointPdfs, file.size || 0)) {
           const continuing = await flushPdfJobs(pendingPowerPointPdfs.splice(0));
           if (!continuing) break;
@@ -1874,10 +2137,14 @@ async function processBatch() {
             kind: 'powerpoint',
             file,
             sourcePath: outputPathFor(file),
-            requestedPath: siblingPdfPath(file),
+            requestedPath: powerPointPdfPath(file),
             bytes,
+            logRow,
           });
+          logRow.pdfResult = 'Ожидает конвертации';
         } catch (error) {
+          logRow.pdfResult = 'Ошибка чтения';
+          appendLogNote(logRow, error.message || 'Не удалось прочитать презентацию.');
           report.push({ name: outputPathFor(file), status: 'error', message: error.message || 'Не удалось прочитать презентацию.' });
           addResultLine(outputPathFor(file), 'error', error.message || 'Не удалось прочитать презентацию.');
           finishTask();
@@ -1896,6 +2163,7 @@ async function processBatch() {
       markPendingPowerPointPdfsStopped();
     }
 
+    await writeProcessingLog();
     let stopped = state.stopRequested;
     if (outputCount === 0) {
       state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped, errorMessage: stopped ? '' : 'Не удалось создать результат. Проверьте сообщения выше.' };
@@ -1916,7 +2184,7 @@ async function processBatch() {
       elements.resultsTitle.textContent = stopped
         ? 'Остановлено — частичный результат сохранён'
         : errors || warnings ? 'Файлы сохранены с замечаниями' : 'Готово — файлы сохранены';
-      elements.resultsSummary.textContent = `${outputCount} файлов · папка «${outputDirectory.name}»${stopped ? ' · остановлено' : errors || warnings ? ` · ошибок ${errors}, замечаний ${warnings}` : ''}`;
+      elements.resultsSummary.textContent = `${outputCount} файлов, включая CSV-журнал · папка «${outputDirectory.name}»${stopped ? ' · остановлено' : errors || warnings ? ` · ошибок ${errors}, замечаний ${warnings}` : ''}`;
       elements.downloadAgainButton.hidden = true;
       updateProgress(completed, tasks, stopped
         ? `Остановлено. Уже сохранённые файлы находятся в «${outputDirectory.name}»`
@@ -1943,12 +2211,12 @@ async function processBatch() {
     elements.resultsTitle.textContent = stopped
       ? 'Остановлено — частичный архив скачан'
       : errors || warnings ? 'Архив собран с замечаниями' : 'Готово — архив скачан';
-    elements.resultsSummary.textContent = `${outputCount} файлов · ${formatBytes(archive.size)}${stopped ? ' · остановлено' : ''}`;
+      elements.resultsSummary.textContent = `${outputCount} файлов, включая CSV-журнал · ${formatBytes(archive.size)}${stopped ? ' · остановлено' : ''}`;
     elements.downloadAgainButton.hidden = false;
     updateProgress(completed, tasks, stopped ? `Частичный архив ${archiveName} скачан` : `Архив ${archiveName} скачан`);
     elements.runHint.textContent = stopped
       ? 'Обработка остановлена; скачан архив с уже подготовленными файлами.'
-      : errors ? `Архив создан; ошибок: ${errors}. Проверьте отчёт.` : 'Архив готов. Оригиналы в выбранной папке не изменялись.';
+      : errors || warnings ? `Архив создан; ошибок: ${errors}, замечаний: ${warnings}. Проверьте отчёт и CSV-журнал.` : 'Архив готов. Оригиналы в выбранной папке не изменялись.';
   } catch (error) {
     if (!state.lastResult) {
       state.lastResult = { report, outputCount, directSave, outputFolderName: outputDirectory?.name || null, stopped: state.stopRequested, errorMessage: error.message || 'Не удалось собрать архив.' };
@@ -2041,7 +2309,7 @@ function attachEvents() {
 
   elements.sampleSelect.addEventListener('change', () => {
     const index = Number(elements.sampleSelect.value);
-    const file = state.docxFiles[index];
+    const file = state.wordFiles[index];
     if (!file || file === state.sampleFile) return;
     if (!maybeClearPlacementsForSampleChange()) {
       renderSampleSelect();
@@ -2087,10 +2355,13 @@ function attachEvents() {
   });
   const onExportOptionChange = () => {
     invalidateResults();
+    updateDirectSaveOption();
     updateProcessButton();
   };
   elements.wordPdfOption.addEventListener('change', onExportOptionChange);
   elements.powerPointPdfOption.addEventListener('change', onExportOptionChange);
+  elements.keepDocxOption.addEventListener('change', onExportOptionChange);
+  elements.cellFallbackOption.addEventListener('change', onExportOptionChange);
   elements.refreshPdfButton.addEventListener('click', () => { void loadCapabilities({ refresh: true }); });
   elements.directSaveOption.addEventListener('change', () => {
     invalidateResults();

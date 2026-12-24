@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
-import { addImagesToDocx, analyzeWordXml } from '../src/docx.js';
+import { addImagesToDocx, analyzeWordXml, pageCoordinateFallbackPlacements } from '../src/docx.js';
 
 globalThis.DOMParser = DOMParser;
 globalThis.XMLSerializer = XMLSerializer;
@@ -153,7 +153,32 @@ test('reports a clear error when a target table cell is missing', async () => {
   await assert.rejects(addImagesToDocx(await makeInputDocx(tableDocumentXml), [{
     id: 'missing-cell', assetId: asset.id, pageIndex: 0, x: 0, y: 0, width: 0.2,
     cellAnchor: { tableIndex: 3, rowIndex: 8, cellIndex: 2, offsetXEmu: 0, offsetYEmu: 0 },
-  }], [asset]), /не найдена таблица 4, строка 9, ячейка 3/i);
+  }], [asset]), (error) => (
+    error.code === 'DOCX_CELL_NOT_FOUND' && /не найдена таблица 4, строка 9, ячейка 3/i.test(error.message)
+  ));
+});
+
+test('uses page coordinates when a caller retries a missing cell placement without its cell anchor', async () => {
+  const source = await makeInputDocx(documentXml);
+  const asset = imageAsset();
+  const placement = {
+    id: 'cell-fallback', assetId: asset.id, pageIndex: 0, x: 0.31, y: 0.42, width: 0.18,
+    cellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 0, offsetXEmu: 0, offsetYEmu: 0 },
+  };
+  await assert.rejects(addImagesToDocx(source, [placement], [asset]), (error) => error.code === 'DOCX_CELL_NOT_FOUND');
+
+  const [pagePlacement] = pageCoordinateFallbackPlacements([placement]);
+  assert.equal('cellAnchor' in pagePlacement, false);
+  assert.deepEqual(placement.cellAnchor, {
+    tableIndex: 0, rowIndex: 0, cellIndex: 0, offsetXEmu: 0, offsetYEmu: 0,
+  });
+  const output = await addImagesToDocx(source, [pagePlacement], [asset]);
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const anchor = xml.getElementsByTagNameNS(WP_NS, 'anchor')[0];
+  assert.equal(anchor.getAttribute('layoutInCell'), '0');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getAttribute('relativeFrom'), 'page');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent, String(Math.round(0.31 * 12240 * 635)));
 });
 
 test('inserts a page-relative anchor on a new paragraph after an in-paragraph page break', async () => {

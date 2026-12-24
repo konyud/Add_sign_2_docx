@@ -169,6 +169,14 @@ function tableStructures(body, wordNs) {
   }));
 }
 
+/** Drop cell-relative anchors so each placement uses its saved page coordinates. */
+export function pageCoordinateFallbackPlacements(placements) {
+  return placements.map((placement) => {
+    const { cellAnchor: _cellAnchor, ...pagePlacement } = placement;
+    return pagePlacement;
+  });
+}
+
 /**
  * Build a best-effort map between Word's stored page-break markers and paragraphs.
  * The map intentionally does not invent auto-pagination: DOCX normally stores lastRenderedPageBreak
@@ -409,7 +417,9 @@ function resolveCellAnchor(tables, cellAnchor) {
       Number.isInteger(rowIndex) ? `строка ${rowIndex + 1}` : '',
       Number.isInteger(cellIndex) ? `ячейка ${cellIndex + 1}` : '',
     ].filter(Boolean).join(', ');
-    throw new Error(`В документе не найдена ${location}. Проверьте, что в файлах одинаковая структура таблиц.`);
+    const error = new Error(`В документе не найдена ${location}. Проверьте, что в файлах одинаковая структура таблиц.`);
+    error.code = 'DOCX_CELL_NOT_FOUND';
+    throw error;
   }
   return { table, row, cell };
 }

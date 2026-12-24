@@ -153,15 +153,57 @@ function cleanFilename(rawName) {
   return base;
 }
 
+async function convertBufferToDocx(buffer, filename, executable, { signal } = {}) {
+  const filenameExtension = path.extname(filename);
+  const extension = filenameExtension.toLowerCase();
+  if (extension !== '.doc') {
+    throw new Error('Для преобразования в DOCX поддерживается только старый формат DOC.');
+  }
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-legacy-doc-'));
+  const profileDir = path.join(directory, 'lo-profile');
+  const inputPath = path.join(directory, filename);
+  const outputBaseName = path.basename(filename).slice(0, -filenameExtension.length);
+  const outputPath = path.join(directory, `${outputBaseName}.docx`);
+  try {
+    await writeFile(inputPath, buffer);
+    const profileUrl = pathToFileURL(profileDir).href;
+    await runProcess(executable, [
+      '--headless',
+      '--nologo',
+      '--nodefault',
+      '--nolockcheck',
+      `-env:UserInstallation=${profileUrl}`,
+      '--convert-to',
+      'docx',
+      '--outdir',
+      directory,
+      inputPath,
+    ], 120000, { signal });
+    const docx = await readFile(outputPath).catch(() => null);
+    if (!docx || docx.length < 100) {
+      throw new Error('LibreOffice не создал DOCX. Проверьте, что файл DOC не повреждён и не защищён паролем.');
+    }
+    const packageZip = await JSZip.loadAsync(docx);
+    if (!packageZip.file('word/document.xml')) {
+      throw new Error('Преобразованный файл не содержит документа Word (word/document.xml).');
+    }
+    return docx;
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function convertBufferToPdf(buffer, filename, executable, { signal } = {}) {
-  const extension = path.extname(filename).toLowerCase();
+  const filenameExtension = path.extname(filename);
+  const extension = filenameExtension.toLowerCase();
   if (!['.docx', '.pptx', '.ppt'].includes(extension)) {
     throw new Error('Поддерживаются только DOCX, PPTX и PPT.');
   }
   const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-export-'));
   const profileDir = path.join(directory, 'lo-profile');
   const inputPath = path.join(directory, filename);
-  const outputPath = path.join(directory, `${path.basename(filename, extension)}.pdf`);
+  const outputBaseName = path.basename(filename).slice(0, -filenameExtension.length);
+  const outputPath = path.join(directory, `${outputBaseName}.pdf`);
   try {
     await writeFile(inputPath, buffer);
     const profileUrl = pathToFileURL(profileDir).href;
@@ -266,9 +308,56 @@ function localOfficeApi() {
       const office = await findLibreOffice(url.searchParams.get('refresh') === '1');
       sendJson(response, 200, {
         pdfExport: office.available,
+        docxConversion: office.available,
         engine: office.available ? 'LibreOffice' : null,
         hint: office.available ? null : 'LibreOffice не найден на компьютере, где запущено приложение. Проверьте стандартный путь установки, затем нажмите «Проверить снова».',
       });
+      return;
+    }
+
+    if (url.pathname === '/api/convert-to-docx' && request.method === 'POST') {
+      const office = await findLibreOffice();
+      if (response.destroyed) return;
+      if (!office.available) {
+        sendJson(response, 503, { error: 'Для преобразования DOC нужен LibreOffice. Установите его и запустите приложение локально.' });
+        return;
+      }
+      const controller = new AbortController();
+      const abortIfDisconnected = () => {
+        if (!response.writableEnded && !controller.signal.aborted) {
+          controller.abort(Object.assign(new Error('Клиент остановил обработку.'), { name: 'AbortError' }));
+        }
+      };
+      response.on('close', abortIfDisconnected);
+      request.on('aborted', abortIfDisconnected);
+      let body;
+      try {
+        body = await readRequestBody(request);
+      } catch (error) {
+        if (response.destroyed) return;
+        sendJson(response, 413, { error: error.message });
+        return;
+      }
+      if (body.length === 0) {
+        sendJson(response, 400, { error: 'Получен пустой DOC-файл.' });
+        return;
+      }
+      const filename = cleanFilename(url.searchParams.get('filename') || 'document.doc');
+      try {
+        const docx = await convertBufferToDocx(body, filename, office.executable, { signal: controller.signal });
+        if (controller.signal.aborted || response.destroyed) return;
+        response.writeHead(200, {
+          'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'content-length': docx.length,
+          'cache-control': 'no-store',
+          'x-conversion-engine': 'LibreOffice',
+          'access-control-allow-origin': '*',
+        });
+        response.end(docx);
+      } catch (error) {
+        if (controller.signal.aborted || response.destroyed) return;
+        sendJson(response, 422, { error: error.message || 'Не удалось преобразовать DOC в DOCX.' });
+      }
       return;
     }
 

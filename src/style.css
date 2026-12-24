@@ -127,6 +127,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .option-row { position: relative; display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 5px 2px; cursor: pointer; }
 .option-icon { display: grid; place-items: center; width: 27px; height: 27px; flex: 0 0 27px; border-radius: 7px; font-weight: 800; font-size: 11px; letter-spacing: -.04em; }
 .docx-option-icon { background: #e8f0f8; color: #49749a; }
+.fallback-option-icon { background: #edf4f2; color: #4f8b81; font-size: 17px; font-weight: 650; }
 .pdf-option-icon { background: #fff1ed; color: #bf695c; font-size: 7px; letter-spacing: .03em; }
 .ppt-option-icon { background: #fff5e9; color: #bd7c42; }
 .direct-option-icon { background: #e8f3ef; color: #3f8278; font-size: 18px; font-weight: 600; line-height: 1; }
