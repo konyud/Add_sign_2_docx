@@ -51,15 +51,15 @@
                 </span>
                 <span class="folder-picker-copy">
                   <strong id="folderName">Выберите папку</strong>
-                  <small id="folderHint">DOC/DOCX и PowerPoint, включая подпапки</small>
+                  <small id="folderHint">DOC/DOCX/ODT и PPT/PPTX/ODP, включая подпапки</small>
                 </span>
                 <svg class="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m7.5 4.5 5 5.5-5 5.5"/></svg>
               </button>
               <input id="folderInput" class="visually-hidden" type="file" webkitdirectory directory multiple />
               <div id="fileSummary" class="file-summary" hidden>
                 <div class="file-counts">
-                  <span class="file-count docx-count"><i></i><b id="docxCount">0</b> DOC/DOCX</span>
-                  <span class="file-count ppt-count"><i></i><b id="pptCount">0</b> PPT/PPTX</span>
+                  <span class="file-count docx-count"><i></i><b id="docxCount">0</b> DOC/DOCX/ODT</span>
+                  <span class="file-count ppt-count"><i></i><b id="pptCount">0</b> PPT/PPTX/ODP</span>
                 </div>
                 <button id="changeFolderButton" class="text-button" type="button">Изменить</button>
               </div>
@@ -138,7 +138,7 @@
                 </label>
                 <label class="option-row" id="powerPointPdfRow">
                   <span class="option-icon ppt-option-icon">P</span>
-                  <span class="option-copy"><strong>PDF для PowerPoint</strong><small id="powerPointPdfNote">Отдельный PDF с пометкой «(PowerPoint)» в имени; имена с Word не сопоставляются</small></span>
+                  <span class="option-copy"><strong>PDF для презентаций</strong><small id="powerPointPdfNote">Отдельные PDF PowerPoint и Impress; презентации не объединяются</small></span>
                   <input type="checkbox" id="powerPointPdfOption" />
                   <span class="toggle" aria-hidden="true"></span>
                 </label>
@@ -254,7 +254,7 @@
               <strong id="previewErrorTitle">Не удалось открыть документ</strong>
               <p id="previewErrorText"></p>
               <button id="retryPreviewButton" class="retry-preview-button" type="button">Попробовать снова</button>
-              <small>Если ошибка повторится, пришлите её точный текст и обезличенный файл DOC/DOCX для проверки.</small>
+              <small>Если ошибка повторится, пришлите её точный текст и обезличенный файл DOC/DOCX/ODT для проверки.</small>
             </div>
 
             <div id="previewHost" class="preview-host" hidden>
@@ -293,12 +293,12 @@
         <div class="dialog-kicker">КРАТКАЯ ИНСТРУКЦИЯ</div>
         <h2>Как добавить подпись</h2>
         <ol>
-          <li><b>Выберите папку.</b> Приложение найдёт DOC/DOCX и PowerPoint во всех вложенных папках. Старые DOC локально преобразуются в DOCX через LibreOffice.</li>
+          <li><b>Выберите папку.</b> Приложение найдёт DOC/DOCX/ODT и PowerPoint/Impress-презентации PPT/PPTX/ODP во всех подпапках. DOC и ODT локально преобразуются в DOCX через LibreOffice; исходники остаются без изменений.</li>
           <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Для таблицы выберите ячейку внизу предпросмотра; если ячейки в файле нет, включённый резерв размещает все изображения по координатам страницы и создаёт PDF при доступном экспорте (в удалённом превью нужен включённый экспорт Word).</li>
-          <li><b>Выберите формат и движок.</b> Для PDF документов Word выберите Microsoft Word или LibreOffice в переключателе движка. PowerPoint PDF и преобразование старых DOC в DOCX используют LibreOffice. Отключите «Копия Word с изображениями» и включите PDF, чтобы оставить только PDF; CSV-журнал будет в папке результатов или ZIP.</li>
+          <li><b>Выберите формат и движок.</b> Для PDF документов Word выберите Microsoft Word или LibreOffice. PDF PowerPoint/Impress и преобразование DOC/ODT в DOCX выполняются через LibreOffice. Копии DOC и ODT с изображениями сохраняются как DOCX; презентации получают отдельные PDF с пометкой PowerPoint или Impress. Отключите «Копия Word с изображениями» и включите PDF, чтобы оставить только PDF; CSV-журнал будет в папке результатов или ZIP.</li>
           <li><b>Выберите место сохранения и соберите результат.</b> По умолчанию скачивается ZIP. Для прямой записи выберите любой диск и папку кнопкой «Выбрать диск и папку…», включите «Сохранять сразу в папку» и запустите обработку; подпапки документов сохранятся. Исходники не перезаписываются.</li>
         </ol>
-        <p class="dialog-note">Кнопка выбора места сохранения доступна в актуальном Chrome/Edge на HTTPS или localhost; браузер разрешает приложению писать только в папку, которую вы сами выбрали, и не раскрывает полный путь. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до 8 файлов за пакет; Word PDF использует выбранный движок, PowerPoint PDF — LibreOffice. В удалённом превью DOCX остаются в браузере, а DOC обрабатываются только при локальном запуске через Start.bat. Выбранные для PDF документы отправляются удалённому серверу только при включённом PDF-экспорте; не включайте его для конфиденциальных файлов.</p>
+        <p class="dialog-note">Кнопка выбора места сохранения доступна в актуальном Chrome/Edge на HTTPS или localhost; браузер разрешает приложению писать только в папку, которую вы сами выбрали, и не раскрывает полный путь. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до 8 файлов за пакет; Word PDF использует выбранный движок, PDF презентаций — LibreOffice. В удалённом превью DOCX остаются в браузере, а DOC и ODT обрабатываются только при локальном запуске через Start.bat. Выбранные для PDF документы отправляются удалённому серверу только при включённом PDF-экспорте; не включайте его для конфиденциальных файлов.</p>
         <button class="dialog-ok" value="close">Понятно</button>
       </form>
     </dialog>

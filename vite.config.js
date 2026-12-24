@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { LIBREOFFICE_PDF_EXTENSIONS, PRESENTATION_EXTENSIONS, WORD_DOCX_CONVERSION_EXTENSIONS } from './src/formats.js';
 import { MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
 import { defineConfig } from 'vite';
 
@@ -224,10 +225,11 @@ function cleanFilename(rawName) {
 async function convertBufferToDocx(buffer, filename, executable, { signal } = {}) {
   const filenameExtension = path.extname(filename);
   const extension = filenameExtension.toLowerCase();
-  if (extension !== '.doc') {
-    throw new Error('Для преобразования в DOCX поддерживается только старый формат DOC.');
+  const sourceFormat = extension.slice(1).toUpperCase();
+  if (!WORD_DOCX_CONVERSION_EXTENSIONS.includes(extension.slice(1))) {
+    throw new Error('Для преобразования в DOCX поддерживаются форматы DOC и ODT.');
   }
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-legacy-doc-'));
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-word-source-'));
   const profileDir = path.join(directory, 'lo-profile');
   const inputPath = path.join(directory, filename);
   const outputBaseName = path.basename(filename).slice(0, -filenameExtension.length);
@@ -249,7 +251,7 @@ async function convertBufferToDocx(buffer, filename, executable, { signal } = {}
     ], 120000, { signal });
     const docx = await readFile(outputPath).catch(() => null);
     if (!docx || docx.length < 100) {
-      throw new Error('LibreOffice не создал DOCX. Проверьте, что файл DOC не повреждён и не защищён паролем.');
+      throw new Error(`LibreOffice не создал DOCX из ${sourceFormat}. Проверьте, что файл не повреждён и не защищён паролем.`);
     }
     const packageZip = await JSZip.loadAsync(docx);
     if (!packageZip.file('word/document.xml')) {
@@ -264,8 +266,8 @@ async function convertBufferToDocx(buffer, filename, executable, { signal } = {}
 async function convertBufferToPdf(buffer, filename, executable, { signal } = {}) {
   const filenameExtension = path.extname(filename);
   const extension = filenameExtension.toLowerCase();
-  if (!['.docx', '.pptx', '.ppt'].includes(extension)) {
-    throw new Error('Поддерживаются только DOCX, PPTX и PPT.');
+  if (!LIBREOFFICE_PDF_EXTENSIONS.includes(extension.slice(1))) {
+    throw new Error('Поддерживаются только DOCX, ODT, ODP, PPTX и PPT.');
   }
   const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-export-'));
   const profileDir = path.join(directory, 'lo-profile');
@@ -297,7 +299,7 @@ async function convertBufferToPdf(buffer, filename, executable, { signal } = {})
 
 async function convertBufferToWordPdf(buffer, filename, { signal } = {}) {
   if (path.extname(filename).toLowerCase() !== '.docx') {
-    throw new Error('Microsoft Word можно выбрать для PDF документов DOCX; PowerPoint обрабатывается через LibreOffice.');
+    throw new Error('Microsoft Word можно выбрать для PDF документов DOCX; ODT и презентации обрабатываются через LibreOffice.');
   }
   const [result] = await convertBatchBuffersToWordPdfs([
     { id: '0000', filename: '0000.docx', buffer },
@@ -349,22 +351,26 @@ async function convertBatchBuffersToWordPdfs(inputs, { signal } = {}) {
 async function convertBatchBuffersToPdfsWithEngine(inputs, { engine, libreOffice }, { signal } = {}) {
   if (engine !== 'word') return convertBatchBuffersToPdfs(inputs, libreOffice.executable, { signal });
   const wordInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() === '.docx');
-  const powerPointInputs = inputs.filter((input) => ['.ppt', '.pptx'].includes(path.extname(input.filename).toLowerCase()));
+  const libreOfficeInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() !== '.docx');
   const resultsById = new Map();
   for (const result of await convertBatchBuffersToWordPdfs(wordInputs, { signal })) {
     resultsById.set(result.id, result);
   }
-  if (powerPointInputs.length) {
+  if (libreOfficeInputs.length) {
     if (libreOffice.available) {
-      for (const result of await convertBatchBuffersToPdfs(powerPointInputs, libreOffice.executable, { signal })) {
+      for (const result of await convertBatchBuffersToPdfs(libreOfficeInputs, libreOffice.executable, { signal })) {
         resultsById.set(result.id, result);
       }
     } else {
-      for (const input of powerPointInputs) {
+      for (const input of libreOfficeInputs) {
+        const extension = path.extname(input.filename).toLowerCase().slice(1);
+        const isPresentation = PRESENTATION_EXTENSIONS.includes(extension);
         resultsById.set(input.id, {
           id: input.id,
           pdf: null,
-          error: 'Для PDF PowerPoint нужен LibreOffice; Microsoft Word используется только для документов Word.',
+          error: isPresentation
+            ? 'Для PDF PowerPoint/Impress нужен LibreOffice; Microsoft Word используется только для документов Word.'
+            : 'Для PDF ODT нужен LibreOffice; Microsoft Word обрабатывает DOCX.',
         });
       }
     }
@@ -384,7 +390,7 @@ async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
     const staged = [];
     for (const input of inputs) {
       const extension = path.extname(input.filename).toLowerCase();
-      if (!['.docx', '.pptx', '.ppt'].includes(extension) || !/^\d{4}$/.test(input.id)) {
+      if (!LIBREOFFICE_PDF_EXTENSIONS.includes(extension.slice(1)) || !/^\d{4}$/.test(input.id)) {
         throw new Error('Некорректный файл в PDF-пакете.');
       }
       const inputPath = path.join(directory, `${input.id}${extension}`);
@@ -464,7 +470,7 @@ function localOfficeApi() {
         hint: office.available
           ? null
           : word.available
-            ? 'LibreOffice не найден: Microsoft Word доступен для PDF документов, но старые DOC и PDF PowerPoint требуют LibreOffice.'
+            ? 'LibreOffice не найден: Microsoft Word доступен для PDF документов, но DOC/ODT требуют конвертации, а PowerPoint/Impress PDF требуют LibreOffice.'
             : 'Microsoft Word и LibreOffice не найдены на компьютере, где запущено приложение. Установите один из них и нажмите «Проверить снова».',
       });
       return;
@@ -474,7 +480,7 @@ function localOfficeApi() {
       const office = await findLibreOffice();
       if (response.destroyed) return;
       if (!office.available) {
-        sendJson(response, 503, { error: 'Для преобразования DOC нужен LibreOffice. Установите его и запустите приложение локально.' });
+        sendJson(response, 503, { error: 'Для преобразования DOC и ODT в DOCX нужен LibreOffice. Установите его и запустите приложение локально.' });
         return;
       }
       const controller = new AbortController();
@@ -494,7 +500,7 @@ function localOfficeApi() {
         return;
       }
       if (body.length === 0) {
-        sendJson(response, 400, { error: 'Получен пустой DOC-файл.' });
+        sendJson(response, 400, { error: 'Получен пустой файл DOC/ODT.' });
         return;
       }
       const filename = cleanFilename(url.searchParams.get('filename') || 'document.doc');
@@ -563,7 +569,7 @@ function localOfficeApi() {
           throw Object.assign(new Error(`В одном PDF-пакете должно быть от 1 до ${MAX_PDF_BATCH_FILES} документов.`), { statusCode: 400 });
         }
         const parsedEntries = entries.map((entry) => {
-          const match = entry.name.match(/^(\d{4})\.(docx|pptx|ppt)$/i);
+          const match = entry.name.match(/^(\d{4})\.(docx|odt|odp|pptx|ppt)$/i);
           if (!match) throw Object.assign(new Error('Пакет содержит недопустимое имя файла.'), { statusCode: 400 });
           const size = entry._data?.uncompressedSize;
           if (!Number.isFinite(size) || size < 0) {
@@ -590,7 +596,10 @@ function localOfficeApi() {
           inputs.push({ id, filename: `${id}.${extension}`, buffer });
         }
 
-        if (engine === 'word' && inputs.some((input) => ['.ppt', '.pptx'].includes(path.extname(input.filename).toLowerCase()))) {
+        if (engine === 'word' && inputs.some((input) => {
+          const extension = path.extname(input.filename).toLowerCase().slice(1);
+          return extension !== 'docx';
+        })) {
           office = await findLibreOffice();
         }
         const converted = await convertBatchBuffersToPdfsWithEngine(
@@ -616,7 +625,7 @@ function localOfficeApi() {
           'content-type': 'application/zip',
           'content-length': output.length,
           'cache-control': 'no-store',
-          'x-conversion-engine': engine === 'word' ? 'Microsoft Word; LibreOffice for PowerPoint' : 'LibreOffice',
+          'x-conversion-engine': engine === 'word' ? 'Microsoft Word; LibreOffice for ODT and presentations' : 'LibreOffice',
           'access-control-allow-origin': '*',
         });
         response.end(output);

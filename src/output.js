@@ -6,11 +6,15 @@ function uniqueNamedPath(requestedPath, label, isTaken) {
   const dot = filename.lastIndexOf('.');
   const base = dot > 0 ? filename.slice(0, dot) : filename;
   const extension = dot > 0 ? filename.slice(dot) : '';
-  let index = 1;
-  let candidate = `${directory}${base} (${label})${extension}`;
+  const labelSuffix = new RegExp(`\\s+\\(${label}(?:\\s+(\\d+))?\\)$`, 'i');
+  const existingLabel = base.match(labelSuffix);
+  const cleanBase = existingLabel ? base.slice(0, existingLabel.index) : base;
+  let index = existingLabel ? Number(existingLabel[1] || 1) + 1 : 1;
+  const candidateForIndex = (value) => `${directory}${cleanBase} (${label}${value > 1 ? ` ${value}` : ''})${extension}`;
+  let candidate = candidateForIndex(index);
   while (isTaken(candidate)) {
     index += 1;
-    candidate = `${directory}${base} (${label} ${index})${extension}`;
+    candidate = candidateForIndex(index);
   }
   return candidate;
 }
@@ -76,9 +80,13 @@ export async function reserveUniqueFilePathInDirectory(rootHandle, paths, reques
   const dot = filename.lastIndexOf('.');
   const base = dot > 0 ? filename.slice(0, dot) : filename;
   const extension = dot > 0 ? filename.slice(dot) : '';
-  for (let index = 1; ; index += 1) {
+  const labelSuffix = new RegExp(`\\s+\\(${label}(?:\\s+(\\d+))?\\)$`, 'i');
+  const existingLabel = base.match(labelSuffix);
+  const cleanBase = existingLabel ? base.slice(0, existingLabel.index) : base;
+  const firstIndex = existingLabel ? Number(existingLabel[1] || 1) + 1 : 1;
+  for (let index = firstIndex; ; index += 1) {
     const suffix = index === 1 ? label : `${label} ${index}`;
-    const candidate = `${directory}${base} (${suffix})${extension}`;
+    const candidate = `${directory}${cleanBase} (${suffix})${extension}`;
     if (await available(candidate)) {
       paths.add(key(candidate));
       return candidate;

@@ -63,6 +63,11 @@ test('avoids overwriting files already present in the chosen output folder', asy
     await reserveUniqueFilePathInDirectory(root, paths, 'Reports/letter.docx', 'DOCX'),
     'Reports/letter (DOCX 3).docx',
   );
+  await writeFileToDirectory(root, 'Slides/Deck (Impress).pdf', existingBytes);
+  assert.equal(
+    await reserveUniqueFilePathInDirectory(root, paths, 'Slides/Deck (Impress).pdf', 'Impress'),
+    'Slides/Deck (Impress 2).pdf',
+  );
   assert.deepEqual(root.directories.get('Reports').files.get('letter.docx').bytes, existingBytes);
 });
 
