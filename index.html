@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f7f8" />
+    <meta name="description" content="Пакетная вставка подписей и печатей в документы DOCX с экспортом в PDF." />
+    <title>Подпись — пакетная обработка документов</title>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <path d="M8.2 4.5h10.4l5.2 5.2v17.8H8.2a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2Z" fill="currentColor" opacity=".16" />
+              <path d="M18.3 4.8v5.4h5.4M10.6 15h9.7M10.6 18.7h6.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="m18.3 23.8 5.9-5.9a1.5 1.5 0 0 1 2.1 2.1l-5.9 5.9-3.1.9 1-3Z" fill="#3E9B8F" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <strong>Подпись</strong>
+            <span>пакетная обработка документов</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="privacy-badge" id="privacyBadge" title="Проверяем место запуска приложения">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.4 3.8 5v4.3c0 4 2.7 6.8 6.2 8.3 3.5-1.5 6.2-4.3 6.2-8.3V5L10 2.4Z"/><path d="m7.4 9.8 1.7 1.7 3.6-3.8"/></svg>
+            <span id="privacyMessage">Проверяем место запуска…</span>
+          </div>
+          <button class="icon-button help-button" id="helpButton" type="button" aria-label="Как это работает" title="Как это работает">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.25"/><path d="M7.9 7.5a2.2 2.2 0 1 1 3.1 2c-.7.3-1 .8-1 1.5M10 13.7v.1"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="app-layout">
+        <aside class="sidebar" aria-label="Настройки обработки">
+          <div class="sidebar-scroll">
+            <section class="setup-section">
+              <div class="section-heading">
+                <div class="step-label">01</div>
+                <div class="section-title-wrap">
+                  <h2>Папка документов</h2>
+                  <p>Обойдём все вложенные папки</p>
+                </div>
+              </div>
+              <button class="folder-picker" id="chooseFolderButton" type="button">
+                <span class="folder-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M3.5 7.2a1.7 1.7 0 0 1 1.7-1.7h5l1.8 2h7a1.7 1.7 0 0 1 1.7 1.7v8.1a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7V7.2Z"/><path d="M3.9 9.1h16.2"/></svg>
+                </span>
+                <span class="folder-picker-copy">
+                  <strong id="folderName">Выберите папку</strong>
+                  <small id="folderHint">DOCX и PowerPoint, включая подпапки</small>
+                </span>
+                <svg class="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m7.5 4.5 5 5.5-5 5.5"/></svg>
+              </button>
+              <input id="folderInput" class="visually-hidden" type="file" webkitdirectory directory multiple />
+              <div id="fileSummary" class="file-summary" hidden>
+                <div class="file-counts">
+                  <span class="file-count docx-count"><i></i><b id="docxCount">0</b> DOCX</span>
+                  <span class="file-count ppt-count"><i></i><b id="pptCount">0</b> PPT/PPTX</span>
+                </div>
+                <button id="changeFolderButton" class="text-button" type="button">Изменить</button>
+              </div>
+              <details id="fileDetails" class="file-details" hidden>
+                <summary><span id="fileDetailsLabel">Список файлов</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
+                <ul id="supportedFileList"></ul>
+              </details>
+            </section>
+
+            <section class="setup-section assets-section">
+              <div class="section-heading">
+                <div class="step-label">02</div>
+                <div class="section-title-wrap">
+                  <h2>Подпись или печать</h2>
+                  <p>PNG или JPG с прозрачным фоном — лучше</p>
+                </div>
+              </div>
+              <button id="addImagesButton" class="add-image-button" type="button">
+                <span class="plus-icon" aria-hidden="true">+</span>
+                <span>Добавить изображения</span>
+              </button>
+              <input id="imageInput" class="visually-hidden" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg" multiple />
+              <div id="assetList" class="asset-list">
+                <div id="assetEmpty" class="asset-empty">
+                  <div class="asset-empty-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m5.5 17 4.4-4.4 2.7 2.7 2.8-3.2 3.1 3.7"/></svg>
+                  </div>
+                  <span>Пока нет изображений</span>
+                  <small>Добавьте файл, затем перетащите его на лист</small>
+                </div>
+              </div>
+              <div id="activeAssetHint" class="active-asset-hint" hidden>
+                <span class="active-dot"></span>
+                Выбрано: <strong id="activeAssetName"></strong>
+              </div>
+              <button id="placeImageButton" class="insert-button" type="button" disabled>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v13M3.5 10h13"/><rect x="2.2" y="2.2" width="15.6" height="15.6" rx="3.2"/></svg>
+                <span id="placeImageButtonText">Вставить на страницу</span>
+              </button>
+            </section>
+
+            <section class="setup-section export-section">
+              <div class="section-heading">
+                <div class="step-label">03</div>
+                <div class="section-title-wrap">
+                  <h2>Результат</h2>
+                  <p>Исходные файлы останутся без изменений</p>
+                </div>
+              </div>
+              <div class="export-options">
+                <label class="option-row" id="keepDocxRow">
+                  <span class="option-icon docx-option-icon">W</span>
+                  <span class="option-copy"><strong>Копия Word с изображениями</strong><small id="keepDocxNote">Сохраняет структуру папок</small></span>
+                  <input type="checkbox" id="keepDocxOption" checked disabled />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
+                <label class="option-row" id="wordPdfRow">
+                  <span class="option-icon pdf-option-icon">PDF</span>
+                  <span class="option-copy"><strong>PDF для документов Word</strong><small id="wordPdfNote">Дополнительная копия в PDF</small></span>
+                  <input type="checkbox" id="wordPdfOption" />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
+                <label class="option-row" id="powerPointPdfRow">
+                  <span class="option-icon ppt-option-icon">P</span>
+                  <span class="option-copy"><strong>PDF для PowerPoint</strong><small id="powerPointPdfNote">Исходная презентация не меняется</small></span>
+                  <input type="checkbox" id="powerPointPdfOption" />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
+                <fieldset class="engine-choice">
+                  <legend>Чем создавать PDF</legend>
+                  <div class="engine-segments">
+                    <label><input type="radio" name="pdfEngine" value="libreoffice" checked /><span>LibreOffice</span></label>
+                    <label><input type="radio" name="pdfEngine" value="msoffice" /><span>Microsoft Office</span></label>
+                  </div>
+                  <small id="engineNote"></small>
+                </fieldset>
+                <label class="option-row direct-save-row" id="directSaveRow">
+                  <span class="option-icon direct-option-icon" aria-hidden="true">↧</span>
+                  <span class="option-copy"><strong>Сохранять сразу в папку</strong><small id="directSaveNote">Для тысяч файлов — без большого ZIP</small></span>
+                  <input type="checkbox" id="directSaveOption" />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
+                <div class="folder-path" id="folderPathRow" hidden>
+                  <label for="folderPathInput">Папка для результата</label>
+                  <div class="folder-path-line">
+                    <input type="text" id="folderPathInput" placeholder="D:\Проекты\Документы" autocomplete="off" spellcheck="false" />
+                    <button id="folderPathButton" type="button">Выбрать…</button>
+                  </div>
+                  <small id="folderPathNote"></small>
+                </div>
+                <label class="option-row" id="cellFallbackRow">
+                  <span class="option-icon fallback-option-icon" aria-hidden="true">Я</span>
+                  <span class="option-copy"><strong>Ячейки нет — вставить по странице</strong><small>Файл не пропускается; способ отмечается в логе</small></span>
+                  <input type="checkbox" id="cellFallbackOption" checked />
+                  <span class="toggle" aria-hidden="true"></span>
+                </label>
+              </div>
+              <div id="libreOfficeNotice" class="engine-notice" hidden>
+                <span class="notice-dot"></span>
+                <span id="libreOfficeNoticeText">Проверяем конвертеры PDF…</span>
+                <button id="refreshPdfButton" class="engine-refresh-button" type="button">Проверить снова</button>
+              </div>
+            </section>
+
+            <section id="resultsPanel" class="results-panel" hidden aria-live="polite">
+              <div class="results-head">
+                <span class="results-check" aria-hidden="true">✓</span>
+                <div><strong id="resultsTitle">Готово</strong><small id="resultsSummary"></small></div>
+              </div>
+              <div id="progressWrap" class="progress-wrap" hidden>
+                <div class="progress-track"><span id="progressFill"></span></div>
+                <div class="progress-meta"><small id="progressLabel">Подготовка…</small><span class="elapsed-time">Время: <b id="elapsedTime">00:00</b></span></div>
+                <div class="batch-controls" id="batchControls" hidden>
+                  <button id="pauseButton" class="batch-control-button" type="button">Пауза</button>
+                  <button id="stopButton" class="batch-control-button stop-control-button" type="button">Стоп</button>
+                </div>
+              </div>
+              <ul id="resultList" class="result-list"></ul>
+              <button id="downloadAgainButton" class="download-again-button" type="button" hidden>
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.5v9m0 0 3-3m-3 3-3-3M4 15v1.2c0 .7.6 1.3 1.3 1.3h9.4c.7 0 1.3-.6 1.3-1.3V15"/></svg>
+                Скачать архив ещё раз
+              </button>
+            </section>
+          </div>
+          <div class="sidebar-footer">
+            <div id="runHint" class="run-hint">Выберите папку, изображение и укажите его положение на образце.</div>
+            <button id="processButton" class="process-button" type="button" disabled>
+              <span id="processSpinner" class="spinner" hidden></span>
+              <span id="processButtonText">Обработать документы</span>
+              <svg id="processButtonArrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg>
+            </button>
+            <div class="output-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 3 3.9v3.5c0 3.2 2.2 5.4 5 6.7 2.8-1.3 5-3.5 5-6.7V3.9L8 1.8Z"/><path d="m6 7.8 1.3 1.3 2.8-3"/></svg><span id="outputNote">Результат — ZIP-архив. Оригиналы не перезаписываются.</span></div>
+          </div>
+        </aside>
+
+        <main class="workspace">
+          <div class="workspace-toolbar">
+            <div class="sample-picker-wrap">
+              <div class="toolbar-kicker">ПРЕДПРОСМОТР ОБРАЗЦА</div>
+              <div class="sample-select-row">
+                <svg class="word-file-icon" viewBox="0 0 20 22" aria-hidden="true"><path d="M4 1.5h8l4.5 4.6v14.4H4a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 4 1.5Z"/><path d="M11.8 1.7v4.7h4.5M5.7 10.3h8.1M5.7 13.2h8.1M5.7 16.1h5.4"/></svg>
+                <select id="sampleSelect" aria-label="Выберите документ для предпросмотра" disabled><option>Сначала выберите папку</option></select>
+                <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+              </div>
+            </div>
+            <div class="document-controls">
+              <div id="previewStatus" class="preview-status" hidden><span class="status-dot"></span><span id="previewStatusText"></span></div>
+              <div class="page-control" id="pageControl" hidden>
+                <button id="previousPageButton" class="round-control" type="button" aria-label="Предыдущая страница"><svg viewBox="0 0 20 20"><path d="m12.5 4.5-5 5.5 5 5.5"/></svg></button>
+                <span class="page-number"><b id="currentPageNumber">1</b><i>/</i><span id="totalPageNumber">1</span></span>
+                <button id="nextPageButton" class="round-control" type="button" aria-label="Следующая страница"><svg viewBox="0 0 20 20"><path d="m7.5 4.5 5 5.5-5 5.5"/></svg></button>
+              </div>
+              <div class="toolbar-divider"></div>
+              <div class="zoom-control">
+                <button id="zoomOutButton" class="round-control zoom-step" type="button" aria-label="Уменьшить масштаб"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
+                <span id="zoomLabel">85%</span>
+                <button id="zoomInButton" class="round-control zoom-step" type="button" aria-label="Увеличить масштаб"><svg viewBox="0 0 20 20"><path d="M5 10h10M10 5v10"/></svg></button>
+              </div>
+            </div>
+          </div>
+
+          <div id="canvasArea" class="canvas-area">
+            <div id="emptyState" class="empty-state">
+              <div class="empty-art" aria-hidden="true">
+                <div class="empty-paper">
+                  <span class="paper-line line-one"></span><span class="paper-line line-two"></span><span class="paper-line line-three"></span>
+                  <svg class="paper-signature" viewBox="0 0 108 48"><path d="M6 33c8-17 12-26 17-26 4 0 0 19-2 25-1 3 1 3 5-1 9-10 11-16 14-14 2 2-1 11-2 15-1 3 1 3 5-1 7-7 9-14 12-13 4 1-3 13-3 16 0 2 3 2 7-2 6-6 9-10 13-8 2 1-3 8-1 10 1 2 6 0 12-4 3-2 7-5 12-5"/><path class="signature-dot" d="M91 10h.1"/></svg>
+                </div>
+                <div class="empty-orbit orbit-one"></div><div class="empty-orbit orbit-two"></div>
+              </div>
+              <div class="empty-eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО</div>
+              <h1>Разместите подпись<br />на образце документа</h1>
+              <p>Выберите папку с DOCX-файлами — покажем документ здесь.<br />Перетащите изображение на лист и задайте положение.</p>
+              <button id="emptyChooseFolderButton" class="empty-cta" type="button">Выбрать папку с документами <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4"/></svg></button>
+            </div>
+
+            <div id="noDocxState" class="empty-state compact-empty" hidden>
+              <div class="empty-art small-empty-art" aria-hidden="true"><div class="empty-paper"><span class="paper-line line-one"></span><span class="paper-line line-two"></span><span class="paper-line line-three"></span></div></div>
+              <div class="empty-eyebrow">ОБРАЗЕЦ НЕ НАЙДЕН</div>
+              <h1>В папке нет файлов DOCX</h1>
+              <p>Можно создать PDF-копии PowerPoint, если включить эту опцию.</p>
+            </div>
+
+            <div id="previewLoading" class="preview-loading" hidden>
+              <div class="loading-page"><span></span><span></span><span></span><span></span><i></i></div>
+              <strong>Готовим предпросмотр…</strong>
+              <small>Большой документ может загружаться несколько секунд</small>
+            </div>
+
+            <div id="previewError" class="preview-error" hidden>
+              <div class="error-icon">!</div>
+              <strong id="previewErrorTitle">Не удалось открыть документ</strong>
+              <p id="previewErrorText"></p>
+              <button id="retryPreviewButton" class="retry-preview-button" type="button">Попробовать снова</button>
+              <small>Если ошибка повторится, пришлите её точный текст и обезличенный DOCX для проверки.</small>
+            </div>
+
+            <div id="previewHost" class="preview-host" hidden>
+              <div id="docxStyles" class="docx-styles"></div>
+              <div id="docxPreviewMount" class="docx-preview-mount" hidden></div>
+              <div id="pdfPreviewMount" class="pdf-preview-mount" hidden></div>
+            </div>
+          </div>
+
+          <div class="workspace-footer">
+            <div class="placement-guidance" id="placementGuidance">
+              <span class="guidance-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 2.8a7.2 7.2 0 1 0 0 14.4 7.2 7.2 0 0 0 0-14.4Z"/><path d="M10 8.7v4.1M10 6.2v.1"/></svg></span>
+              <span id="guidanceText">Изображение можно перетащить из списка слева прямо на страницу.</span>
+            </div>
+            <div class="placement-tools" id="placementTools" hidden>
+              <span class="placement-selected-dot"></span>
+              <span class="selected-placement-label">Выбранное изображение</span>
+              <label class="width-control" for="placementWidth"><span>Размер</span><input id="placementWidth" type="range" min="8" max="48" step="1" value="22" /><b id="placementWidthLabel">22%</b></label>
+              <button id="deletePlacementButton" class="delete-placement-button" type="button"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3.5 5h11M7 5V3.5h4V5m-6.5 0 .6 9.4c0 .7.6 1.1 1.2 1.1h5.4c.7 0 1.2-.4 1.2-1.1l.6-9.4M7.5 8v4.4m3-4.4v4.4"/></svg>Удалить</button>
+            </div>
+            <div class="table-anchor-controls" id="tableAnchorControls" hidden>
+              <button id="tableAnchorButton" class="table-anchor-button" type="button">Выбрать ячейку</button>
+              <span class="table-anchor-status" id="tableAnchorStatus" hidden></span>
+              <button id="clearTableAnchorButton" class="clear-table-anchor-button" type="button" hidden>Сбросить</button>
+              <button id="restorePdfPreviewButton" class="restore-pdf-preview-button" type="button" hidden>Точный PDF</button>
+            </div>
+            <div class="placement-count" id="placementCount"><strong>0</strong> размещений</div>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <dialog id="helpDialog" class="help-dialog">
+      <form method="dialog" class="dialog-card">
+        <button class="dialog-close" aria-label="Закрыть" value="close">×</button>
+        <div class="dialog-kicker">КРАТКАЯ ИНСТРУКЦИЯ</div>
+        <h2>Как добавить подпись</h2>
+        <ol>
+          <li><b>Выберите папку.</b> Приложение найдёт DOCX и PowerPoint во всех вложенных папках.</li>
+          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Размер можно изменить за уголок или ползунком.</li>
+          <li><b>Соберите результат.</b> По умолчанию скачивается ZIP; прямое сохранение создаёт рядом с исходной папкой «имя_доб», сохраняя подпапки. Исходники не перезаписываются.</li>
+        </ol>
+        <p class="dialog-note">Если в каком-то файле нет выбранной ячейки таблицы, включённая настройка «Ячейки нет — вставить по странице» разместит подпись по координатам страницы образца — такие файлы отмечаются в логе, а не пропускаются. Галочку «Копия Word с изображениями» можно снять (при включённом PDF для Word), чтобы получить только PDF. По завершении обработки рядом с результатами создаётся табличный лог CSV. Для прямого сохранения выберите папку, где лежит исходная: браузер не сообщает приложению исходный путь. Файлы записывает само приложение, а не браузер. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаёт LibreOffice или Microsoft Office — переключатель «Чем создавать PDF» в разделе «Результат». Во время работы Microsoft Office не открывайте другие презентации. В Arena-превью DOCX остаются в браузере; выбранные файлы отправляются удалённому серверу только при включённом PDF-экспорте. Не включайте его для конфиденциальных документов в удалённом превью.</p>
+        <button class="dialog-ok" value="close">Понятно</button>
+      </form>
+    </dialog>
+
+    <dialog id="folderDialog" class="help-dialog folder-dialog" aria-labelledby="folderDialogTitle">
+      <div class="dialog-card">
+        <button id="folderDialogClose" class="dialog-close" type="button" aria-label="Закрыть">×</button>
+        <h2 id="folderDialogTitle">Папка для результата</h2>
+        <form id="folderDialogForm" class="folder-dialog-path">
+          <button id="folderDialogUp" type="button" aria-label="На уровень выше" title="На уровень выше">↑</button>
+          <input id="folderDialogPath" type="text" aria-label="Путь к папке" autocomplete="off" spellcheck="false" />
+          <button type="submit">Перейти</button>
+        </form>
+        <div id="folderDialogDrives" class="folder-dialog-drives" aria-label="Диски"></div>
+        <ul id="folderDialogList" class="folder-dialog-list"></ul>
+        <p id="folderDialogNote" class="dialog-note" aria-live="polite"></p>
+        <button id="folderDialogOk" class="dialog-ok" type="button">Выбрать эту папку</button>
+      </div>
+    </dialog>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
