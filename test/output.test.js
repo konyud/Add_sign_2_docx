@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from '../src/output.js';
+import { reserveUniqueFilePath, reserveUniqueFilePathInDirectory, writeFileToDirectory } from '../src/output.js';
 
 function fakeDirectory() {
   const directories = new Map();
@@ -41,16 +41,29 @@ function fakeDirectory() {
   };
 }
 
-test('names the direct output folder as a safe sibling of the source folder', () => {
-  assert.equal(siblingOutputFolderName('Документы'), 'Документы_доб');
-  assert.equal(siblingOutputFolderName('Client: Contracts.'), 'Client_ Contracts_доб');
-});
-
 test('reserves case-insensitive unique paths for direct folder output', () => {
   const paths = new Set();
   assert.equal(reserveUniqueFilePath(paths, 'Reports/Letter.DOCX', 'DOCX'), 'Reports/Letter.DOCX');
   assert.equal(reserveUniqueFilePath(paths, 'reports/letter.docx', 'DOCX'), 'reports/letter (DOCX).docx');
   assert.equal(reserveUniqueFilePath(paths, 'reports/letter.docx', 'DOCX'), 'reports/letter (DOCX 2).docx');
+});
+
+test('avoids overwriting files already present in the chosen output folder', async () => {
+  const root = fakeDirectory();
+  const existingBytes = new Uint8Array([1, 2, 3]);
+  await writeFileToDirectory(root, 'Reports/letter.docx', existingBytes);
+  await writeFileToDirectory(root, 'Reports/letter (DOCX).docx', existingBytes);
+
+  const paths = new Set();
+  assert.equal(
+    await reserveUniqueFilePathInDirectory(root, paths, 'Reports/letter.docx', 'DOCX'),
+    'Reports/letter (DOCX 2).docx',
+  );
+  assert.equal(
+    await reserveUniqueFilePathInDirectory(root, paths, 'Reports/letter.docx', 'DOCX'),
+    'Reports/letter (DOCX 3).docx',
+  );
+  assert.deepEqual(root.directories.get('Reports').files.get('letter.docx').bytes, existingBytes);
 });
 
 test('writes output bytes into a nested directory without creating an archive', async () => {

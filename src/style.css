@@ -124,6 +124,14 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .export-section { border-bottom: 0; padding-bottom: 6px; margin-bottom: 8px; }
 .export-options { display: grid; gap: 4px; }
 .direct-save-row { margin-top: 4px; padding-top: 8px; border-top: 1px solid #edf1f0; }
+.output-directory-picker { display: grid; gap: 7px; margin-top: 2px; padding: 9px; border: 1px solid #e3ecea; border-radius: 9px; background: #f8fbfa; }
+.output-directory-heading { display: grid; gap: 3px; min-width: 0; }
+.output-directory-heading > span { color: #84949b; font-size: 8px; font-weight: 650; letter-spacing: .035em; text-transform: uppercase; }
+.output-directory-heading strong { overflow: hidden; color: #405a68; font-size: 9px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.choose-output-directory-button { min-height: 31px; border: 1px solid #c8dcd8; border-radius: 7px; background: #fff; color: #34786f; font-size: 9px; font-weight: 680; cursor: pointer; transition: .16s ease; }
+.choose-output-directory-button:hover:not(:disabled) { border-color: #88b7b0; background: #f3faf8; }
+.choose-output-directory-button:disabled { color: #aab6b8; background: #f2f5f5; cursor: not-allowed; }
+.output-directory-hint { color: #8b999e; font-size: 8px; line-height: 1.4; }
 .option-row { position: relative; display: flex; align-items: center; gap: 8px; min-height: 45px; padding: 5px 2px; cursor: pointer; }
 .option-icon { display: grid; place-items: center; width: 27px; height: 27px; flex: 0 0 27px; border-radius: 7px; font-weight: 800; font-size: 11px; letter-spacing: -.04em; }
 .docx-option-icon { background: #e8f0f8; color: #49749a; }

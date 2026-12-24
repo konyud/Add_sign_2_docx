@@ -4,7 +4,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
 import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension, pageCoordinateFallbackPlacements } from './docx.js';
 import { buildProcessingLogCsv } from './log.js';
-import { reserveUniqueFilePath, siblingOutputFolderName, writeFileToDirectory } from './output.js';
+import { reserveUniqueFilePathInDirectory, writeFileToDirectory } from './output.js';
 import { powerPointPdfOutputPath, reservePowerPointPdfOutputPath, siblingPdfOutputPath, wordDocxOutputPath } from './file-paths.js';
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
 import './style.css';
@@ -56,6 +56,7 @@ const state = {
   lastZipBlob: null,
   lastZipName: '',
   lastResult: null,
+  outputDirectoryHandle: null,
   directSaveRun: false,
   resultLinesShown: { success: 0, issues: 0 },
   omittedResultLines: { success: 0, issues: 0 },
@@ -68,6 +69,9 @@ const elements = {
   privacyMessage: $('#privacyMessage'),
   directSaveOption: $('#directSaveOption'),
   directSaveNote: $('#directSaveNote'),
+  outputDirectoryName: $('#outputDirectoryName'),
+  outputDirectoryHint: $('#outputDirectoryHint'),
+  chooseOutputDirectoryButton: $('#chooseOutputDirectoryButton'),
   outputNote: $('#outputNote'),
   folderInput: $('#folderInput'),
   chooseFolderButton: $('#chooseFolderButton'),
@@ -194,29 +198,39 @@ function updatePrivacyNotice() {
 }
 
 function supportsDirectFolderSave() {
-  return isLocalAppOrigin() && window.isSecureContext && typeof window.showDirectoryPicker === 'function';
+  return window.isSecureContext && typeof window.showDirectoryPicker === 'function';
 }
 
 function updateDirectSaveOption() {
   const supported = supportsDirectFolderSave();
+  const selectedName = state.outputDirectoryHandle?.name || '';
   elements.directSaveOption.disabled = !supported || state.processing;
-  const siblingName = siblingOutputFolderName(state.rootName);
   elements.directSaveNote.textContent = supported
-    ? state.folderSelected
-      ? `Выберите папку, где лежит «${state.rootName}»; рядом появится «${siblingName}»`
-      : 'После выбора исходной папки выберите её родительскую папку для соседней «…_доб»'
-    : 'Доступно в Chrome/Edge при запуске на localhost';
+    ? selectedName ? `Папка назначения: «${selectedName}»` : 'Выберите любой диск и папку для результатов'
+    : 'Нужен Chrome/Edge и защищённый адрес (HTTPS или localhost)';
   elements.directSaveOption.title = supported
-    ? `Сначала выберите родительскую папку исходной «${state.rootName || 'папки'}». Результаты запишутся в соседнюю «${siblingName}» без большого ZIP.`
-    : 'Запустите приложение локально на localhost в актуальном Chrome или Edge.';
+    ? selectedName ? `Результаты будут сохранены в выбранную папку «${selectedName}».` : 'Выберите, куда сохранять результаты; исходная папка не меняется.'
+    : 'Выбор папки доступен в актуальном Chrome или Edge при запуске на HTTPS или localhost.';
+  elements.chooseOutputDirectoryButton.disabled = !supported || state.processing;
+  elements.chooseOutputDirectoryButton.textContent = selectedName ? 'Изменить папку…' : 'Выбрать диск и папку…';
+  elements.outputDirectoryName.textContent = elements.directSaveOption.checked
+    ? selectedName || 'Папка сохранения не выбрана'
+    : 'ZIP-архив · папка загрузок браузера';
+  elements.outputDirectoryHint.textContent = !supported
+    ? 'Для выбора папки откройте приложение в Chrome или Edge по HTTPS либо через Start.bat.'
+    : elements.directSaveOption.checked
+      ? selectedName
+        ? 'Результаты будут записаны прямо сюда; структура подпапок документов сохранится.'
+        : 'Сначала укажите папку назначения кнопкой выше.'
+      : 'Выберите папку, чтобы сохранять файлы туда без ZIP-архива.';
   const wordOutput = state.wordFiles.length
     ? !elements.keepDocxOption.checked
       ? elements.wordPdfOption.checked && state.capabilities.pdfExport ? 'Word будет сохранён только в PDF.' : 'Копия Word отключена — включите PDF для Word.'
       : elements.wordPdfOption.checked && state.capabilities.pdfExport ? 'Будут созданы DOCX и PDF.' : 'Будут созданы копии DOCX.'
     : 'Исходные документы не перезаписываются.';
   const destination = elements.directSaveOption.checked
-    ? `Выберите родительскую папку исходной; рядом создастся «${siblingName}».`
-    : 'Результат будет собран в ZIP-архив.';
+    ? selectedName ? `Результаты будут сохранены в выбранную папку «${selectedName}».` : 'Выберите папку назначения для результатов.'
+    : 'Результат будет собран в ZIP-архив и скачан браузером.';
   const legacyDocNote = state.wordFiles.some((file) => extensionOf(file) === 'doc')
     ? 'Файлы DOC преобразуются в DOCX перед обработкой.'
     : '';
@@ -396,7 +410,9 @@ function updateProcessButton() {
   const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
     && state.placements.every((placement) => placement.cellAnchor || placement.pageIndex < state.wordAnalysis.pageCount);
   const hasWordOutput = elements.keepDocxOption.checked || canMakeWordPdf;
-  const canProcess = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
+  const canProcessWithoutDestination = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
+  const hasDestination = !elements.directSaveOption.checked || Boolean(state.outputDirectoryHandle);
+  const canProcess = canProcessWithoutDestination && hasDestination;
   elements.processButton.disabled = state.processing || !canProcess;
 
   if (state.processing) {
@@ -424,6 +440,11 @@ function updateProcessButton() {
     } else {
       elements.runHint.textContent = 'Не удалось создать результат. Проверьте сообщения выше.';
     }
+    return;
+  }
+
+  if (canProcessWithoutDestination && elements.directSaveOption.checked && !state.outputDirectoryHandle) {
+    elements.runHint.textContent = 'Выберите диск и папку назначения с помощью кнопки «Выбрать диск и папку…».';
     return;
   }
 
@@ -1638,33 +1659,14 @@ function uniqueArchivePath(zip, requestedPath, label = 'копия') {
   return uniqueNamedPath(requestedPath, label, (candidate) => Boolean(zip.file(candidate)));
 }
 
-async function chooseOutputDirectory() {
-  const parent = await window.showDirectoryPicker({ mode: 'readwrite' });
-  const baseName = siblingOutputFolderName(state.rootName);
-  let candidate = baseName;
-  let index = 2;
-  while (true) {
-    try {
-      await parent.getDirectoryHandle(candidate);
-      candidate = `${baseName} (${index})`;
-      index += 1;
-    } catch (error) {
-      if (error.name === 'TypeMismatchError') {
-        candidate = `${baseName} (${index})`;
-        index += 1;
-        continue;
-      }
-      if (error.name !== 'NotFoundError') throw error;
-      try {
-        const handle = await parent.getDirectoryHandle(candidate, { create: true });
-        return { handle, name: candidate, parentName: parent.name };
-      } catch (createError) {
-        if (!['TypeMismatchError', 'InvalidModificationError'].includes(createError.name)) throw createError;
-        candidate = `${baseName} (${index})`;
-        index += 1;
-      }
-    }
-  }
+async function selectOutputDirectory() {
+  const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+  state.outputDirectoryHandle = handle;
+  elements.directSaveOption.checked = true;
+  invalidateResults();
+  updateDirectSaveOption();
+  updateProcessButton();
+  showToast(`Папка сохранения выбрана: «${handle.name}».`);
 }
 
 async function convertFileToPdfBytes(input, name) {
@@ -1786,19 +1788,15 @@ async function processBatch() {
   const directSave = elements.directSaveOption.checked;
   let outputDirectory = null;
   if (directSave) {
-    state.processing = true;
-    elements.processButton.disabled = true;
-    try {
-      // Keep this permission request directly in the button's user-activation flow.
-      outputDirectory = await chooseOutputDirectory();
-    } catch (error) {
-      state.processing = false;
+    if (!state.outputDirectoryHandle) {
+      showToast('Сначала нажмите «Выбрать диск и папку…» и укажите место сохранения.', 'error');
       updateProcessButton();
-      if (error.name === 'AbortError') showToast('Выбор папки отменён. Файлы не обрабатывались.');
-      else showToast(`Не удалось выбрать папку: ${error.message || 'проверьте разрешение браузера.'}`, 'error');
       return;
     }
-    state.processing = false;
+    outputDirectory = {
+      handle: state.outputDirectoryHandle,
+      name: state.outputDirectoryHandle.name,
+    };
   }
 
   const wordFiles = [...state.wordFiles];
@@ -1861,17 +1859,12 @@ async function processBatch() {
   const pendingSize = (jobs) => jobs.reduce((total, job) => total + job.bytes.byteLength, 0);
   const shouldFlush = (jobs) => jobs.length >= MAX_PDF_BATCH_FILES || pendingSize(jobs) >= MAX_PDF_BATCH_BYTES;
   const shouldFlushBefore = (jobs, nextBytes) => jobs.length >= MAX_PDF_BATCH_FILES || pendingSize(jobs) + nextBytes > MAX_PDF_BATCH_BYTES;
-  const reservePath = (requestedPath, label = 'копия') => directSave
-    ? reserveUniqueFilePath(usedOutputPaths, requestedPath, label)
+  const reservePath = async (requestedPath, label = 'копия') => directSave
+    ? reserveUniqueFilePathInDirectory(outputDirectory.handle, usedOutputPaths, requestedPath, label)
     : uniqueArchivePath(zip, requestedPath, label);
-  const reservePowerPointPdfPath = (requestedPath) => {
-    const isTaken = directSave
-      ? (candidate) => usedOutputPaths.has(candidate.toLowerCase())
-      : (candidate) => Boolean(zip.file(candidate));
-    const path = reservePowerPointPdfOutputPath(requestedPath, isTaken);
-    if (directSave) usedOutputPaths.add(path.toLowerCase());
-    return path;
-  };
+  const reservePowerPointPdfPath = async (requestedPath) => directSave
+    ? reserveUniqueFilePathInDirectory(outputDirectory.handle, usedOutputPaths, requestedPath, 'PowerPoint')
+    : reservePowerPointPdfOutputPath(requestedPath, (candidate) => Boolean(zip.file(candidate)));
   const saveOutput = async (name, bytes) => {
     if (directSave) await writeFileToDirectory(outputDirectory.handle, name, bytes);
     else zip.file(name, bytes);
@@ -1900,8 +1893,8 @@ async function processBatch() {
   const recordPdfSuccess = async (job, bytes) => {
     try {
       const path = job.kind === 'word'
-        ? reservePath(job.requestedPath, 'Word PDF')
-        : reservePowerPointPdfPath(job.requestedPath);
+        ? await reservePath(job.requestedPath, 'Word PDF')
+        : await reservePowerPointPdfPath(job.requestedPath);
       await saveOutput(path, bytes);
       if (job.logRow) {
         job.logRow.pdfResult = 'Создан';
@@ -1990,7 +1983,7 @@ async function processBatch() {
     const now = new Date();
     const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map((part) => String(part).padStart(2, '0')).join('-');
     const requestedName = `Журнал-обработки-${dateStamp()}-${time}.csv`;
-    const path = reservePath(requestedName, 'журнал');
+    const path = await reservePath(requestedName, 'журнал');
     await saveOutput(path, new TextEncoder().encode(buildProcessingLogCsv(logRows)));
     logWritten = true;
     report.push({ name: path, status: 'success', message: 'Табличный журнал CSV создан' });
@@ -2021,7 +2014,7 @@ async function processBatch() {
         }
         const requestedPath = outputPathFor(file);
         const docxOutputPath = wordCopyPathFor(file);
-        const displayName = keepDocxCopy ? reservePath(docxOutputPath, 'DOCX') : docxOutputPath;
+        const displayName = keepDocxCopy ? await reservePath(docxOutputPath, 'DOCX') : docxOutputPath;
         const logRow = logRowByFile.get(file);
         let modified = null;
         let insertionSucceeded = false;
@@ -2367,6 +2360,15 @@ function attachEvents() {
     invalidateResults();
     updateDirectSaveOption();
     updateProcessButton();
+  });
+  elements.chooseOutputDirectoryButton.addEventListener('click', async () => {
+    try {
+      await selectOutputDirectory();
+    } catch (error) {
+      if (error.name !== 'AbortError') {
+        showToast(`Не удалось выбрать папку сохранения: ${error.message || 'проверьте разрешения браузера.'}`, 'error');
+      }
+    }
   });
   elements.helpButton.addEventListener('click', () => elements.helpDialog.showModal());
   elements.helpDialog.addEventListener('click', (event) => {
