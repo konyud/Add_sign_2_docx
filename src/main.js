@@ -37,7 +37,9 @@ const state = {
   previewPageCount: 1,
   pageIndex: 0,
   zoom: 0.85,
-  capabilities: { pdfExport: false, engine: null, hint: null },
+  engines: {},
+  engineId: 'libreoffice',
+  engineError: '',
   capabilitiesLoading: false,
   processing: false,
   pauseRequested: false,
@@ -100,6 +102,8 @@ const elements = {
   powerPointPdfOption: $('#powerPointPdfOption'),
   wordPdfNote: $('#wordPdfNote'),
   powerPointPdfNote: $('#powerPointPdfNote'),
+  engineInputs: [...document.querySelectorAll('input[name="pdfEngine"]')],
+  engineNote: $('#engineNote'),
   libreOfficeNotice: $('#libreOfficeNotice'),
   libreOfficeNoticeText: $('#libreOfficeNoticeText'),
   refreshPdfButton: $('#refreshPdfButton'),
@@ -376,34 +380,54 @@ function renderSampleSelect() {
   elements.sampleSelect.value = String(Math.max(0, selectedIndex));
 }
 
+const ENGINE_KEY = 'signature-tool:pdf-engine';
+const ENGINE_NAMES = { libreoffice: 'LibreOffice', msoffice: 'Microsoft Office' };
+const engineName = () => ENGINE_NAMES[state.engineId];
+
+/** Умеет ли выбранный конвертер создавать PDF; kind — 'word' или 'powerPoint'. */
+function canCreatePdf(kind, engineId = state.engineId) {
+  return Boolean(state.engines[engineId]?.[kind]);
+}
+
 function updateKeepDocxOption() {
-  const pdfReady = state.capabilities.pdfExport && !state.capabilitiesLoading;
+  const pdfReady = canCreatePdf('word') && !state.capabilitiesLoading;
   const canDisable = pdfReady && elements.wordPdfOption.checked && !state.processing;
-  if ((!state.capabilities.pdfExport || !elements.wordPdfOption.checked) && !elements.keepDocxOption.checked) {
+  if ((!canCreatePdf('word') || !elements.wordPdfOption.checked) && !elements.keepDocxOption.checked) {
     // Без копии Word и без PDF результата бы не было — возвращаем копию Word.
     elements.keepDocxOption.checked = true;
   }
   elements.keepDocxOption.disabled = !canDisable;
   elements.keepDocxNote.textContent = canDisable
     ? 'Можно отключить — результатом будет только PDF'
-    : state.capabilities.pdfExport ? 'Чтобы отключить, включите PDF для Word' : 'Нужен доступный PDF-экспорт';
+    : canCreatePdf('word') ? 'Чтобы отключить, включите PDF для Word' : 'Нужен доступный PDF-экспорт';
 }
 
 function updatePdfOptions() {
-  const available = state.capabilities.pdfExport;
   const local = isLocalAppOrigin();
-  elements.wordPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
-  elements.powerPointPdfOption.disabled = !available || state.processing || state.capabilitiesLoading;
-  elements.libreOfficeNotice.hidden = available;
-  elements.wordPdfNote.textContent = available ? `PDF пакетами до ${MAX_PDF_BATCH_FILES} файлов за запуск LibreOffice` : 'PDF-экспорт недоступен';
-  elements.powerPointPdfNote.textContent = available ? `До ${MAX_PDF_BATCH_FILES} за запуск; оригинал не меняется` : 'PDF-экспорт недоступен';
-  elements.wordPdfOption.title = available ? 'Создать PDF-копию обработанного DOCX' : 'Проверьте LibreOffice в среде запуска приложения';
-  elements.powerPointPdfOption.title = available ? 'Создать PDF-копию исходной презентации' : 'Проверьте LibreOffice в среде запуска приложения';
+  const name = engineName();
+  const busy = state.processing || state.capabilitiesLoading;
+  const word = canCreatePdf('word');
+  const powerPoint = canCreatePdf('powerPoint');
+  for (const input of elements.engineInputs) {
+    input.checked = input.value === state.engineId;
+    // Недоступный конвертер можно выбрать: ниже появится причина и кнопка «Проверить снова».
+    input.disabled = busy || (input.value === 'msoffice' && !local);
+  }
+  elements.engineNote.textContent = state.engineId === 'msoffice'
+    ? 'Через установленные Word и PowerPoint. Пока идёт обработка, не открывайте другие презентации.'
+    : 'Если презентации не успевают преобразоваться, выберите Microsoft Office.';
+  elements.wordPdfOption.disabled = !word || busy;
+  elements.powerPointPdfOption.disabled = !powerPoint || busy;
+  elements.libreOfficeNotice.hidden = word && powerPoint;
+  elements.wordPdfNote.textContent = word ? `Через ${name}, пакетами до ${MAX_PDF_BATCH_FILES} файлов` : 'PDF-экспорт недоступен';
+  elements.powerPointPdfNote.textContent = powerPoint ? `Через ${name}; оригинал не меняется` : 'PDF-экспорт недоступен';
+  elements.wordPdfOption.title = word ? 'Создать PDF-копию обработанного DOCX' : `Проверьте ${name} на компьютере, где запущено приложение`;
+  elements.powerPointPdfOption.title = powerPoint ? 'Создать PDF-копию исходной презентации' : `Проверьте ${name} на компьютере, где запущено приложение`;
   elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
-    ? 'Проверяем LibreOffice на компьютере, где запущено приложение…'
+    ? 'Проверяем LibreOffice и Microsoft Office на компьютере, где запущено приложение…'
     : !local
-      ? 'Открыто удалённое превью: сервер не видит LibreOffice на вашем компьютере. Запустите Start.bat локально.'
-      : state.capabilities.hint || 'LibreOffice не обнаружен. Если он установлен, нажмите «Проверить снова».';
+      ? 'Открыто удалённое превью: сервер не видит программы на вашем компьютере. Запустите Start.bat локально.'
+      : state.engineError || state.engines[state.engineId]?.hint || `${name} не обнаружен. Если он установлен, нажмите «Проверить снова».`;
   elements.refreshPdfButton.disabled = state.capabilitiesLoading;
   elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
   updateKeepDocxOption();
@@ -411,32 +435,56 @@ function updatePdfOptions() {
   updateProcessButton();
 }
 
+function savedEngineId() {
+  try {
+    const id = localStorage.getItem(ENGINE_KEY);
+    return Object.hasOwn(ENGINE_NAMES, id ?? '') ? id : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Если пользователь ещё не выбирал конвертер, берём тот, что есть на компьютере. */
+function chooseDefaultEngine() {
+  const saved = savedEngineId();
+  if (saved && (saved !== 'msoffice' || isLocalAppOrigin())) return saved;
+  const usable = (id) => canCreatePdf('word', id) || canCreatePdf('powerPoint', id);
+  return !usable('libreoffice') && usable('msoffice') && isLocalAppOrigin() ? 'msoffice' : 'libreoffice';
+}
+
+function selectEngine(id) {
+  state.engineId = id;
+  try {
+    localStorage.setItem(ENGINE_KEY, id);
+  } catch {
+    // Хранилище может быть отключено: выбор просто не запомнится.
+  }
+  invalidateResults();
+  updatePdfOptions();
+  // Точный просмотр должен показывать то, что даст выбранный конвертер.
+  if (isLocalAppOrigin() && state.sampleFile && (canCreatePdf('word') || state.previewMode === 'pdf')) void loadPreview(state.sampleFile);
+}
+
 async function loadCapabilities({ refresh = false } = {}) {
   if (state.capabilitiesLoading) return;
-  const previousPdfSupport = state.capabilities.pdfExport;
+  const previousPdfSupport = canCreatePdf('word');
   state.capabilitiesLoading = true;
+  state.engineError = '';
   updatePdfOptions();
   try {
     const endpoint = refresh ? '/api/capabilities?refresh=1' : '/api/capabilities';
     const response = await fetch(endpoint, { cache: 'no-store' });
     if (!response.ok) throw new Error('PDF API недоступен');
-    const result = await response.json();
-    state.capabilities = {
-      pdfExport: Boolean(result.pdfExport),
-      engine: result.engine || null,
-      hint: result.hint || null,
-    };
+    state.engines = (await response.json()).engines ?? {};
   } catch (error) {
-    state.capabilities = {
-      pdfExport: false,
-      engine: null,
-      hint: `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`,
-    };
+    state.engines = {};
+    state.engineError = `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`;
   } finally {
+    state.engineId = chooseDefaultEngine();
     state.capabilitiesLoading = false;
     updatePdfOptions();
   }
-  if (!previousPdfSupport && state.capabilities.pdfExport && isLocalAppOrigin() && state.sampleFile && state.previewMode === 'docx') {
+  if (!previousPdfSupport && canCreatePdf('word') && isLocalAppOrigin() && state.sampleFile && state.previewMode === 'docx') {
     void loadPreview(state.sampleFile);
   }
 }
@@ -444,8 +492,8 @@ async function loadCapabilities({ refresh = false } = {}) {
 function updateProcessButton() {
   const hasWordFiles = state.docxFiles.length > 0;
   const keepDocx = elements.keepDocxOption.checked;
-  const canMakeWordPdf = hasWordFiles && elements.wordPdfOption.checked && state.capabilities.pdfExport;
-  const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && state.capabilities.pdfExport;
+  const canMakeWordPdf = hasWordFiles && elements.wordPdfOption.checked && canCreatePdf('word');
+  const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && canCreatePdf('powerPoint');
   const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
     && state.placements.every((placement) => placement.cellAnchor || placement.pageIndex < state.wordAnalysis.pageCount);
   const canProcess = hasWordFiles ? Boolean(hasWordPlacement && (keepDocx || canMakeWordPdf)) : canMakePowerPointPdf;
@@ -488,14 +536,14 @@ function updateProcessButton() {
   } else if (hasWordFiles && state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= (state.wordAnalysis?.pageCount || 1))) {
     elements.runHint.textContent = 'На выбранной странице нет сохранённого якоря в DOCX. Перейдите на доступную страницу или укажите ячейку таблицы.';
   } else if (hasWordFiles) {
-    const pdfEnabled = elements.wordPdfOption.checked && state.capabilities.pdfExport;
+    const pdfEnabled = elements.wordPdfOption.checked && canCreatePdf('word');
     elements.runHint.textContent = !keepDocx && pdfEnabled
       ? `Будут созданы только PDF-копии: ${state.docxFiles.length}.`
       : `Будет создано копий DOCX: ${state.docxFiles.length}${pdfEnabled ? ' и PDF' : ''}.`;
   } else if (canMakePowerPointPdf) {
     elements.runHint.textContent = `Будут созданы PDF-копии презентаций: ${state.powerPointFiles.length}.`;
-  } else if (state.powerPointFiles.length && !state.capabilities.pdfExport) {
-    elements.runHint.textContent = 'Для создания PDF-копий PowerPoint нужен LibreOffice.';
+  } else if (state.powerPointFiles.length && !canCreatePdf('powerPoint')) {
+    elements.runHint.textContent = 'Для создания PDF-копий PowerPoint нужен LibreOffice или Microsoft PowerPoint.';
   } else if (state.folderSelected) {
     elements.runHint.textContent = 'В выбранной папке нет DOCX или PowerPoint для обработки.';
   } else {
@@ -1140,7 +1188,7 @@ async function convertToPdf(blobOrFile, filename, { signal } = {}) {
   const body = blobOrFile instanceof ArrayBuffer || blobOrFile instanceof Uint8Array
     ? blobOrFile
     : await blobOrFile.arrayBuffer();
-  const response = await fetch(`/api/convert-to-pdf?filename=${encodeURIComponent(filename)}`, {
+  const response = await fetch(`/api/convert-to-pdf?engine=${state.engineId}&filename=${encodeURIComponent(filename)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/octet-stream' },
     body,
@@ -1165,7 +1213,7 @@ async function renderPdfDocument(pdfBlob, token) {
   elements.pdfPreviewMount.hidden = false;
   elements.docxPreviewMount.replaceChildren();
   elements.docxStyles.replaceChildren();
-  setPreviewStatus('Точный просмотр · LibreOffice', false);
+  setPreviewStatus(`Точный просмотр · ${engineName()}`, false);
   await renderCurrentPdfPage(token);
   return true;
 }
@@ -1213,7 +1261,7 @@ async function restorePdfPreview() {
   state.pageIndex = Math.min(state.pageIndex, state.previewPageCount - 1);
   elements.docxPreviewMount.hidden = true;
   elements.pdfPreviewMount.hidden = false;
-  setPreviewStatus('Точный просмотр · LibreOffice', false);
+  setPreviewStatus(`Точный просмотр · ${engineName()}`, false);
   updatePreviewControls();
   await renderCurrentPdfPage(token);
   updatePlacementTools();
@@ -1282,7 +1330,7 @@ async function loadPreview(file) {
     state.pageIndex = 0;
     elements.previewHost.hidden = false;
 
-    if (state.capabilities.pdfExport && isLocalAppOrigin()) {
+    if (canCreatePdf('word') && isLocalAppOrigin()) {
       try {
         const pdf = await convertToPdf(buffer, file.name);
         if (token !== state.renderToken) return;
@@ -1470,8 +1518,9 @@ function setProcessing(value) {
   elements.addImagesButton.disabled = value;
   elements.imageInput.disabled = value;
   elements.sampleSelect.disabled = value || state.docxFiles.length === 0;
-  elements.wordPdfOption.disabled = value || !state.capabilities.pdfExport;
-  elements.powerPointPdfOption.disabled = value || !state.capabilities.pdfExport;
+  elements.wordPdfOption.disabled = value || !canCreatePdf('word');
+  for (const input of elements.engineInputs) input.disabled = value || (input.value === 'msoffice' && !isLocalAppOrigin());
+  elements.powerPointPdfOption.disabled = value || !canCreatePdf('powerPoint');
   elements.cellFallbackOption.disabled = value;
   updateKeepDocxOption();
   updateDirectSaveOption();
@@ -1685,7 +1734,7 @@ async function convertFilesToPdfBatch(jobs) {
       requestZip.file(`${ids[index]}.${extension}`, job.bytes, { compression: 'STORE' });
     });
     const requestBody = await requestZip.generateAsync({ type: 'uint8array', compression: 'STORE' });
-    const response = await fetch('/api/convert-to-pdf-batch', {
+    const response = await fetch(`/api/convert-to-pdf-batch?engine=${state.engineId}`, {
       method: 'POST',
       headers: { 'content-type': 'application/zip' },
       body: requestBody,
@@ -1707,7 +1756,7 @@ async function convertFilesToPdfBatch(jobs) {
       if (record?.ok && pdfFile) {
         results.push({ job: jobs[index], bytes: await pdfFile.async('uint8array'), error: null });
       } else {
-        results.push({ job: jobs[index], bytes: null, error: record?.error || 'LibreOffice не создал PDF для этого файла.' });
+        results.push({ job: jobs[index], bytes: null, error: record?.error || `${engineName()} не создал PDF для этого файла.` });
       }
     }
     return results;
@@ -1757,8 +1806,8 @@ async function processBatch() {
     showToast('Выберите страницу с сохранённой точкой привязки в DOCX или укажите целевую ячейку таблицы.', 'error');
     return;
   }
-  const doWordPdf = state.capabilities.pdfExport && elements.wordPdfOption.checked;
-  const doPowerPointPdf = state.capabilities.pdfExport && elements.powerPointPdfOption.checked;
+  const doWordPdf = canCreatePdf('word') && elements.wordPdfOption.checked;
+  const doPowerPointPdf = canCreatePdf('powerPoint') && elements.powerPointPdfOption.checked;
   const keepDocx = elements.keepDocxOption.checked;
   const cellFallback = elements.cellFallbackOption.checked;
   if (!state.docxFiles.length && !(state.powerPointFiles.length && doPowerPointPdf)) {
@@ -1979,7 +2028,7 @@ async function processBatch() {
           return false;
         }
         for (const job of batch) {
-          recordPdfFailure(job, error.message || 'Не удалось связаться с LibreOffice.');
+          recordPdfFailure(job, error.message || `Не удалось связаться с ${engineName()}.`);
           processedJobs += 1;
         }
         continue;
@@ -1992,7 +2041,7 @@ async function processBatch() {
         }
         const result = results[index];
         if (result.error || !result.bytes) {
-          recordPdfFailure(result.job, result.error || 'LibreOffice не создал PDF.');
+          recordPdfFailure(result.job, result.error || `${engineName()} не создал PDF.`);
         } else {
           await recordPdfSuccess(result.job, result.bytes);
         }
@@ -2410,6 +2459,7 @@ function attachEvents() {
   elements.powerPointPdfOption.addEventListener('change', onExportOptionChange);
   elements.keepDocxOption.addEventListener('change', onExportOptionChange);
   elements.cellFallbackOption.addEventListener('change', onExportOptionChange);
+  for (const input of elements.engineInputs) input.addEventListener('change', () => selectEngine(input.value));
   elements.refreshPdfButton.addEventListener('click', () => { void loadCapabilities({ refresh: true }); });
   elements.directSaveOption.addEventListener('change', () => {
     invalidateResults();

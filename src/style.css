@@ -124,6 +124,17 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .export-section { border-bottom: 0; padding-bottom: 6px; margin-bottom: 8px; }
 .export-options { display: grid; gap: 4px; }
 .direct-save-row { margin-top: 4px; padding-top: 8px; border-top: 1px solid #edf1f0; }
+.engine-choice { display: grid; gap: 4px; min-width: 0; margin: 2px 2px 6px 37px; padding: 0; border: 0; }
+.engine-choice legend { padding: 0 0 4px; color: #4c6071; font-size: 9px; font-weight: 630; }
+.engine-choice small { color: #98a4ad; font-size: 8.5px; line-height: 1.3; }
+.engine-segments { display: flex; padding: 2px; border: 1px solid #d9e0e3; border-radius: 7px; background: #f1f4f5; }
+.engine-segments label { position: relative; flex: 1; }
+.engine-segments input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.engine-segments span { display: block; padding: 6px 4px; border-radius: 5px; color: #6d7d88; font-size: 10px; font-weight: 630; text-align: center; }
+.engine-segments input:checked + span { background: #fff; color: #2f746c; box-shadow: 0 1px 3px rgba(31, 50, 63, .16); }
+.engine-segments input:focus-visible + span { outline: 3px solid rgba(38, 126, 118, .25); }
+.engine-segments input:disabled { cursor: not-allowed; }
+.engine-segments input:disabled + span { opacity: .55; }
 .folder-path { display: grid; gap: 4px; margin: 0 2px 6px 37px; }
 .folder-path[hidden] { display: none; }
 .folder-path label { color: #4c6071; font-size: 9px; font-weight: 630; line-height: 1.3; }
