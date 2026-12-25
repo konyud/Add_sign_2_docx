@@ -454,6 +454,10 @@ export function matchesFioCondition(cellText, conditionText) {
   return true;
 }
 
+function isConditionalPlacement(placement) {
+  return placement?.mode === 'condition' || (!placement?.mode && Boolean(placement?.condition));
+}
+
 function resolveCellAnchor(tables, cellAnchor) {
   const { tableIndex, rowIndex, cellIndex } = cellAnchor || {};
   const table = Number.isInteger(tableIndex) ? tables[tableIndex] : null;
@@ -492,7 +496,7 @@ function insertAnchorAtParagraphStart(paragraph, run, wordNs) {
   paragraph.insertBefore(run, firstContent || null);
 }
 
-/** Insert floating images using page/cell anchors and optional text-dependent placement rules. */
+/** Insert page/cell-anchored images, choosing at most one mapped file per conditional position. */
 export async function addImagesToDocx(input, placements, assetList, { conditionCellAnchor = null, onConditionResult } = {}) {
   const zip = await JSZip.loadAsync(input);
   const documentEntry = zip.file('word/document.xml');
@@ -537,10 +541,9 @@ export async function addImagesToDocx(input, placements, assetList, { conditionC
   };
 
   const normalizedPlacements = placements.map((placement) => ({ ...placement }));
-  const conditionalPlacements = normalizedPlacements.filter((placement) => placement.condition);
+  const conditionalPlacements = normalizedPlacements.filter(isConditionalPlacement);
   let applicablePlacements = normalizedPlacements;
   if (conditionalPlacements.length) {
-    const unconditionalPlacements = normalizedPlacements.filter((placement) => !placement.condition);
     let conditionCellText = '';
     let issue = '';
     if (!conditionCellAnchor) {
@@ -553,18 +556,25 @@ export async function addImagesToDocx(input, placements, assetList, { conditionC
         issue = `Не удалось прочитать выбранную ячейку ФИО: ${error.message || 'ячейка не найдена.'}`;
       }
     }
-    const matchedPlacements = issue
-      ? []
-      : conditionalPlacements.filter((placement) => matchesFioCondition(
-        conditionCellText,
-        placement.condition?.matchText,
-      ));
-    const skippedPlacements = conditionalPlacements.filter((placement) => !matchedPlacements.includes(placement));
-    applicablePlacements = [...unconditionalPlacements, ...matchedPlacements];
+
+    const selections = [];
+    const selectedPlacementById = new Map();
+    for (const placement of conditionalPlacements) {
+      const rules = Array.isArray(placement.condition?.rules) ? placement.condition.rules : [];
+      const matchedRule = issue
+        ? null
+        : rules.find((rule) => rule.assetId && matchesFioCondition(conditionCellText, rule.matchText)) || null;
+      const assetId = matchedRule?.assetId || placement.assetId;
+      const selectedPlacement = { ...placement, assetId };
+      selections.push({ placement, assetId, matchedRule, usedFallback: !matchedRule });
+      selectedPlacementById.set(placement.id, selectedPlacement);
+    }
+    applicablePlacements = normalizedPlacements.map((placement) => (
+      isConditionalPlacement(placement) ? selectedPlacementById.get(placement.id) : placement
+    ));
     onConditionResult?.({
       cellText: conditionCellText,
-      matchedPlacements,
-      skippedPlacements,
+      selections,
       issue,
     });
   }

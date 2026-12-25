@@ -310,12 +310,14 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .guidance-icon { display: grid; place-items: center; flex: 0 0 17px; width: 17px; height: 17px; color: #779c98; }
 .guidance-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .placement-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 1; min-width: 0; }
-.placement-picker-control, .placement-mode-control, .placement-condition-control { display: grid; gap: 2px; min-width: 0; color: #87969e; font-size: 7px; line-height: 1.1; }
-.placement-picker-control select, .placement-mode-control select, .placement-condition-control input { min-height: 26px; max-width: 185px; padding: 3px 6px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 8px; }
+.placement-picker-control, .placement-mode-control { display: grid; gap: 2px; min-width: 0; color: #87969e; font-size: 7px; line-height: 1.1; }
+.placement-picker-control select, .placement-mode-control select { min-height: 26px; max-width: 185px; padding: 3px 6px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 8px; }
 .placement-picker-control select { width: 150px; }
 .placement-mode-control select { width: 88px; }
-.placement-condition-control input { width: 124px; }
-.placement-picker-control select:disabled, .placement-mode-control select:disabled, .placement-condition-control input:disabled { background: #f3f6f6; color: #98a5a9; }
+.placement-picker-control select:disabled, .placement-mode-control select:disabled { background: #f3f6f6; color: #98a5a9; }
+.placement-condition-settings-button { min-height: 27px; padding: 0 8px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
+.placement-condition-settings-button:hover { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
+.placement-condition-settings-button:disabled { background: #f3f6f6; color: #98a5a9; cursor: default; }
 .table-anchor-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 0 0 auto; }
 .table-anchor-controls[hidden] { display: none; }
 .table-anchor-button, .clear-table-anchor-button { min-height: 27px; padding: 0 9px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
@@ -359,6 +361,23 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .dialog-note { margin: 14px 0 16px; padding: 10px 11px; border-radius: 8px; background: #f2f8f7; color: #6b8984; font-size: 9px; line-height: 1.55; }
 .dialog-ok { min-width: 93px; min-height: 33px; border: 0; border-radius: 7px; background: var(--teal); color: #fff; cursor: pointer; font-size: 10px; font-weight: 670; }
 .dialog-ok:hover { background: var(--teal-dark); }
+.placement-rules-dialog { width: min(620px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; }
+.placement-rules-card { padding: 28px; }
+.placement-rules-card h2 { margin-bottom: 8px; }
+.placement-rules-intro { margin: 0 0 17px; color: #788992; font-size: 10px; line-height: 1.55; }
+.placement-fallback-label, .placement-rule-row label { display: grid; gap: 5px; color: #6f818b; font-size: 9px; font-weight: 650; }
+.placement-fallback-label select, .placement-rule-row input, .placement-rule-row select { width: 100%; min-height: 34px; padding: 6px 9px; border: 1px solid #dbe5e5; border-radius: 7px; background: #fff; color: #405967; font: inherit; font-size: 10px; }
+.placement-fallback-label select:focus, .placement-rule-row input:focus, .placement-rule-row select:focus { border-color: #83b6ad; outline: 2px solid rgba(93, 155, 145, .15); }
+.placement-rule-list-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 19px 0 8px; color: #526b76; font-size: 10px; font-weight: 700; }
+.placement-rule-list-heading span:last-child { color: #9aa7ac; font-size: 8px; font-weight: 500; }
+.placement-rule-list { display: grid; gap: 8px; max-height: min(34vh, 280px); overflow-y: auto; padding: 1px 3px 2px 1px; }
+.placement-rule-empty { padding: 13px; border: 1px dashed #d7e3e1; border-radius: 8px; color: #8a999d; font-size: 9px; text-align: center; }
+.placement-rule-row { display: grid; grid-template-columns: minmax(125px, .8fr) minmax(190px, 1.2fr) 32px; align-items: end; gap: 8px; padding: 9px; border: 1px solid #e5eceb; border-radius: 9px; background: #fbfdfd; }
+.placement-rule-remove { display: grid; place-items: center; width: 32px; height: 34px; border: 1px solid #ebdfdd; border-radius: 7px; background: #fff; color: #a16d6e; cursor: pointer; font-size: 17px; }
+.placement-rule-remove:hover { background: #fff2f0; border-color: #e7c8c5; }
+.add-placement-rule-button { min-height: 32px; margin-top: 10px; padding: 0 11px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f7fbfa; color: #4c8179; cursor: pointer; font-size: 9px; font-weight: 650; }
+.add-placement-rule-button:hover { background: #e9f5f2; border-color: #8ebcb5; }
+.placement-rules-actions { display: flex; justify-content: flex-end; margin-top: 17px; }
 .visually-hidden { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0,0,0,0) !important; white-space: nowrap !important; border: 0 !important; }
 
 .app-toast { position: fixed; z-index: 1000; left: 50%; bottom: 24px; max-width: min(560px, calc(100vw - 32px)); transform: translate(-50%, 14px); opacity: 0; pointer-events: none; padding: 10px 14px; border: 1px solid #d6e7e3; border-radius: 9px; background: #fff; color: #51736e; box-shadow: 0 8px 28px rgba(31,53,65,.15); font-size: 10px; line-height: 1.45; transition: opacity .18s, transform .18s; }
@@ -406,6 +425,10 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 }
 
 @media (max-width: 480px) {
+  .placement-rules-card { padding: 24px 16px 18px; }
+  .placement-rule-row { grid-template-columns: minmax(0, 1fr) 32px; }
+  .placement-rule-row label:first-child, .placement-rule-row label:nth-child(2) { grid-column: 1; }
+  .placement-rule-remove { grid-column: 2; grid-row: 1 / span 2; }
   .topbar-right { gap: 5px; }
   .privacy-badge span { max-width: 115px; overflow: hidden; white-space: nowrap; }
   .workspace { min-height: 620px; height: 76vh; }

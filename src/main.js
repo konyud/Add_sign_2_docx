@@ -153,8 +153,14 @@ const elements = {
   placementTools: $('#placementTools'),
   placementSelect: $('#placementSelect'),
   placementModeSelect: $('#placementModeSelect'),
-  placementConditionField: $('#placementConditionField'),
-  placementConditionText: $('#placementConditionText'),
+  placementConditionSettingsButton: $('#placementConditionSettingsButton'),
+  placementRulesDialog: $('#placementRulesDialog'),
+  closePlacementRulesDialog: $('#closePlacementRulesDialog'),
+  donePlacementRulesButton: $('#donePlacementRulesButton'),
+  placementFallbackAsset: $('#placementFallbackAsset'),
+  placementRuleList: $('#placementRuleList'),
+  placementRuleCount: $('#placementRuleCount'),
+  addPlacementRuleButton: $('#addPlacementRuleButton'),
   placementWidth: $('#placementWidth'),
   placementWidthLabel: $('#placementWidthLabel'),
   deletePlacementButton: $('#deletePlacementButton'),
@@ -506,11 +512,17 @@ function updateProcessButton() {
   const canConvertWordSources = isLocalAppOrigin() && state.capabilities.docxConversion;
   const canMakeWordPdf = elements.wordPdfOption.checked && hasWordPdfEngine();
   const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && state.capabilities.pdfExport;
-  const conditionalPlacements = state.placements.filter((placement) => placement.condition);
-  const hasEmptyConditionalRule = conditionalPlacements.some((placement) => !isConditionTextUsable(placement.condition.matchText));
+  const conditionalPlacements = state.placements.filter(isConditionalPlacement);
+  const hasInvalidConditionalRules = conditionalPlacements.some((placement) => !areConditionalRulesValid(placement));
+  const hasMissingPlacementAsset = state.placements.some((placement) => {
+    if (!state.assets.some((asset) => asset.id === placement.assetId)) return true;
+    if (!isConditionalPlacement(placement)) return false;
+    const rules = Array.isArray(placement.condition?.rules) ? placement.condition.rules : [];
+    return rules.some((rule) => !state.assets.some((asset) => asset.id === rule.assetId));
+  });
   const needsConditionCell = conditionalPlacements.length > 0 && !state.conditionCellAnchor;
   const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
-    && !hasEmptyConditionalRule && !needsConditionCell
+    && !hasInvalidConditionalRules && !hasMissingPlacementAsset && !needsConditionCell
     && state.placements.every((placement) => placement.cellAnchor || placement.pageIndex < state.wordAnalysis.pageCount);
   const hasWordOutput = elements.keepDocxOption.checked || canMakeWordPdf;
   const canProcessWithoutDestination = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
@@ -570,8 +582,10 @@ function updateProcessButton() {
     elements.runHint.textContent = 'Добавьте PNG или JPG, затем перетащите изображение на образец.';
   } else if (hasWordFiles && !state.placements.length) {
     elements.runHint.textContent = 'Разместите хотя бы одно изображение на странице образца.';
-  } else if (hasWordFiles && hasEmptyConditionalRule) {
-    elements.runHint.textContent = 'Для каждого условного изображения укажите фамилию в настройках размещения.';
+  } else if (hasWordFiles && hasMissingPlacementAsset) {
+    elements.runHint.textContent = 'В позиции не найден выбранный файл. Проверьте файл по умолчанию и сопоставления фамилий.';
+  } else if (hasWordFiles && hasInvalidConditionalRules) {
+    elements.runHint.textContent = 'В настройках каждой позиции «По ФИО» добавьте минимум одну пару «фамилия → файл» и выберите файл по умолчанию.';
   } else if (hasWordFiles && needsConditionCell && state.wordAnalysis && !state.wordAnalysis.tables?.length) {
     elements.runHint.textContent = 'Для условной вставки нужна таблица с ФИО; в выбранном образце таблиц нет.';
   } else if (hasWordFiles && needsConditionCell && state.tableTargetMappingError) {
@@ -687,6 +701,11 @@ function removeAsset(assetId) {
   if (asset) URL.revokeObjectURL(asset.url);
   state.assets = state.assets.filter((candidate) => candidate.id !== assetId);
   state.placements = state.placements.filter((placement) => placement.assetId !== assetId);
+  for (const placement of state.placements) {
+    if (Array.isArray(placement.condition?.rules)) {
+      placement.condition.rules = placement.condition.rules.filter((rule) => rule.assetId !== assetId);
+    }
+  }
   if (state.activeAssetId === assetId) state.activeAssetId = state.assets[0]?.id || null;
   if (state.selectedPlacementId && !state.placements.some((placement) => placement.id === state.selectedPlacementId)) state.selectedPlacementId = null;
   invalidateResults();
@@ -767,6 +786,18 @@ function isConditionTextUsable(value) {
   return /[\p{L}\p{N}]/u.test(String(value || ''));
 }
 
+function isConditionalPlacement(placement) {
+  return placement?.mode === 'condition' || (!placement?.mode && Boolean(placement?.condition));
+}
+
+function areConditionalRulesValid(placement) {
+  const rules = placement?.condition?.rules;
+  return Array.isArray(rules) && rules.length > 0 && rules.every((rule) => (
+    isConditionTextUsable(rule.matchText)
+    && state.assets.some((asset) => asset.id === rule.assetId)
+  ));
+}
+
 function pageElementForCurrentPage() {
   if (state.previewMode === 'pdf') return state.pdfPaper;
   return state.docxPages[state.pageIndex] || null;
@@ -800,7 +831,7 @@ function refreshCellAnchorClasses() {
 
 function updateTableAnchorControls() {
   const hasTables = Boolean(state.sampleFile && state.wordAnalysis?.tables?.length);
-  const hasConditionalPlacements = state.placements.some((placement) => placement.condition);
+  const hasConditionalPlacements = state.placements.some(isConditionalPlacement);
   elements.tableAnchorControls.hidden = !hasTables;
   elements.conditionCellControls.hidden = !hasConditionalPlacements;
   if (!hasTables) return;
@@ -1039,12 +1070,11 @@ function updatePlacementTools() {
       return option;
     }));
     elements.placementSelect.value = placement.id;
-    elements.placementModeSelect.value = placement.condition ? 'condition' : 'always';
-    elements.placementConditionField.hidden = !placement.condition;
-    elements.placementConditionText.value = placement.condition?.matchText || '';
+    elements.placementModeSelect.value = isConditionalPlacement(placement) ? 'condition' : 'always';
+    elements.placementConditionSettingsButton.hidden = !isConditionalPlacement(placement);
     elements.placementSelect.disabled = state.processing || state.copyingFailedFiles;
     elements.placementModeSelect.disabled = state.processing || state.copyingFailedFiles;
-    elements.placementConditionText.disabled = state.processing || state.copyingFailedFiles;
+    elements.placementConditionSettingsButton.disabled = state.processing || state.copyingFailedFiles;
     const asset = getAsset(placement.assetId);
     elements.guidanceText.textContent = asset ? `Перетаскивайте изображение за центр; размер меняется за нижний правый угол.` : 'Выберите изображение и перетащите его на лист.';
   } else if (!state.sampleFile) {
@@ -1061,6 +1091,116 @@ function updatePlacementTools() {
   refreshSelectionClasses();
   updateTableAnchorControls();
   updateProcessButton();
+}
+
+function ensurePlacementCondition(placement) {
+  if (!placement.condition || typeof placement.condition !== 'object') placement.condition = { rules: [] };
+  if (!Array.isArray(placement.condition.rules)) placement.condition.rules = [];
+  return placement.condition;
+}
+
+function appendAssetOptions(select, selectedAssetId) {
+  select.replaceChildren();
+  if (!state.assets.length) {
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = 'Нет загруженных файлов';
+    select.appendChild(empty);
+    return;
+  }
+  for (const asset of state.assets) {
+    const option = document.createElement('option');
+    option.value = asset.id;
+    option.textContent = asset.name;
+    select.appendChild(option);
+  }
+  select.value = state.assets.some((asset) => asset.id === selectedAssetId)
+    ? selectedAssetId
+    : '';
+}
+
+function renderPlacementRulesDialog() {
+  const placement = getSelectedPlacement();
+  if (!placement || !isConditionalPlacement(placement)) return;
+  const condition = ensurePlacementCondition(placement);
+  const busy = state.processing || state.copyingFailedFiles;
+  appendAssetOptions(elements.placementFallbackAsset, placement.assetId);
+  elements.placementFallbackAsset.disabled = busy || state.assets.length === 0;
+  elements.placementRuleList.replaceChildren();
+  if (condition.rules.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'placement-rule-empty';
+    empty.textContent = 'Добавьте хотя бы одну фамилию и выберите для неё изображение.';
+    elements.placementRuleList.appendChild(empty);
+  }
+
+  condition.rules.forEach((rule, index) => {
+    const row = document.createElement('div');
+    row.className = 'placement-rule-row';
+    row.setAttribute('role', 'listitem');
+
+    const surnameLabel = document.createElement('label');
+    surnameLabel.textContent = `Фамилия ${index + 1}`;
+    const surnameInput = document.createElement('input');
+    surnameInput.type = 'text';
+    surnameInput.autocomplete = 'off';
+    surnameInput.placeholder = 'Например, Иванов';
+    surnameInput.value = rule.matchText || '';
+    surnameInput.disabled = busy;
+    surnameInput.addEventListener('input', () => {
+      rule.matchText = surnameInput.value;
+      invalidateResults();
+    });
+    surnameLabel.appendChild(surnameInput);
+
+    const assetLabel = document.createElement('label');
+    assetLabel.textContent = 'Файл для этой фамилии';
+    const assetSelect = document.createElement('select');
+    appendAssetOptions(assetSelect, rule.assetId);
+    assetSelect.disabled = busy || state.assets.length === 0;
+    assetSelect.addEventListener('change', () => {
+      rule.assetId = assetSelect.value;
+      invalidateResults();
+    });
+    assetLabel.appendChild(assetSelect);
+
+    const removeButton = document.createElement('button');
+    removeButton.className = 'placement-rule-remove';
+    removeButton.type = 'button';
+    removeButton.textContent = '×';
+    removeButton.setAttribute('aria-label', `Удалить правило «${rule.matchText || `Фамилия ${index + 1}`}»`);
+    removeButton.disabled = busy;
+    removeButton.addEventListener('click', () => {
+      condition.rules.splice(index, 1);
+      invalidateResults();
+      renderPlacementRulesDialog();
+    });
+
+    row.append(surnameLabel, assetLabel, removeButton);
+    elements.placementRuleList.appendChild(row);
+  });
+
+  const count = condition.rules.length;
+  elements.placementRuleCount.textContent = `${count} ${count === 1 ? 'правило' : count > 1 && count < 5 ? 'правила' : 'правил'}`;
+  elements.addPlacementRuleButton.disabled = busy || state.assets.length === 0;
+}
+
+function openPlacementRulesDialog() {
+  const placement = getSelectedPlacement();
+  if (!placement || !isConditionalPlacement(placement)) return;
+  renderPlacementRulesDialog();
+  if (!elements.placementRulesDialog.open) elements.placementRulesDialog.showModal();
+}
+
+function addPlacementRule() {
+  const placement = getSelectedPlacement();
+  if (!placement || !isConditionalPlacement(placement)) return;
+  const condition = ensurePlacementCondition(placement);
+  const defaultAsset = state.assets.find((asset) => asset.id !== placement.assetId) || state.assets[0];
+  condition.rules.push({ matchText: '', assetId: defaultAsset?.id || '' });
+  invalidateResults();
+  renderPlacementRulesDialog();
+  elements.placementRuleList.querySelector('.placement-rule-row:last-child input')?.focus();
 }
 
 function updatePlacementElement(element, placement, pageRect) {
@@ -1219,6 +1359,7 @@ function addPlacement(assetId, coordinates = null) {
   const placement = {
     id: crypto.randomUUID(),
     assetId,
+    mode: 'always',
     pageIndex: targetPageIndex,
     x: cellAnchor
       ? cellAnchor.defaultX - width / 2
@@ -1706,7 +1847,9 @@ function syncBusyControls() {
   elements.deletePlacementButton.disabled = busy;
   elements.placementSelect.disabled = busy;
   elements.placementModeSelect.disabled = busy;
-  elements.placementConditionText.disabled = busy;
+  elements.placementConditionSettingsButton.disabled = busy;
+  elements.addPlacementRuleButton.disabled = busy;
+  elements.placementFallbackAsset.disabled = busy;
   updatePreviewControls();
   updateTableAnchorControls();
   updateProcessButton();
@@ -2050,9 +2193,13 @@ async function processBatch() {
     showToast('Сначала разместите изображение на странице образца.', 'error');
     return;
   }
-  const conditionalPlacements = state.placements.filter((placement) => placement.condition);
-  if (state.wordFiles.length && conditionalPlacements.some((placement) => !isConditionTextUsable(placement.condition.matchText))) {
-    showToast('Для каждого условного изображения укажите фамилию.', 'error');
+  const conditionalPlacements = state.placements.filter(isConditionalPlacement);
+  const hasBrokenPlacementAssets = state.placements.some((placement) => (
+    !getAsset(placement.assetId)
+    || (isConditionalPlacement(placement) && !areConditionalRulesValid(placement))
+  ));
+  if (state.wordFiles.length && hasBrokenPlacementAssets) {
+    showToast('Проверьте настройки каждой позиции: добавьте пары «фамилия → файл» и выберите файл по умолчанию.', 'error');
     return;
   }
   if (state.wordFiles.length && conditionalPlacements.length && !state.conditionCellAnchor) {
@@ -2103,8 +2250,8 @@ async function processBatch() {
   const basePlacementMode = cellPlacementsExist
     ? (pagePlacementsExist ? 'Ячейка и координаты страницы' : 'Ячейка таблицы')
     : 'Координаты страницы';
-  const initialPlacementMode = placements.some((placement) => placement.condition)
-    ? `${basePlacementMode}; отдельные условия ФИО`
+  const initialPlacementMode = placements.some(isConditionalPlacement)
+    ? `${basePlacementMode}; выбор файла по ФИО`
     : basePlacementMode;
   const mayForceFallbackPdf = fallbackOnMissingCell
     && cellPlacementsExist
@@ -2319,24 +2466,22 @@ async function processBatch() {
         let fallbackUsed = false;
         let fallbackAttempted = false;
         let conditionResultRecorded = false;
-        let conditionMappingIssue = false;
-        const onConditionResult = ({ skippedPlacements, issue }) => {
+        const onConditionResult = ({ selections, issue }) => {
           if (conditionResultRecorded || !conditionalPlacements.length) return;
           conditionResultRecorded = true;
+          const fallbackSelections = selections.filter((selection) => selection.usedFallback);
+          const fallbackNames = fallbackSelections.map((selection) => {
+            const asset = assets.find((item) => item.id === selection.assetId);
+            const index = placements.findIndex((item) => item.id === selection.placement.id);
+            return `позиция ${index + 1}: ${asset?.name || 'файл по умолчанию'}`;
+          }).join(', ');
           if (issue) {
-            conditionMappingIssue = true;
-            const message = `Условные изображения пропущены: ${issue}`;
-            appendLogNote(logRow, message);
+            const message = `Ячейка ФИО не прочитана; использованы файлы по умолчанию (${issue})`;
+            appendLogNote(logRow, `${message}${fallbackNames ? `: ${fallbackNames}` : ''}`);
             report.push({ name: requestedPath, status: 'warning', message });
             addResultLine(requestedPath, 'warning', message);
-            return;
-          }
-          if (skippedPlacements.length) {
-            const skippedNames = skippedPlacements.map((placement) => {
-              const asset = assets.find((item) => item.id === placement.assetId);
-              return `${asset?.name || 'Изображение'} (${placement.condition?.matchText || 'условие без текста'})`;
-            }).join(', ');
-            appendLogNote(logRow, `Условные размещения пропущены без совпадения: ${skippedNames}`);
+          } else if (fallbackNames) {
+            appendLogNote(logRow, `Ни одна фамилия не совпала; использованы файлы по умолчанию: ${fallbackNames}`);
           }
         };
         try {
@@ -2364,9 +2509,7 @@ async function processBatch() {
             }
           }
           insertionSucceeded = true;
-          logRow.insertionResult = conditionMappingIssue
-            ? 'Вставлено без условных изображений (ячейка ФИО не найдена)'
-            : fallbackUsed ? 'Вставлено с резервом' : 'Вставлено';
+          logRow.insertionResult = fallbackUsed ? 'Вставлено с резервом' : 'Вставлено';
           logRow.placementMode = fallbackUsed ? 'Координаты страницы (ячейка не найдена)' : initialPlacementMode;
           if (fallbackUsed) {
             const message = 'Ячейка не найдена; все изображения размещены по координатам страницы';
@@ -2667,18 +2810,29 @@ function attachEvents() {
   elements.placementModeSelect.addEventListener('change', () => {
     const placement = getSelectedPlacement();
     if (!placement) return;
+    placement.mode = elements.placementModeSelect.value;
+    if (placement.mode === 'condition') {
+      const condition = ensurePlacementCondition(placement);
+      if (condition.rules.length === 0 && state.assets.length) {
+        const defaultAsset = state.assets.find((asset) => asset.id !== placement.assetId) || state.assets[0];
+        condition.rules.push({ matchText: '', assetId: defaultAsset.id });
+      }
+    }
     invalidateResults();
-    placement.condition = elements.placementModeSelect.value === 'condition'
-      ? (placement.condition || { matchText: '' })
-      : null;
     updatePlacementTools();
+    if (placement.mode === 'condition') openPlacementRulesDialog();
   });
-  elements.placementConditionText.addEventListener('input', () => {
+  elements.placementConditionSettingsButton.addEventListener('click', openPlacementRulesDialog);
+  elements.placementFallbackAsset.addEventListener('change', () => {
     const placement = getSelectedPlacement();
-    if (!placement?.condition) return;
-    placement.condition.matchText = elements.placementConditionText.value;
+    if (!placement || !isConditionalPlacement(placement)) return;
+    placement.assetId = elements.placementFallbackAsset.value;
     invalidateResults();
+    renderPlacementOverlays();
   });
+  elements.addPlacementRuleButton.addEventListener('click', addPlacementRule);
+  elements.closePlacementRulesDialog.addEventListener('click', () => elements.placementRulesDialog.close());
+  elements.donePlacementRulesButton.addEventListener('click', () => elements.placementRulesDialog.close());
   elements.conditionCellButton.addEventListener('click', () => { void toggleConditionCellSelectionMode(); });
   elements.clearConditionCellButton.addEventListener('click', clearConditionCellAnchor);
   elements.restorePdfPreviewButton.addEventListener('click', () => { void restorePdfPreview(); });

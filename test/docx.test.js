@@ -71,7 +71,20 @@ function imageAsset() {
 }
 
 function imageAssetWithId(id, name) {
-  return { ...imageAsset(), id, name };
+  const asset = imageAsset();
+  const bytes = new Uint8Array(Buffer.concat([Buffer.from(asset.bytes), Buffer.from(`asset-id:${id}`)]));
+  return { ...asset, id, name, bytes };
+}
+
+async function embeddedAssetIds(zip) {
+  const mediaFiles = Object.keys(zip.files).filter((name) => name.startsWith('word/media/') && !zip.files[name].dir);
+  const ids = [];
+  for (const name of mediaFiles) {
+    const content = Buffer.from(await zip.file(name).async('uint8array')).toString('latin1');
+    const marker = content.match(/asset-id:([\w-]+)/);
+    if (marker) ids.push(marker[1]);
+  }
+  return ids.sort();
 }
 
 test('reads a FIO cell and matches surnames across initials, order, spacing, and case', () => {
@@ -96,18 +109,25 @@ test('reads a FIO cell and matches surnames across initials, order, spacing, and
   assert.equal(matchesFioCondition('И.И. Иванов', ''), false);
 });
 
-test('inserts each matching conditional placement at its own position and keeps unconditional ones', async () => {
+test('selects one surname-matched file per independent position and preserves its coordinates', async () => {
   const assets = [
     imageAssetWithId('always', 'Всегда.png'),
     imageAssetWithId('ivanov', 'Иванов.png'),
     imageAssetWithId('initials', 'Инициалы.png'),
     imageAssetWithId('petrov', 'Петров.png'),
+    imageAssetWithId('fallback-a', 'Запасное A.png'),
+    imageAssetWithId('fallback-b', 'Запасное B.png'),
   ];
   const placements = [
-    { id: 'always-placement', assetId: 'always', pageIndex: 0, x: 0.12, y: 0.2, width: 0.1 },
-    { id: 'ivanov-placement', assetId: 'ivanov', pageIndex: 0, x: 0.34, y: 0.4, width: 0.12, condition: { matchText: 'Иванов' } },
-    { id: 'initials-placement', assetId: 'initials', pageIndex: 0, x: 0.66, y: 0.7, width: 0.14, condition: { matchText: 'И. И. Иванов' } },
-    { id: 'petrov-placement', assetId: 'petrov', pageIndex: 0, x: 0.84, y: 0.8, width: 0.16, condition: { matchText: 'Петров' } },
+    { id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.12, y: 0.2, width: 0.1 },
+    {
+      id: 'position-a', assetId: 'fallback-a', mode: 'condition', pageIndex: 0, x: 0.34, y: 0.4, width: 0.12,
+      condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }, { matchText: 'Петров', assetId: 'petrov' }] },
+    },
+    {
+      id: 'position-b', assetId: 'fallback-b', mode: 'condition', pageIndex: 0, x: 0.66, y: 0.7, width: 0.14,
+      condition: { rules: [{ matchText: 'И. И. Иванов', assetId: 'initials' }, { matchText: 'Петров', assetId: 'petrov' }] },
+    },
   ];
   let result;
   const output = await addImagesToDocx(
@@ -120,29 +140,77 @@ test('inserts each matching conditional placement at its own position and keeps 
     },
   );
   const zip = await JSZip.loadAsync(output);
-  const xmlText = await zip.file('word/document.xml').async('string');
-  const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
   const anchors = Array.from(xml.getElementsByTagNameNS(WP_NS, 'anchor'));
-  assert.equal(anchors.length, 3, 'unconditional placement and both matching rules should be inserted');
+  assert.equal(anchors.length, 3, 'one always-on image and one chosen image for each conditional position');
   const horizontalPositions = anchors.map((anchor) => anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
     .getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent);
-  assert.equal(new Set(horizontalPositions).size, 3, 'placements preserve their independent horizontal positions');
-  assert.deepEqual(result.matchedPlacements.map((placement) => placement.id), ['ivanov-placement', 'initials-placement']);
-  assert.deepEqual(result.skippedPlacements.map((placement) => placement.id), ['petrov-placement']);
+  assert.equal(new Set(horizontalPositions).size, 3, 'the two conditional positions remain independent');
+  assert.deepEqual(result.selections.map((selection) => selection.assetId), ['ivanov', 'initials']);
+  assert.deepEqual(result.selections.map((selection) => selection.usedFallback), [false, false]);
   assert.equal(result.issue, '');
-  const mediaFiles = Object.keys(zip.files).filter((name) => name.startsWith('word/media/') && !zip.files[name].dir);
-  assert.equal(mediaFiles.length, 3, 'the nonmatching asset should not be embedded');
+  assert.deepEqual(await embeddedAssetIds(zip), ['always', 'initials', 'ivanov']);
 });
 
-test('keeps unconditional images and reports when a document lacks the selected FIO cell', async () => {
+test('keeps a position unconditional even if it retains unused FIO rules', async () => {
+  const assets = [imageAssetWithId('always', 'Всегда.png'), imageAssetWithId('mapped', 'По правилу.png')];
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedTableDocumentXml('Иванов И.И.')),
+    [{
+      id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.2, y: 0.3, width: 0.1,
+      condition: { rules: [{ matchText: 'Иванов', assetId: 'mapped' }] },
+    }],
+    assets,
+  );
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 1);
+  assert.deepEqual(await embeddedAssetIds(zip), ['always']);
+});
+
+test('uses the designated fallback file when no surname rule matches', async () => {
+  let result;
+  const assets = [
+    imageAssetWithId('always', 'Всегда.png'),
+    imageAssetWithId('ivanov', 'Иванов.png'),
+    imageAssetWithId('petrov', 'Петров.png'),
+    imageAssetWithId('fallback', 'По умолчанию.png'),
+  ];
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedTableDocumentXml('Сидоров С.С.')),
+    [
+      { id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
+      {
+        id: 'conditional-position', assetId: 'fallback', mode: 'condition', pageIndex: 0, x: 0.5, y: 0.6, width: 0.14,
+        condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }, { matchText: 'Петров', assetId: 'petrov' }] },
+      },
+    ],
+    assets,
+    {
+      conditionCellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 0 },
+      onConditionResult: (value) => { result = value; },
+    },
+  );
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 2);
+  assert.deepEqual(result.selections.map((selection) => selection.assetId), ['fallback']);
+  assert.deepEqual(result.selections.map((selection) => selection.usedFallback), [true]);
+  assert.deepEqual(await embeddedAssetIds(zip), ['always', 'fallback']);
+});
+
+test('uses fallback images and reports when a document lacks the selected FIO cell', async () => {
   let result;
   const output = await addImagesToDocx(
     await makeInputDocx(namedTableDocumentXml('Иванов И.И.')),
     [
-      { id: 'always-placement', assetId: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
-      { id: 'conditional-placement', assetId: 'conditional', pageIndex: 0, x: 0.4, y: 0.5, width: 0.1, condition: { matchText: 'Иванов' } },
+      { id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
+      {
+        id: 'conditional-position', assetId: 'fallback', mode: 'condition', pageIndex: 0, x: 0.4, y: 0.5, width: 0.1,
+        condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }] },
+      },
     ],
-    [imageAssetWithId('always', 'Всегда.png'), imageAssetWithId('conditional', 'Иванов.png')],
+    [imageAssetWithId('always', 'Всегда.png'), imageAssetWithId('ivanov', 'Иванов.png'), imageAssetWithId('fallback', 'По умолчанию.png')],
     {
       conditionCellAnchor: { tableIndex: 2, rowIndex: 0, cellIndex: 0 },
       onConditionResult: (value) => { result = value; },
@@ -150,44 +218,49 @@ test('keeps unconditional images and reports when a document lacks the selected 
   );
   const zip = await JSZip.loadAsync(output);
   const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
-  assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 1);
-  assert.equal(result.matchedPlacements.length, 0);
-  assert.equal(result.skippedPlacements.length, 1);
+  assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 2);
+  assert.equal(result.selections[0].assetId, 'fallback');
+  assert.equal(result.selections[0].usedFallback, true);
+  assert.deepEqual(await embeddedAssetIds(zip), ['always', 'fallback']);
   assert.match(result.issue, /таблица 3/);
 });
 
-test('chooses conditional images per document from the selected cell while preserving always-on placements', async () => {
+test('chooses a mapped file separately for each document and falls back for unmatched names', async () => {
   const assets = [
     imageAssetWithId('always', 'Всегда.png'),
     imageAssetWithId('ivanov', 'Иванов.png'),
     imageAssetWithId('petrov', 'Петров.png'),
+    imageAssetWithId('fallback', 'По умолчанию.png'),
   ];
   const placements = [
-    { id: 'always-placement', assetId: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
-    { id: 'ivanov-placement', assetId: 'ivanov', pageIndex: 0, x: 0.3, y: 0.4, width: 0.1, condition: { matchText: 'Иванов' } },
-    { id: 'petrov-placement', assetId: 'petrov', pageIndex: 0, x: 0.6, y: 0.7, width: 0.1, condition: { matchText: 'Петров' } },
+    { id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
+    {
+      id: 'conditional-position', assetId: 'fallback', mode: 'condition', pageIndex: 0, x: 0.6, y: 0.7, width: 0.1,
+      condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }, { matchText: 'Петров', assetId: 'petrov' }] },
+    },
   ];
   const selectedCell = { tableIndex: 0, rowIndex: 0, cellIndex: 0 };
-  for (const [fio, expectedConditionalAsset] of [
-    ['И. И. Иванов', 'ivanov'],
-    ['Петров И.И.', 'petrov'],
+  for (const [fio, expectedAsset, usedFallback] of [
+    ['И. И. Иванов', 'ivanov', false],
+    ['Петров И.И.', 'petrov', false],
+    ['Сидоров С.С.', 'fallback', true],
   ]) {
-    let conditionResult;
+    let result;
     const output = await addImagesToDocx(
       await makeInputDocx(namedTableDocumentXml(fio)),
       placements,
       assets,
       {
         conditionCellAnchor: selectedCell,
-        onConditionResult: (value) => { conditionResult = value; },
+        onConditionResult: (value) => { result = value; },
       },
     );
     const zip = await JSZip.loadAsync(output);
     const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
     assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 2);
-    assert.equal(Object.keys(zip.files).filter((name) => name.startsWith('word/media/') && !zip.files[name].dir).length, 2);
-    assert.deepEqual(conditionResult.matchedPlacements.map((placement) => placement.assetId), [expectedConditionalAsset]);
-    assert.equal(conditionResult.skippedPlacements.length, 1);
+    assert.equal(result.selections[0].assetId, expectedAsset);
+    assert.equal(result.selections[0].usedFallback, usedFallback);
+    assert.deepEqual(await embeddedAssetIds(zip), ['always', expectedAsset].sort());
   }
 });
 
