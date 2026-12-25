@@ -305,15 +305,29 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .page-drop-active { outline: 2px solid rgba(50,145,134,.68) !important; outline-offset: -2px; }
 .drop-hint { position: absolute; z-index: 20; left: 50%; top: 50%; transform: translate(-50%,-50%); padding: 9px 13px; border: 1px solid rgba(60,136,127,.25); border-radius: 22px; background: rgba(255,255,255,.95); color: #397e76; box-shadow: 0 4px 15px rgba(41,77,83,.1); font-size: 10px; font-weight: 660; pointer-events: none; white-space: nowrap; }
 
-.workspace-footer { min-height: 52px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 0 27px; border-top: 1px solid #e2e8ea; background: rgba(255,255,255,.78); }
+.workspace-footer { min-height: 52px; flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px 14px; padding: 6px 27px; border-top: 1px solid #e2e8ea; background: rgba(255,255,255,.78); }
 .placement-guidance { display: flex; align-items: center; gap: 7px; min-width: 0; color: #82929c; font-size: 9.5px; line-height: 1.35; }
 .guidance-icon { display: grid; place-items: center; flex: 0 0 17px; width: 17px; height: 17px; color: #779c98; }
 .guidance-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
-.placement-tools { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
-.table-anchor-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.placement-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 1; min-width: 0; }
+.placement-picker-control, .placement-mode-control, .placement-condition-control { display: grid; gap: 2px; min-width: 0; color: #87969e; font-size: 7px; line-height: 1.1; }
+.placement-picker-control select, .placement-mode-control select, .placement-condition-control input { min-height: 26px; max-width: 185px; padding: 3px 6px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 8px; }
+.placement-picker-control select { width: 150px; }
+.placement-mode-control select { width: 88px; }
+.placement-condition-control input { width: 124px; }
+.placement-picker-control select:disabled, .placement-mode-control select:disabled, .placement-condition-control input:disabled { background: #f3f6f6; color: #98a5a9; }
+.table-anchor-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 0 0 auto; }
 .table-anchor-controls[hidden] { display: none; }
 .table-anchor-button, .clear-table-anchor-button { min-height: 27px; padding: 0 9px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
 .table-anchor-button:hover, .table-anchor-button[aria-pressed="true"] { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
+.condition-cell-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-left: 6px; border-left: 1px solid #e2e9e8; color: #84938f; font-size: 8px; }
+.condition-cell-controls[hidden] { display: none; }
+.condition-cell-button { min-height: 27px; padding: 0 8px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
+.condition-cell-button:hover, .condition-cell-button[aria-pressed="true"] { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
+.condition-cell-status { max-width: 140px; overflow: hidden; color: #69847e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.condition-cell-selected { outline: 2px solid rgba(198, 143, 75, .9) !important; outline-offset: -2px; background-color: rgba(230, 177, 103, .12) !important; }
+.condition-cell-mode .cell-anchor-target { cursor: cell !important; }
+.condition-cell-mode .cell-anchor-target:hover { outline: 1px dashed rgba(198, 143, 75, .78) !important; background-color: rgba(230, 177, 103, .12) !important; }
 .clear-table-anchor-button { padding: 0 7px; color: #89959a; }
 .restore-pdf-preview-button { min-height: 27px; padding: 0 8px; border: 1px solid #e0e6e9; border-radius: 7px; background: #fff; color: #71838d; cursor: pointer; font-size: 8px; white-space: nowrap; }
 .restore-pdf-preview-button:hover { border-color: #c3d3d9; color: #526d7a; }

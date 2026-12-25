@@ -406,6 +406,54 @@ function getAssetContentType(extension) {
   return extension === 'png' ? 'image/png' : 'image/jpeg';
 }
 
+export function getTableCellText(cell, wordNs = W_NS) {
+  if (!cell) return '';
+  const text = [];
+  const walk = (node) => {
+    for (const child of elementChildren(node)) {
+      if (child.namespaceURI === wordNs && child.localName === 'tbl') continue;
+      if (child.namespaceURI === wordNs && child.localName === 'p') {
+        if (text.length) text.push(' ');
+        walk(child);
+        text.push(' ');
+        continue;
+      }
+      if (child.namespaceURI === wordNs && child.localName === 't') {
+        text.push(child.textContent || '');
+        continue;
+      }
+      if (child.namespaceURI === wordNs && ['tab', 'br', 'cr'].includes(child.localName)) {
+        text.push(' ');
+        continue;
+      }
+      walk(child);
+    }
+  };
+  walk(cell);
+  return text.join('').replace(/\s+/g, ' ').trim();
+}
+
+function fioTokens(value) {
+  return String(value || '')
+    .normalize('NFKC')
+    .toLocaleLowerCase('ru-RU')
+    .replace(/ё/g, 'е')
+    .match(/[\p{L}\p{N}]+/gu) || [];
+}
+
+export function matchesFioCondition(cellText, conditionText) {
+  const expected = fioTokens(conditionText);
+  if (expected.length === 0) return false;
+  const available = new Map();
+  for (const token of fioTokens(cellText)) available.set(token, (available.get(token) || 0) + 1);
+  for (const token of expected) {
+    const count = available.get(token) || 0;
+    if (count === 0) return false;
+    available.set(token, count - 1);
+  }
+  return true;
+}
+
 function resolveCellAnchor(tables, cellAnchor) {
   const { tableIndex, rowIndex, cellIndex } = cellAnchor || {};
   const table = Number.isInteger(tableIndex) ? tables[tableIndex] : null;
@@ -444,8 +492,8 @@ function insertAnchorAtParagraphStart(paragraph, run, wordNs) {
   paragraph.insertBefore(run, firstContent || null);
 }
 
-/** Insert floating images using either page-relative or selected-table-cell anchors. */
-export async function addImagesToDocx(input, placements, assetList) {
+/** Insert floating images using page/cell anchors and optional text-dependent placement rules. */
+export async function addImagesToDocx(input, placements, assetList, { conditionCellAnchor = null, onConditionResult } = {}) {
   const zip = await JSZip.loadAsync(input);
   const documentEntry = zip.file('word/document.xml');
   if (!documentEntry) throw new Error('В файле отсутствует word/document.xml — это не поддерживаемый DOCX.');
@@ -489,7 +537,39 @@ export async function addImagesToDocx(input, placements, assetList) {
   };
 
   const normalizedPlacements = placements.map((placement) => ({ ...placement }));
-  for (const placement of normalizedPlacements) {
+  const conditionalPlacements = normalizedPlacements.filter((placement) => placement.condition);
+  let applicablePlacements = normalizedPlacements;
+  if (conditionalPlacements.length) {
+    const unconditionalPlacements = normalizedPlacements.filter((placement) => !placement.condition);
+    let conditionCellText = '';
+    let issue = '';
+    if (!conditionCellAnchor) {
+      issue = 'Не выбрана ячейка таблицы с ФИО.';
+    } else {
+      try {
+        const { cell } = resolveCellAnchor(analysis.tables, conditionCellAnchor);
+        conditionCellText = getTableCellText(cell, wordNs);
+      } catch (error) {
+        issue = `Не удалось прочитать выбранную ячейку ФИО: ${error.message || 'ячейка не найдена.'}`;
+      }
+    }
+    const matchedPlacements = issue
+      ? []
+      : conditionalPlacements.filter((placement) => matchesFioCondition(
+        conditionCellText,
+        placement.condition?.matchText,
+      ));
+    const skippedPlacements = conditionalPlacements.filter((placement) => !matchedPlacements.includes(placement));
+    applicablePlacements = [...unconditionalPlacements, ...matchedPlacements];
+    onConditionResult?.({
+      cellText: conditionCellText,
+      matchedPlacements,
+      skippedPlacements,
+      issue,
+    });
+  }
+
+  for (const placement of applicablePlacements) {
     const asset = assetById.get(placement.assetId);
     if (!asset) throw new Error(`Не найдено изображение «${placement.assetName || placement.assetId}».`);
 

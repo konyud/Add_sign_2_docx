@@ -279,7 +279,21 @@
             </div>
             <div class="placement-tools" id="placementTools" hidden>
               <span class="placement-selected-dot"></span>
-              <span class="selected-placement-label">Выбранное изображение</span>
+              <label class="placement-picker-control" for="placementSelect">
+                <span class="visually-hidden">Выбрать размещение</span>
+                <select id="placementSelect" aria-label="Выбрать размещение"></select>
+              </label>
+              <label class="placement-mode-control" for="placementModeSelect">
+                <span>Вставка</span>
+                <select id="placementModeSelect">
+                  <option value="always">Всегда</option>
+                  <option value="condition">По ФИО</option>
+                </select>
+              </label>
+              <label class="placement-condition-control" id="placementConditionField" hidden>
+                <span>Фамилия</span>
+                <input id="placementConditionText" type="text" autocomplete="off" placeholder="Например, Иванов" />
+              </label>
               <label class="width-control" for="placementWidth"><span>Размер</span><input id="placementWidth" type="range" min="8" max="48" step="1" value="22" /><b id="placementWidthLabel">22%</b></label>
               <button id="deletePlacementButton" class="delete-placement-button" type="button"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3.5 5h11M7 5V3.5h4V5m-6.5 0 .6 9.4c0 .7.6 1.1 1.2 1.1h5.4c.7 0 1.2-.4 1.2-1.1l.6-9.4M7.5 8v4.4m3-4.4v4.4"/></svg>Удалить</button>
             </div>
@@ -287,6 +301,12 @@
               <button id="tableAnchorButton" class="table-anchor-button" type="button">Выбрать ячейку</button>
               <span class="table-anchor-status" id="tableAnchorStatus" hidden></span>
               <button id="clearTableAnchorButton" class="clear-table-anchor-button" type="button" hidden>Сбросить</button>
+              <div id="conditionCellControls" class="condition-cell-controls" hidden>
+                <span>Ячейка ФИО:</span>
+                <button id="conditionCellButton" class="condition-cell-button" type="button">Выбрать</button>
+                <span class="condition-cell-status" id="conditionCellStatus"></span>
+                <button id="clearConditionCellButton" class="clear-table-anchor-button" type="button" hidden>Сбросить</button>
+              </div>
               <button id="restorePdfPreviewButton" class="restore-pdf-preview-button" type="button" hidden>Точный PDF</button>
             </div>
             <div class="placement-count" id="placementCount"><strong>0</strong> размещений</div>
@@ -302,7 +322,7 @@
         <h2>Как добавить подпись</h2>
         <ol>
           <li><b>Выберите папку.</b> Приложение найдёт DOC/DOCX/ODT и PowerPoint/Impress-презентации PPT/PPTX/ODP во всех подпапках. DOC и ODT локально преобразуются в DOCX через LibreOffice; исходники остаются без изменений.</li>
-          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Для таблицы выберите ячейку внизу предпросмотра; если ячейки в файле нет, включённый резерв размещает все изображения по координатам страницы и создаёт PDF при доступном экспорте (в удалённом превью нужен включённый экспорт Word).</li>
+          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. У каждого размещения можно выбрать режим «Всегда» или «По ФИО», указать фамилию и собственную позицию; ячейку таблицы с ФИО выберите внизу предпросмотра. Если целевой ячейки для вставки нет в файле, включённый резерв размещает изображения по координатам страницы и создаёт PDF при доступном экспорте (в удалённом превью нужен включённый экспорт Word).</li>
           <li><b>Выберите формат и движок.</b> Для PDF документов Word выберите Microsoft Word или LibreOffice. PDF презентаций и преобразование DOC/ODT в DOCX выполняются через LibreOffice. Копии DOC и ODT с изображениями сохраняются как DOCX; каждая презентация получает отдельный PDF с пометкой «(PowerPoint)». Отключите «Копия Word с изображениями» и включите PDF, чтобы оставить только PDF; CSV-журнал будет в папке результатов или ZIP.</li>
           <li><b>Выберите место сохранения и соберите результат.</b> По умолчанию скачивается ZIP. Для прямой записи выберите любой диск и папку кнопкой «Выбрать диск и папку…», включите «Сохранять сразу в папку» и запустите обработку; подпапки документов сохранятся. Исходники не перезаписываются. Если не удалась вставка изображений, сохранение DOCX или запрошенного PDF, после обработки появится кнопка копирования проблемных исходников в выбранную вами папку с сохранением подпапок.</li>
         </ol>

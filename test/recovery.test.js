@@ -29,6 +29,15 @@ test('collects Word sources with failed insertion, DOCX saving, or requested PDF
   );
 });
 
+test('includes sources where conditional placement could not be evaluated from the selected FIO cell', () => {
+  const partial = { name: 'missing-table.docx' };
+  const rows = new Map([[partial, wordRow({
+    insertionResult: 'Вставлено без условных изображений (ячейка ФИО не найдена)',
+  })]]);
+
+  assert.deepEqual(collectFailedSourceFiles([partial], [], rows), [partial]);
+});
+
 test('does not mark an unrequested fallback PDF as a failure, but includes a failed requested fallback', () => {
   const fallbackSucceeded = { name: 'fallback-ok.docx' };
   const fallbackFailed = { name: 'fallback-failed.docx' };

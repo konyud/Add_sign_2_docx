@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
-import { addImagesToDocx, analyzeWordXml, pageCoordinateFallbackPlacements } from '../src/docx.js';
+import {
+  addImagesToDocx,
+  analyzeWordXml,
+  getTableCellText,
+  matchesFioCondition,
+  pageCoordinateFallbackPlacements,
+} from '../src/docx.js';
 
 globalThis.DOMParser = DOMParser;
 globalThis.XMLSerializer = XMLSerializer;
@@ -33,6 +39,15 @@ const tableDocumentXml = `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:bod
   <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
 </w:body></w:document>`;
 
+function namedTableDocumentXml(name) {
+  return `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>
+    <w:p><w:r><w:t>Проверка условной вставки</w:t></w:r></w:p>
+    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>${name}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:t>Текст после таблицы</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+  </w:body></w:document>`;
+}
+
 async function makeInputDocx(xml = documentXml) {
   const zip = new JSZip();
   zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="${CT_NS}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
@@ -54,6 +69,127 @@ function imageAsset() {
     file: { arrayBuffer: async () => png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength) },
   };
 }
+
+function imageAssetWithId(id, name) {
+  return { ...imageAsset(), id, name };
+}
+
+test('reads a FIO cell and matches surnames across initials, order, spacing, and case', () => {
+  const xml = new DOMParser().parseFromString(
+    `<w:document xmlns:w="${W_NS}"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>И.</w:t><w:tab/><w:t>И. Иванов</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,
+    'application/xml',
+  );
+  const cell = xml.getElementsByTagNameNS(W_NS, 'tc')[0];
+  assert.equal(getTableCellText(cell), 'И. И. Иванов');
+  const paragraphsXml = new DOMParser().parseFromString(
+    `<w:tc xmlns:w="${W_NS}"><w:p><w:r><w:t>Иванов</w:t></w:r></w:p><w:p><w:r><w:t>И.И.</w:t></w:r></w:p></w:tc>`,
+    'application/xml',
+  );
+  const paragraphCellText = getTableCellText(paragraphsXml.documentElement);
+  assert.equal(paragraphCellText, 'Иванов И.И.');
+  assert.equal(matchesFioCondition(paragraphCellText, 'Иванов'), true);
+  for (const value of ['И.И. Иванов', 'И. И. Иванов', 'Иванов И.И.', 'и.и. иванов']) {
+    assert.equal(matchesFioCondition(value, 'Иванов'), true, value);
+  }
+  assert.equal(matchesFioCondition('Иванов И.И.', 'И. И. Иванов'), true);
+  assert.equal(matchesFioCondition('Петров И.И.', 'Иванов'), false);
+  assert.equal(matchesFioCondition('И.И. Иванов', ''), false);
+});
+
+test('inserts each matching conditional placement at its own position and keeps unconditional ones', async () => {
+  const assets = [
+    imageAssetWithId('always', 'Всегда.png'),
+    imageAssetWithId('ivanov', 'Иванов.png'),
+    imageAssetWithId('initials', 'Инициалы.png'),
+    imageAssetWithId('petrov', 'Петров.png'),
+  ];
+  const placements = [
+    { id: 'always-placement', assetId: 'always', pageIndex: 0, x: 0.12, y: 0.2, width: 0.1 },
+    { id: 'ivanov-placement', assetId: 'ivanov', pageIndex: 0, x: 0.34, y: 0.4, width: 0.12, condition: { matchText: 'Иванов' } },
+    { id: 'initials-placement', assetId: 'initials', pageIndex: 0, x: 0.66, y: 0.7, width: 0.14, condition: { matchText: 'И. И. Иванов' } },
+    { id: 'petrov-placement', assetId: 'petrov', pageIndex: 0, x: 0.84, y: 0.8, width: 0.16, condition: { matchText: 'Петров' } },
+  ];
+  let result;
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedTableDocumentXml('Иванов И.И.')),
+    placements,
+    assets,
+    {
+      conditionCellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 0 },
+      onConditionResult: (value) => { result = value; },
+    },
+  );
+  const zip = await JSZip.loadAsync(output);
+  const xmlText = await zip.file('word/document.xml').async('string');
+  const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
+  const anchors = Array.from(xml.getElementsByTagNameNS(WP_NS, 'anchor'));
+  assert.equal(anchors.length, 3, 'unconditional placement and both matching rules should be inserted');
+  const horizontalPositions = anchors.map((anchor) => anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
+    .getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent);
+  assert.equal(new Set(horizontalPositions).size, 3, 'placements preserve their independent horizontal positions');
+  assert.deepEqual(result.matchedPlacements.map((placement) => placement.id), ['ivanov-placement', 'initials-placement']);
+  assert.deepEqual(result.skippedPlacements.map((placement) => placement.id), ['petrov-placement']);
+  assert.equal(result.issue, '');
+  const mediaFiles = Object.keys(zip.files).filter((name) => name.startsWith('word/media/') && !zip.files[name].dir);
+  assert.equal(mediaFiles.length, 3, 'the nonmatching asset should not be embedded');
+});
+
+test('keeps unconditional images and reports when a document lacks the selected FIO cell', async () => {
+  let result;
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedTableDocumentXml('Иванов И.И.')),
+    [
+      { id: 'always-placement', assetId: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
+      { id: 'conditional-placement', assetId: 'conditional', pageIndex: 0, x: 0.4, y: 0.5, width: 0.1, condition: { matchText: 'Иванов' } },
+    ],
+    [imageAssetWithId('always', 'Всегда.png'), imageAssetWithId('conditional', 'Иванов.png')],
+    {
+      conditionCellAnchor: { tableIndex: 2, rowIndex: 0, cellIndex: 0 },
+      onConditionResult: (value) => { result = value; },
+    },
+  );
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 1);
+  assert.equal(result.matchedPlacements.length, 0);
+  assert.equal(result.skippedPlacements.length, 1);
+  assert.match(result.issue, /таблица 3/);
+});
+
+test('chooses conditional images per document from the selected cell while preserving always-on placements', async () => {
+  const assets = [
+    imageAssetWithId('always', 'Всегда.png'),
+    imageAssetWithId('ivanov', 'Иванов.png'),
+    imageAssetWithId('petrov', 'Петров.png'),
+  ];
+  const placements = [
+    { id: 'always-placement', assetId: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
+    { id: 'ivanov-placement', assetId: 'ivanov', pageIndex: 0, x: 0.3, y: 0.4, width: 0.1, condition: { matchText: 'Иванов' } },
+    { id: 'petrov-placement', assetId: 'petrov', pageIndex: 0, x: 0.6, y: 0.7, width: 0.1, condition: { matchText: 'Петров' } },
+  ];
+  const selectedCell = { tableIndex: 0, rowIndex: 0, cellIndex: 0 };
+  for (const [fio, expectedConditionalAsset] of [
+    ['И. И. Иванов', 'ivanov'],
+    ['Петров И.И.', 'petrov'],
+  ]) {
+    let conditionResult;
+    const output = await addImagesToDocx(
+      await makeInputDocx(namedTableDocumentXml(fio)),
+      placements,
+      assets,
+      {
+        conditionCellAnchor: selectedCell,
+        onConditionResult: (value) => { conditionResult = value; },
+      },
+    );
+    const zip = await JSZip.loadAsync(output);
+    const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+    assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 2);
+    assert.equal(Object.keys(zip.files).filter((name) => name.startsWith('word/media/') && !zip.files[name].dir).length, 2);
+    assert.deepEqual(conditionResult.matchedPlacements.map((placement) => placement.assetId), [expectedConditionalAsset]);
+    assert.equal(conditionResult.skippedPlacements.length, 1);
+  }
+});
 
 test('analyzes explicit page breaks and page size', async () => {
   const xml = new DOMParser().parseFromString(documentXml, 'application/xml');
