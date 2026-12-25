@@ -5,6 +5,7 @@ import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import {
   addImagesToDocx,
   analyzeWordXml,
+  getRightCellConditionAnchor,
   getTableCellText,
   matchesFioCondition,
   pageCoordinateFallbackPlacements,
@@ -44,6 +45,17 @@ function namedTableDocumentXml(name) {
     <w:p><w:r><w:t>Проверка условной вставки</w:t></w:r></w:p>
     <w:tbl><w:tr><w:tc><w:p><w:r><w:t>${name}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
     <w:p><w:r><w:t>Текст после таблицы</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+  </w:body></w:document>`;
+}
+
+function namedRowsDocumentXml(firstName, secondName, explicitName = '') {
+  return `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>
+    <w:p><w:r><w:t>Проверка источников фамилии по отдельным позициям</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>Позиция A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>${firstName}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>${explicitName}</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Позиция B</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>${secondName}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t></w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
     <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
   </w:body></w:document>`;
 }
@@ -152,6 +164,68 @@ test('selects one surname-matched file per independent position and preserves it
   assert.deepEqual(await embeddedAssetIds(zip), ['always', 'initials', 'ivanov']);
 });
 
+test('uses the cell to the right by default and honors a different source cell per position', async () => {
+  const templateXml = new DOMParser().parseFromString(
+    namedRowsDocumentXml('И. И. Иванов', 'Сидоров С.С.', 'Петров П.П.'),
+    'application/xml',
+  );
+  const templateAnalysis = analyzeWordXml(templateXml);
+  const positionATarget = { tableIndex: 0, rowIndex: 0, cellIndex: 0 };
+  const positionBTarget = { tableIndex: 0, rowIndex: 1, cellIndex: 0 };
+  const defaultSource = getRightCellConditionAnchor(positionATarget, templateAnalysis.tables, W_NS);
+  const explicitSource = {
+    tableIndex: 0,
+    rowIndex: 0,
+    cellIndex: 2,
+    source: 'explicit',
+    sampleText: getTableCellText(templateAnalysis.tables[0].rows[0].cells[2], W_NS),
+  };
+  assert.deepEqual(defaultSource, {
+    tableIndex: 0,
+    rowIndex: 0,
+    cellIndex: 1,
+    source: 'right',
+    sampleText: 'И. И. Иванов',
+  });
+  assert.equal(getRightCellConditionAnchor({ tableIndex: 0, rowIndex: 0, cellIndex: 2 }, templateAnalysis.tables, W_NS), null);
+
+  const assets = [
+    imageAssetWithId('always', 'Всегда.png'),
+    imageAssetWithId('ivanov', 'Иванов.png'),
+    imageAssetWithId('petrov', 'Петров.png'),
+    imageAssetWithId('fallback-a', 'Запасное A.png'),
+    imageAssetWithId('fallback-b', 'Запасное B.png'),
+  ];
+  const placements = [
+    { id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.1, y: 0.1, width: 0.1 },
+    {
+      id: 'position-a', assetId: 'fallback-a', mode: 'condition', pageIndex: 0, x: 0.3, y: 0.4, width: 0.1,
+      cellAnchor: { ...positionATarget },
+      conditionCellAnchor: defaultSource,
+      condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }] },
+    },
+    {
+      id: 'position-b', assetId: 'fallback-b', mode: 'condition', pageIndex: 0, x: 0.7, y: 0.6, width: 0.1,
+      cellAnchor: { ...positionBTarget },
+      conditionCellAnchor: explicitSource,
+      condition: { rules: [{ matchText: 'Петров', assetId: 'petrov' }] },
+    },
+  ];
+  let result;
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedRowsDocumentXml('И. И. Иванов', 'Сидоров С.С.', 'Петров П.П.')),
+    placements,
+    assets,
+    { onConditionResult: (value) => { result = value; } },
+  );
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 3);
+  assert.deepEqual(result.selections.map((selection) => selection.assetId), ['ivanov', 'petrov']);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(await embeddedAssetIds(zip), ['always', 'ivanov', 'petrov']);
+});
+
 test('keeps a position unconditional even if it retains unused FIO rules', async () => {
   const assets = [imageAssetWithId('always', 'Всегда.png'), imageAssetWithId('mapped', 'По правилу.png')];
   const output = await addImagesToDocx(
@@ -221,6 +295,9 @@ test('uses fallback images and reports when a document lacks the selected FIO ce
   assert.equal(xml.getElementsByTagNameNS(WP_NS, 'anchor').length, 2);
   assert.equal(result.selections[0].assetId, 'fallback');
   assert.equal(result.selections[0].usedFallback, true);
+  assert.equal(result.issues.length, 1);
+  assert.equal(result.issues[0].placement.id, 'conditional-position');
+  assert.match(result.issues[0].issue, /таблица 3/);
   assert.deepEqual(await embeddedAssetIds(zip), ['always', 'fallback']);
   assert.match(result.issue, /таблица 3/);
 });

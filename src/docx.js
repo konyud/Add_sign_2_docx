@@ -433,6 +433,20 @@ export function getTableCellText(cell, wordNs = W_NS) {
   return text.join('').replace(/\s+/g, ' ').trim();
 }
 
+export function getRightCellConditionAnchor(targetAnchor, tables, wordNs = W_NS) {
+  const { tableIndex, rowIndex, cellIndex } = targetAnchor || {};
+  if (![tableIndex, rowIndex, cellIndex].every(Number.isInteger)) return null;
+  const cell = tables?.[tableIndex]?.rows?.[rowIndex]?.cells?.[cellIndex + 1];
+  if (!cell) return null;
+  return {
+    tableIndex,
+    rowIndex,
+    cellIndex: cellIndex + 1,
+    source: 'right',
+    sampleText: getTableCellText(cell, wordNs),
+  };
+}
+
 function fioTokens(value) {
   return String(value || '')
     .normalize('NFKC')
@@ -544,38 +558,40 @@ export async function addImagesToDocx(input, placements, assetList, { conditionC
   const conditionalPlacements = normalizedPlacements.filter(isConditionalPlacement);
   let applicablePlacements = normalizedPlacements;
   if (conditionalPlacements.length) {
-    let conditionCellText = '';
-    let issue = '';
-    if (!conditionCellAnchor) {
-      issue = 'Не выбрана ячейка таблицы с ФИО.';
-    } else {
-      try {
-        const { cell } = resolveCellAnchor(analysis.tables, conditionCellAnchor);
-        conditionCellText = getTableCellText(cell, wordNs);
-      } catch (error) {
-        issue = `Не удалось прочитать выбранную ячейку ФИО: ${error.message || 'ячейка не найдена.'}`;
-      }
-    }
-
     const selections = [];
     const selectedPlacementById = new Map();
     for (const placement of conditionalPlacements) {
+      const sourceCellAnchor = placement.conditionCellAnchor || conditionCellAnchor;
+      let conditionCellText = '';
+      let issue = '';
+      if (!sourceCellAnchor) {
+        issue = 'Не выбрана ячейка таблицы с ФИО.';
+      } else {
+        try {
+          const { cell } = resolveCellAnchor(analysis.tables, sourceCellAnchor);
+          conditionCellText = getTableCellText(cell, wordNs);
+        } catch (error) {
+          issue = `Не удалось прочитать выбранную ячейку ФИО: ${error.message || 'ячейка не найдена.'}`;
+        }
+      }
+
       const rules = Array.isArray(placement.condition?.rules) ? placement.condition.rules : [];
       const matchedRule = issue
         ? null
-        : rules.find((rule) => rule.assetId && matchesFioCondition(conditionCellText, rule.matchText)) || null;
+        : rules.find((rule) => rule?.assetId && matchesFioCondition(conditionCellText, rule.matchText)) || null;
       const assetId = matchedRule?.assetId || placement.assetId;
       const selectedPlacement = { ...placement, assetId };
-      selections.push({ placement, assetId, matchedRule, usedFallback: !matchedRule });
+      selections.push({ placement, assetId, matchedRule, usedFallback: !matchedRule, issue });
       selectedPlacementById.set(placement.id, selectedPlacement);
     }
     applicablePlacements = normalizedPlacements.map((placement) => (
       isConditionalPlacement(placement) ? selectedPlacementById.get(placement.id) : placement
     ));
+    const issues = selections.filter((selection) => selection.issue);
     onConditionResult?.({
-      cellText: conditionCellText,
       selections,
-      issue,
+      issues,
+      issue: issues.map((selection) => selection.issue).join('; '),
     });
   }
 

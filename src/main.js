@@ -2,7 +2,7 @@ import { renderAsync } from 'docx-preview';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
-import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension, getTableCellText, pageCoordinateFallbackPlacements } from './docx.js';
+import { addImagesToDocx, analyzeWordXml, getRightCellConditionAnchor, getSupportedImageExtension, getTableCellText, pageCoordinateFallbackPlacements } from './docx.js';
 import { buildProcessingLogCsv } from './log.js';
 import { copyFilesToDirectory, reserveUniqueFilePathInDirectory, writeFileToDirectory } from './output.js';
 import { presentationPdfOutputPath, reservePresentationPdfOutputPath, siblingPdfOutputPath, wordDocxOutputPath } from './file-paths.js';
@@ -32,7 +32,6 @@ const state = {
   cellSelectionMode: false,
   conditionCellSelectionMode: false,
   selectedCellAnchor: null,
-  conditionCellAnchor: null,
   tableTargetMappingError: null,
   sampleFile: null,
   wordAnalysis: null,
@@ -520,7 +519,7 @@ function updateProcessButton() {
     const rules = Array.isArray(placement.condition?.rules) ? placement.condition.rules : [];
     return rules.some((rule) => !state.assets.some((asset) => asset.id === rule.assetId));
   });
-  const needsConditionCell = conditionalPlacements.length > 0 && !state.conditionCellAnchor;
+  const needsConditionCell = conditionalPlacements.some((placement) => !placement.conditionCellAnchor);
   const hasWordPlacement = state.placements.length > 0 && state.assets.length > 0 && state.sampleFile && state.wordAnalysis
     && !hasInvalidConditionalRules && !hasMissingPlacementAsset && !needsConditionCell
     && state.placements.every((placement) => placement.cellAnchor || placement.pageIndex < state.wordAnalysis.pageCount);
@@ -591,7 +590,7 @@ function updateProcessButton() {
   } else if (hasWordFiles && needsConditionCell && state.tableTargetMappingError) {
     elements.runHint.textContent = state.tableTargetMappingError;
   } else if (hasWordFiles && needsConditionCell) {
-    elements.runHint.textContent = 'Нажмите «Выбрать» рядом с «Ячейка ФИО» и укажите ячейку с фамилией в образце.';
+    elements.runHint.textContent = 'У каждой позиции «По ФИО» должен быть источник фамилии: для ячейки вставки справа он подставляется автоматически; если источника нет или нужна другая ячейка, выберите её вручную.';
   } else if (hasWordFiles && !elements.keepDocxOption.checked && !canMakeWordPdf) {
     elements.runHint.textContent = 'Чтобы получить только PDF, включите «PDF для документов Word» и выберите доступный движок: Microsoft Word или LibreOffice.';
   } else if (hasWordFiles && elements.cellFallbackOption.checked && state.placements.some((placement) => placement.cellAnchor) && !hasWordPdfEngine()) {
@@ -760,6 +759,10 @@ function getSelectedPlacement() {
   return state.placements.find((placement) => placement.id === state.selectedPlacementId) || null;
 }
 
+function getSelectedConditionCellAnchor() {
+  return getSelectedPlacement()?.conditionCellAnchor || null;
+}
+
 function selectPlacement(placementId) {
   const placement = state.placements.find((item) => item.id === placementId);
   if (!placement) return;
@@ -816,14 +819,26 @@ function cellAnchorKey(anchor) {
   return `${anchor.tableIndex}:${anchor.rowIndex}:${anchor.cellIndex}`;
 }
 
+function makeConditionCellAnchor(tableIndex, rowIndex, cellIndex, source = 'explicit') {
+  const cell = state.wordAnalysis?.tables?.[tableIndex]?.rows?.[rowIndex]?.cells?.[cellIndex];
+  if (!cell) return null;
+  const sampleText = getTableCellText(cell, state.wordAnalysis.wordNs).replace(/\s+/g, ' ').trim();
+  return { tableIndex, rowIndex, cellIndex, source, sampleText };
+}
+
+function defaultConditionCellAnchorForTarget(targetAnchor) {
+  return getRightCellConditionAnchor(targetAnchor, state.wordAnalysis?.tables, state.wordAnalysis?.wordNs);
+}
+
 function refreshCellAnchorClasses() {
   const mount = elements.docxPreviewMount;
+  const conditionCellAnchor = getSelectedConditionCellAnchor();
   mount.classList.toggle('cell-anchor-mode', state.cellSelectionMode);
   mount.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
   for (const cell of mount.querySelectorAll('.cell-anchor-target')) {
     const key = cell.dataset.cellAnchorKey;
     const matchesAnchor = state.selectedCellAnchor && key === cellAnchorKey(state.selectedCellAnchor);
-    const matchesCondition = state.conditionCellAnchor && key === cellAnchorKey(state.conditionCellAnchor);
+    const matchesCondition = conditionCellAnchor && key === cellAnchorKey(conditionCellAnchor);
     cell.classList.toggle('cell-anchor-selected', Boolean(matchesAnchor));
     cell.classList.toggle('condition-cell-selected', Boolean(matchesCondition));
   }
@@ -831,9 +846,11 @@ function refreshCellAnchorClasses() {
 
 function updateTableAnchorControls() {
   const hasTables = Boolean(state.sampleFile && state.wordAnalysis?.tables?.length);
-  const hasConditionalPlacements = state.placements.some(isConditionalPlacement);
+  const selectedPlacement = getSelectedPlacement();
+  const hasSelectedConditionalPlacement = isConditionalPlacement(selectedPlacement);
+  const conditionCellAnchor = selectedPlacement?.conditionCellAnchor || null;
   elements.tableAnchorControls.hidden = !hasTables;
-  elements.conditionCellControls.hidden = !hasConditionalPlacements;
+  elements.conditionCellControls.hidden = !hasSelectedConditionalPlacement;
   if (!hasTables) return;
 
   elements.tableAnchorButton.disabled = state.processing || state.copyingFailedFiles || state.previewLoading || Boolean(state.tableTargetMappingError);
@@ -858,19 +875,24 @@ function updateTableAnchorControls() {
   elements.clearTableAnchorButton.hidden = !state.selectedCellAnchor;
   elements.clearTableAnchorButton.disabled = state.processing || state.copyingFailedFiles;
 
-  elements.conditionCellButton.disabled = state.processing || state.copyingFailedFiles || state.previewLoading || Boolean(state.tableTargetMappingError);
+  elements.conditionCellButton.disabled = state.processing || state.copyingFailedFiles || state.previewLoading || Boolean(state.tableTargetMappingError) || !hasSelectedConditionalPlacement;
   elements.conditionCellButton.setAttribute('aria-pressed', String(state.conditionCellSelectionMode));
+  elements.conditionCellButton.title = selectedPlacement?.cellAnchor
+    ? 'Для вставки в ячейку источник ФИО по умолчанию — соседняя справа. Нажмите, чтобы выбрать другую.'
+    : 'Выберите ячейку, из которой брать фамилию для этой позиции.';
   elements.conditionCellButton.textContent = state.conditionCellSelectionMode
     ? 'Отменить выбор'
-    : state.conditionCellAnchor ? 'Выбрать другую' : 'Выбрать';
+    : conditionCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку ФИО';
   const conditionStatus = state.conditionCellSelectionMode
-    ? 'Нажмите ячейку с ФИО'
-    : state.conditionCellAnchor
-      ? `Т${state.conditionCellAnchor.tableIndex + 1} · стр. ${state.conditionCellAnchor.rowIndex + 1} · яч. ${state.conditionCellAnchor.cellIndex + 1}${state.conditionCellAnchor.sampleText ? ` · ${state.conditionCellAnchor.sampleText}` : ''}`
-      : 'не выбрана';
+    ? 'Нажмите ячейку с фамилией для этой позиции'
+    : conditionCellAnchor
+      ? `Т${conditionCellAnchor.tableIndex + 1} · стр. ${conditionCellAnchor.rowIndex + 1} · яч. ${conditionCellAnchor.cellIndex + 1}${conditionCellAnchor.source === 'right' ? ' · справа' : conditionCellAnchor.source === 'explicit' ? ' · выбрана вручную' : ''}${conditionCellAnchor.sampleText ? ` · ${conditionCellAnchor.sampleText}` : ''}`
+      : selectedPlacement?.cellAnchor
+        ? 'ячейка справа не найдена; укажите источник вручную'
+        : 'не выбрана';
   elements.conditionCellStatus.textContent = conditionStatus;
   elements.conditionCellStatus.title = conditionStatus;
-  elements.clearConditionCellButton.hidden = !state.conditionCellAnchor;
+  elements.clearConditionCellButton.hidden = !conditionCellAnchor || conditionCellAnchor.source !== 'explicit';
   elements.clearConditionCellButton.disabled = state.processing || state.copyingFailedFiles;
   elements.restorePdfPreviewButton.hidden = !(state.pdfDocument && state.previewMode === 'docx');
   elements.restorePdfPreviewButton.disabled = state.processing || state.copyingFailedFiles || state.previewLoading;
@@ -944,21 +966,24 @@ function mapPreviewTableCells() {
 }
 
 function chooseConditionCell(target) {
-  const sampleText = getTableCellText(target.sourceCell, state.wordAnalysis.wordNs).replace(/\s+/g, ' ').trim();
-  state.conditionCellAnchor = {
-    tableIndex: target.tableIndex,
-    rowIndex: target.rowIndex,
-    cellIndex: target.cellIndex,
-    sampleText,
-  };
+  const placement = getSelectedPlacement();
+  const anchor = makeConditionCellAnchor(target.tableIndex, target.rowIndex, target.cellIndex, 'explicit');
+  if (!isConditionalPlacement(placement) || !anchor) {
+    state.conditionCellSelectionMode = false;
+    refreshCellAnchorClasses();
+    updateTableAnchorControls();
+    showToast('Сначала выберите условную позицию, затем ячейку с фамилией.', 'error');
+    return;
+  }
+  placement.conditionCellAnchor = anchor;
   state.conditionCellSelectionMode = false;
   state.cellSelectionMode = false;
   invalidateResults();
   refreshCellAnchorClasses();
   updateTableAnchorControls();
-  showToast(sampleText
-    ? `Ячейка условия выбрана: «${sampleText.slice(0, 70)}».`
-    : 'Ячейка условия выбрана, но в ней нет текста.');
+  showToast(anchor.sampleText
+    ? `Для этой позиции выбрана ячейка ФИО: «${anchor.sampleText.slice(0, 70)}».`
+    : 'Ячейка ФИО для этой позиции выбрана, но в ней нет текста.');
 }
 
 function chooseTableCell(target, cellElement, pageElement) {
@@ -1017,9 +1042,11 @@ function clearTableAnchor() {
 }
 
 function clearConditionCellAnchor() {
+  const placement = getSelectedPlacement();
+  if (!placement || !isConditionalPlacement(placement)) return;
   state.conditionCellSelectionMode = false;
   state.cellSelectionMode = false;
-  state.conditionCellAnchor = null;
+  placement.conditionCellAnchor = defaultConditionCellAnchorForTarget(placement.cellAnchor);
   invalidateResults();
   refreshCellAnchorClasses();
   updateTableAnchorControls();
@@ -1356,6 +1383,7 @@ function addPlacement(assetId, coordinates = null) {
   width = Math.max(0.08, Math.min(width, maxWidthForTallImage));
   if (cellAnchor?.cellWidthRatio) width = Math.min(width, Math.max(0.08, cellAnchor.cellWidthRatio * 0.82));
   const imageHeight = width * pageDimensions.width / Math.max(1, pageDimensions.height) / asset.aspectRatio;
+  const defaultFioCellAnchor = defaultConditionCellAnchorForTarget(cellAnchor);
   const placement = {
     id: crypto.randomUUID(),
     assetId,
@@ -1369,6 +1397,7 @@ function addPlacement(assetId, coordinates = null) {
       : coordinates?.center ? coordinates.y - imageHeight / 2 : coordinates?.y ?? 0.74,
     width,
     ...(cellAnchor ? { cellAnchor } : {}),
+    ...(defaultFioCellAnchor ? { conditionCellAnchor: defaultFioCellAnchor } : {}),
   };
   clampPlacement(placement, asset, pageDimensions);
   invalidateResults();
@@ -1452,7 +1481,6 @@ function setSampleFile(file) {
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
   state.selectedCellAnchor = null;
-  state.conditionCellAnchor = null;
   state.tableTargetMappingError = null;
   elements.docxStyles.replaceChildren();
   elements.docxPreviewMount.replaceChildren();
@@ -1746,7 +1774,6 @@ function processSourceFolder(files) {
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
   state.selectedCellAnchor = null;
-  state.conditionCellAnchor = null;
   state.tableTargetMappingError = null;
   state.lastZipBlob = null;
   state.lastResult = null;
@@ -2202,8 +2229,8 @@ async function processBatch() {
     showToast('Проверьте настройки каждой позиции: добавьте пары «фамилия → файл» и выберите файл по умолчанию.', 'error');
     return;
   }
-  if (state.wordFiles.length && conditionalPlacements.length && !state.conditionCellAnchor) {
-    showToast('Выберите ячейку таблицы, из которой брать ФИО.', 'error');
+  if (state.wordFiles.length && conditionalPlacements.some((placement) => !placement.conditionCellAnchor)) {
+    showToast('Укажите источник фамилии для каждой условной позиции: справа от ячейки вставки он подставляется автоматически, если такая ячейка есть.', 'error');
     return;
   }
   if (state.wordFiles.length && (!state.wordAnalysis || state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= state.wordAnalysis.pageCount))) {
@@ -2240,7 +2267,6 @@ async function processBatch() {
   const wordFiles = [...state.wordFiles];
   const powerPointFiles = [...state.powerPointFiles];
   const placements = state.placements.map((placement) => ({ ...placement }));
-  const conditionCellAnchor = state.conditionCellAnchor ? { ...state.conditionCellAnchor } : null;
   const assets = [...state.assets];
   const zip = directSave ? null : new JSZip();
   const usedOutputPaths = new Set();
@@ -2466,7 +2492,7 @@ async function processBatch() {
         let fallbackUsed = false;
         let fallbackAttempted = false;
         let conditionResultRecorded = false;
-        const onConditionResult = ({ selections, issue }) => {
+        const onConditionResult = ({ selections, issues }) => {
           if (conditionResultRecorded || !conditionalPlacements.length) return;
           conditionResultRecorded = true;
           const fallbackSelections = selections.filter((selection) => selection.usedFallback);
@@ -2475,9 +2501,13 @@ async function processBatch() {
             const index = placements.findIndex((item) => item.id === selection.placement.id);
             return `позиция ${index + 1}: ${asset?.name || 'файл по умолчанию'}`;
           }).join(', ');
-          if (issue) {
-            const message = `Ячейка ФИО не прочитана; использованы файлы по умолчанию (${issue})`;
-            appendLogNote(logRow, `${message}${fallbackNames ? `: ${fallbackNames}` : ''}`);
+          if (issues.length) {
+            const issueNotes = issues.map((selection) => {
+              const index = placements.findIndex((item) => item.id === selection.placement.id);
+              return `позиция ${index + 1}: ${selection.issue}`;
+            }).join('; ');
+            const message = 'Для некоторых позиций не удалось прочитать ячейку ФИО; использован файл по умолчанию.';
+            appendLogNote(logRow, `${message} ${issueNotes}${fallbackNames ? ` · ${fallbackNames}` : ''}`);
             report.push({ name: requestedPath, status: 'warning', message });
             addResultLine(requestedPath, 'warning', message);
           } else if (fallbackNames) {
@@ -2490,7 +2520,6 @@ async function processBatch() {
           const input = await editableFile.arrayBuffer();
           try {
             modified = await addImagesToDocx(input, placements, assets, {
-              conditionCellAnchor,
               onConditionResult,
             });
           } catch (error) {
@@ -2499,7 +2528,6 @@ async function processBatch() {
             const pagePlacements = pageCoordinateFallbackPlacements(placements);
             try {
               modified = await addImagesToDocx(input, pagePlacements, assets, {
-                conditionCellAnchor,
                 onConditionResult,
               });
               fallbackUsed = true;
@@ -2706,6 +2734,10 @@ async function processBatch() {
 async function activateTableCellSelectionMode(mode) {
   if (state.processing || state.copyingFailedFiles) return;
   const targetSelection = mode === 'target';
+  if (!targetSelection && !isConditionalPlacement(getSelectedPlacement())) {
+    showToast('Выберите условное размещение перед выбором ячейки ФИО.', 'error');
+    return;
+  }
   const active = targetSelection ? state.cellSelectionMode : state.conditionCellSelectionMode;
   if (active) {
     state.cellSelectionMode = false;
