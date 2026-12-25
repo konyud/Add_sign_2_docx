@@ -110,3 +110,28 @@ export async function writeFileToDirectory(rootHandle, relativeName, bytes) {
     throw error;
   }
 }
+
+export async function copyFilesToDirectory(rootHandle, sources, { onProgress } = {}) {
+  const reservedPaths = new Set();
+  const copied = [];
+  const failed = [];
+
+  for (let index = 0; index < sources.length; index += 1) {
+    const source = sources[index];
+    onProgress?.(source, index + 1, sources.length);
+    try {
+      const outputPath = await reserveUniqueFilePathInDirectory(
+        rootHandle,
+        reservedPaths,
+        source.path,
+        'копия',
+      );
+      await writeFileToDirectory(rootHandle, outputPath, source.file);
+      copied.push({ source, outputPath });
+    } catch (error) {
+      failed.push({ source, error });
+    }
+  }
+
+  return { copied, failed };
+}

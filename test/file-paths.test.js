@@ -30,10 +30,11 @@ test('always labels PowerPoint PDF output, whether or not its stem matches Word'
   assert.equal(powerPointPdfOutputPath('04/Brief (PowerPoint).PPTX'), '04/Brief (PowerPoint).pdf');
 });
 
-test('creates separately labeled PDFs for OpenDocument presentations', () => {
-  assert.equal(presentationPdfOutputPath('04/LibreOffice.odp'), '04/LibreOffice (Impress).pdf');
-  assert.equal(presentationPdfOutputPath('04/LibreOffice (Impress).odp'), '04/LibreOffice (Impress).pdf');
-  assert.equal(powerPointPdfOutputPath('04/LibreOffice.odp'), '04/LibreOffice (Impress).pdf');
+test('labels every presentation PDF PowerPoint, including ODP files', () => {
+  assert.equal(presentationPdfOutputPath('04/LibreOffice.odp'), '04/LibreOffice (PowerPoint).pdf');
+  assert.equal(presentationPdfOutputPath('04/LibreOffice (Impress).odp'), '04/LibreOffice (PowerPoint).pdf');
+  assert.equal(presentationPdfOutputPath('04/LibreOffice (PowerPoint 2).odp'), '04/LibreOffice (PowerPoint).pdf');
+  assert.equal(powerPointPdfOutputPath('04/LibreOffice.odp'), '04/LibreOffice (PowerPoint).pdf');
 });
 
 test('numbers duplicate PowerPoint PDFs without repeating the type label', () => {
@@ -44,6 +45,10 @@ test('numbers duplicate PowerPoint PDFs without repeating the type label', () =>
   const next = reservePowerPointPdfOutputPath('04/Brief (PowerPoint).pdf', (candidate) => existing.has(candidate));
   assert.equal(next, '04/Brief (PowerPoint 3).pdf');
 
-  const nextImpress = reservePresentationPdfOutputPath('04/Brief (Impress).pdf', (candidate) => candidate === '04/Brief (Impress).pdf');
-  assert.equal(nextImpress, '04/Brief (Impress 2).pdf');
+  const existingPowerPoint = new Set(['04/Brief (PowerPoint).pdf']);
+  const nextFromOldLabel = reservePresentationPdfOutputPath(
+    '04/Brief (Impress).pdf',
+    (candidate) => existingPowerPoint.has(candidate),
+  );
+  assert.equal(nextFromOldLabel, '04/Brief (PowerPoint 2).pdf');
 });

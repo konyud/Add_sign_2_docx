@@ -4,7 +4,7 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
 import { addImagesToDocx, analyzeWordXml, getSupportedImageExtension, pageCoordinateFallbackPlacements } from './docx.js';
 import { buildProcessingLogCsv } from './log.js';
-import { reserveUniqueFilePathInDirectory, writeFileToDirectory } from './output.js';
+import { copyFilesToDirectory, reserveUniqueFilePathInDirectory, writeFileToDirectory } from './output.js';
 import { presentationPdfOutputPath, reservePresentationPdfOutputPath, siblingPdfOutputPath, wordDocxOutputPath } from './file-paths.js';
 import {
   PRESENTATION_EXTENSIONS,
@@ -13,6 +13,7 @@ import {
   WORD_DOCX_CONVERSION_EXTENSIONS,
 } from './formats.js';
 import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
+import { collectFailedSourceFiles } from './recovery.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -63,6 +64,8 @@ const state = {
   lastZipBlob: null,
   lastZipName: '',
   lastResult: null,
+  failedFileCopies: [],
+  copyingFailedFiles: false,
   outputDirectoryHandle: null,
   directSaveRun: false,
   resultLinesShown: { success: 0, issues: 0 },
@@ -162,6 +165,9 @@ const elements = {
   pauseButton: $('#pauseButton'),
   stopButton: $('#stopButton'),
   resultList: $('#resultList'),
+  failedFileCopyActions: $('#failedFileCopyActions'),
+  failedFileCopyNote: $('#failedFileCopyNote'),
+  copyFailedFilesButton: $('#copyFailedFilesButton'),
   downloadAgainButton: $('#downloadAgainButton'),
   helpButton: $('#helpButton'),
   helpDialog: $('#helpDialog'),
@@ -223,17 +229,32 @@ function supportsDirectFolderSave() {
   return window.isSecureContext && typeof window.showDirectoryPicker === 'function';
 }
 
+function updateFailedFileCopyActions() {
+  const failedCount = state.failedFileCopies.length;
+  const canChooseDirectory = supportsDirectFolderSave();
+  elements.failedFileCopyActions.hidden = failedCount === 0 || state.processing;
+  elements.failedFileCopyNote.textContent = state.copyingFailedFiles
+    ? 'Копирование исходных файлов; сохраняем структуру подпапок…'
+    : canChooseDirectory
+      ? `Найдено файлов: ${failedCount}. Скопируются исходники, структура подпапок сохранится.`
+      : `Найдено файлов: ${failedCount}. Для выбора папки откройте приложение в Chrome/Edge по HTTPS или localhost.`;
+  elements.copyFailedFilesButton.disabled = !canChooseDirectory || state.processing || state.copyingFailedFiles;
+  elements.copyFailedFilesButton.textContent = state.copyingFailedFiles
+    ? 'Копирование…'
+    : `Скопировать проблемные файлы (${failedCount})…`;
+}
+
 function updateDirectSaveOption() {
   const supported = supportsDirectFolderSave();
   const selectedName = state.outputDirectoryHandle?.name || '';
-  elements.directSaveOption.disabled = !supported || state.processing;
+  elements.directSaveOption.disabled = !supported || state.processing || state.copyingFailedFiles;
   elements.directSaveNote.textContent = supported
     ? selectedName ? `Папка назначения: «${selectedName}»` : 'Выберите любой диск и папку для результатов'
     : 'Нужен Chrome/Edge и защищённый адрес (HTTPS или localhost)';
   elements.directSaveOption.title = supported
     ? selectedName ? `Результаты будут сохранены в выбранную папку «${selectedName}».` : 'Выберите, куда сохранять результаты; исходная папка не меняется.'
     : 'Выбор папки доступен в актуальном Chrome или Edge при запуске на HTTPS или localhost.';
-  elements.chooseOutputDirectoryButton.disabled = !supported || state.processing;
+  elements.chooseOutputDirectoryButton.disabled = !supported || state.processing || state.copyingFailedFiles;
   elements.chooseOutputDirectoryButton.textContent = selectedName ? 'Изменить папку…' : 'Выбрать диск и папку…';
   elements.outputDirectoryName.textContent = elements.directSaveOption.checked
     ? selectedName || 'Папка сохранения не выбрана'
@@ -274,12 +295,14 @@ function showToast(message, kind = 'info') {
 }
 
 function invalidateResults() {
-  if (state.processing) return;
+  if (state.processing || state.copyingFailedFiles) return;
   state.lastZipBlob = null;
   state.lastZipName = '';
   state.lastResult = null;
+  state.failedFileCopies = [];
   elements.resultsPanel.hidden = true;
   elements.downloadAgainButton.hidden = true;
+  updateFailedFileCopyActions();
   updateProcessButton();
 }
 
@@ -371,17 +394,17 @@ function updatePdfOptions() {
   wordChoice.disabled = !wordAvailable;
   wordChoice.textContent = wordAvailable ? 'Microsoft Word' : 'Microsoft Word — не найден';
   elements.pdfEngineSelect.value = state.pdfEngine;
-  elements.pdfEngineSelect.disabled = state.processing || state.capabilitiesLoading
+  elements.pdfEngineSelect.disabled = state.processing || state.copyingFailedFiles || state.capabilitiesLoading
     || Number(libreOfficeAvailable) + Number(wordAvailable) < 2;
-  elements.wordPdfOption.disabled = !selectedAvailable || state.processing || state.capabilitiesLoading;
-  elements.powerPointPdfOption.disabled = !libreOfficeAvailable || state.processing || state.capabilitiesLoading;
-  elements.keepDocxOption.disabled = state.processing;
-  elements.cellFallbackOption.disabled = state.processing;
+  elements.wordPdfOption.disabled = !selectedAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
+  elements.powerPointPdfOption.disabled = !libreOfficeAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
+  elements.keepDocxOption.disabled = state.processing || state.copyingFailedFiles;
+  elements.cellFallbackOption.disabled = state.processing || state.copyingFailedFiles;
   elements.libreOfficeNotice.hidden = !state.capabilitiesLoading && selectedAvailable && libreOfficeAvailable;
   elements.pdfEngineNote.textContent = state.capabilitiesLoading
     ? 'Проверяем установленные приложения на компьютере, где запущен сервер.'
     : wordAvailable && libreOfficeAvailable
-      ? 'Для PDF документов Word используйте выбранный движок. PDF PowerPoint/Impress и преобразование DOC/ODT в DOCX выполняются через LibreOffice.'
+      ? 'Для PDF документов Word используйте выбранный движок. PDF презентаций и преобразование DOC/ODT в DOCX выполняются через LibreOffice.'
       : wordAvailable
         ? 'Word доступен для PDF документов. Для PDF презентаций и преобразования DOC/ODT в DOCX нужен LibreOffice.'
         : libreOfficeAvailable
@@ -396,14 +419,14 @@ function updatePdfOptions() {
       ? `Все изображения — по координатам страницы; PDF для такого файла создаётся через ${pdfEngineLabel()}`
       : 'Все изображения — по координатам страницы; PDF — только при включённом экспорте Word';
   elements.powerPointPdfNote.textContent = libreOfficeAvailable
-    ? 'Отдельный PDF через LibreOffice: «(PowerPoint)» для PPT/PPTX, «(Impress)» для ODP'
-    : 'Для PDF PowerPoint/Impress требуется LibreOffice';
+    ? 'Отдельный PDF через LibreOffice для каждой презентации: «(PowerPoint)»'
+    : 'Для PDF презентаций требуется LibreOffice';
   elements.wordPdfOption.title = selectedAvailable
     ? `Создать PDF-копию обработанного документа Word через ${pdfEngineLabel()}`
     : `Выбранный движок «${pdfEngineLabel()}» не найден`;
   elements.powerPointPdfOption.title = libreOfficeAvailable
-    ? 'Создать отдельный PDF презентации через LibreOffice'
-    : 'Установите LibreOffice для PDF презентаций PowerPoint/Impress';
+    ? 'Создать отдельный PDF для каждой презентации через LibreOffice'
+    : 'Установите LibreOffice для PDF презентаций';
   elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
     ? 'Проверяем Microsoft Word и LibreOffice на компьютере, где запущено приложение…'
     : !local
@@ -411,7 +434,7 @@ function updatePdfOptions() {
       : !libreOfficeAvailable && wordAvailable
         ? 'Microsoft Word доступен для PDF Word; для PDF презентаций и преобразования DOC/ODT установите LibreOffice.'
         : state.capabilities.hint || 'PDF-движки не обнаружены. Установите Word или LibreOffice и нажмите «Проверить снова».';
-  elements.refreshPdfButton.disabled = state.capabilitiesLoading;
+  elements.refreshPdfButton.disabled = state.capabilitiesLoading || state.processing || state.copyingFailedFiles;
   elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
   updateDirectSaveOption();
   updateProcessButton();
@@ -479,8 +502,15 @@ function updateProcessButton() {
   const canProcessWithoutDestination = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
   const hasDestination = !elements.directSaveOption.checked || Boolean(state.outputDirectoryHandle);
   const canProcess = canProcessWithoutDestination && hasDestination;
-  elements.processButton.disabled = state.processing || !canProcess;
+  elements.processButton.disabled = state.processing || state.copyingFailedFiles || !canProcess;
 
+  if (state.copyingFailedFiles) {
+    elements.processButtonText.textContent = 'Копирование файлов…';
+    elements.processButtonArrow.hidden = true;
+    elements.processSpinner.hidden = false;
+    elements.runHint.textContent = 'Подождите, пока копии исходных файлов будут записаны в выбранную папку.';
+    return;
+  }
   if (state.processing) {
     elements.processButtonText.textContent = 'Обработка…';
     elements.processButtonArrow.hidden = true;
@@ -620,7 +650,7 @@ function renderAssets() {
   const active = state.assets.find((asset) => asset.id === state.activeAssetId);
   elements.activeAssetHint.hidden = !active;
   elements.activeAssetName.textContent = active?.name || '';
-  elements.placeImageButton.disabled = state.processing || !active || !state.sampleFile || !state.wordAnalysis || !canPlaceAtCurrentTarget();
+  elements.placeImageButton.disabled = state.processing || state.copyingFailedFiles || !active || !state.sampleFile || !state.wordAnalysis || !canPlaceAtCurrentTarget();
   updateProcessButton();
 }
 
@@ -725,7 +755,7 @@ function updateTableAnchorControls() {
   elements.tableAnchorControls.hidden = !hasTables;
   if (!hasTables) return;
 
-  elements.tableAnchorButton.disabled = state.processing || state.previewLoading || Boolean(state.tableTargetMappingError);
+  elements.tableAnchorButton.disabled = state.processing || state.copyingFailedFiles || state.previewLoading || Boolean(state.tableTargetMappingError);
   elements.tableAnchorButton.setAttribute('aria-pressed', String(state.cellSelectionMode));
   elements.tableAnchorButton.textContent = state.cellSelectionMode
     ? 'Отменить выбор'
@@ -745,9 +775,9 @@ function updateTableAnchorControls() {
   elements.tableAnchorStatus.textContent = status;
   elements.tableAnchorStatus.dataset.error = String(Boolean(state.tableTargetMappingError));
   elements.clearTableAnchorButton.hidden = !state.selectedCellAnchor;
-  elements.clearTableAnchorButton.disabled = state.processing;
+  elements.clearTableAnchorButton.disabled = state.processing || state.copyingFailedFiles;
   elements.restorePdfPreviewButton.hidden = !(state.pdfDocument && state.previewMode === 'docx');
-  elements.restorePdfPreviewButton.disabled = state.processing || state.previewLoading;
+  elements.restorePdfPreviewButton.disabled = state.processing || state.copyingFailedFiles || state.previewLoading;
   refreshCellAnchorClasses();
 }
 
@@ -1140,12 +1170,12 @@ function updatePreviewControls() {
   elements.pageControl.hidden = !state.sampleFile || count <= 1;
   elements.currentPageNumber.textContent = String(page);
   elements.totalPageNumber.textContent = String(count);
-  elements.previousPageButton.disabled = state.processing || state.pageIndex <= 0;
-  elements.nextPageButton.disabled = state.processing || state.pageIndex >= count - 1;
-  elements.zoomOutButton.disabled = state.processing || state.zoom <= 0.55;
-  elements.zoomInButton.disabled = state.processing || state.zoom >= 1.3;
+  elements.previousPageButton.disabled = state.processing || state.copyingFailedFiles || state.pageIndex <= 0;
+  elements.nextPageButton.disabled = state.processing || state.copyingFailedFiles || state.pageIndex >= count - 1;
+  elements.zoomOutButton.disabled = state.processing || state.copyingFailedFiles || state.zoom <= 0.55;
+  elements.zoomInButton.disabled = state.processing || state.copyingFailedFiles || state.zoom >= 1.3;
   elements.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
-  elements.placeImageButton.disabled = state.processing || !state.activeAssetId || !state.sampleFile || !canPlaceAtCurrentTarget();
+  elements.placeImageButton.disabled = state.processing || state.copyingFailedFiles || !state.activeAssetId || !state.sampleFile || !canPlaceAtCurrentTarget();
 }
 
 function setPreviewStatus(text, approximate = false) {
@@ -1443,6 +1473,7 @@ function changeZoom(delta) {
 }
 
 function processSourceFolder(files) {
+  if (state.processing || state.copyingFailedFiles) return;
   state.folderSelected = true;
   state.sourceFiles = files.filter(isSupportedDocument).sort((a, b) => {
     const aPath = a.webkitRelativePath || a.name;
@@ -1459,8 +1490,10 @@ function processSourceFolder(files) {
   state.tableTargetMappingError = null;
   state.lastZipBlob = null;
   state.lastResult = null;
+  state.failedFileCopies = [];
   elements.resultsPanel.hidden = true;
   elements.downloadAgainButton.hidden = true;
+  updateFailedFileCopyActions();
   renderFolderSummary();
   renderSampleSelect();
   if (state.wordFiles.length) {
@@ -1531,6 +1564,32 @@ function finishElapsedTimer() {
   state.timerInterval = null;
 }
 
+function syncBusyControls() {
+  const busy = state.processing || state.copyingFailedFiles;
+  elements.chooseFolderButton.disabled = busy;
+  elements.changeFolderButton.disabled = busy;
+  elements.emptyChooseFolderButton.disabled = busy;
+  elements.folderInput.disabled = busy;
+  elements.addImagesButton.disabled = busy;
+  elements.imageInput.disabled = busy;
+  elements.sampleSelect.disabled = busy || state.wordFiles.length === 0;
+  elements.pdfEngineSelect.disabled = busy || state.capabilitiesLoading
+    || !(isPdfEngineAvailable('libreoffice') && isPdfEngineAvailable('word'));
+  elements.wordPdfOption.disabled = busy || state.capabilitiesLoading || !hasWordPdfEngine();
+  elements.powerPointPdfOption.disabled = busy || state.capabilitiesLoading || !state.capabilities.pdfExport;
+  elements.keepDocxOption.disabled = busy;
+  elements.cellFallbackOption.disabled = busy;
+  updateDirectSaveOption();
+  updateFailedFileCopyActions();
+  elements.previewHost.style.pointerEvents = busy ? 'none' : '';
+  elements.assetList.classList.toggle('locked', busy);
+  elements.placementWidth.disabled = busy;
+  elements.deletePlacementButton.disabled = busy;
+  updatePreviewControls();
+  updateTableAnchorControls();
+  updateProcessButton();
+}
+
 function setProcessing(value) {
   state.processing = value;
   if (value) {
@@ -1556,26 +1615,7 @@ function setProcessing(value) {
   }
   elements.progressWrap.hidden = !value;
   elements.resultsPanel.hidden = !value && !state.lastResult;
-  elements.chooseFolderButton.disabled = value;
-  elements.changeFolderButton.disabled = value;
-  elements.emptyChooseFolderButton.disabled = value;
-  elements.folderInput.disabled = value;
-  elements.addImagesButton.disabled = value;
-  elements.imageInput.disabled = value;
-  elements.sampleSelect.disabled = value || state.wordFiles.length === 0;
-  elements.pdfEngineSelect.disabled = value || state.capabilitiesLoading
-    || !(isPdfEngineAvailable('libreoffice') && isPdfEngineAvailable('word'));
-  elements.wordPdfOption.disabled = value || state.capabilitiesLoading || !hasWordPdfEngine();
-  elements.powerPointPdfOption.disabled = value || state.capabilitiesLoading || !state.capabilities.pdfExport;
-  elements.keepDocxOption.disabled = value;
-  elements.cellFallbackOption.disabled = value;
-  updateDirectSaveOption();
-  elements.previewHost.style.pointerEvents = value ? 'none' : '';
-  elements.assetList.classList.toggle('locked', value);
-  elements.placementWidth.disabled = value;
-  elements.deletePlacementButton.disabled = value;
-  updatePreviewControls();
-  updateProcessButton();
+  syncBusyControls();
 }
 
 function updateProgress(completed, total, label) {
@@ -1740,6 +1780,55 @@ async function selectOutputDirectory() {
   showToast(`Папка сохранения выбрана: «${handle.name}».`);
 }
 
+async function copyFailedFilesToDirectory() {
+  if (state.processing || state.copyingFailedFiles || !state.failedFileCopies.length) return;
+  if (!supportsDirectFolderSave()) {
+    showToast('Выбор папки доступен в Chrome/Edge по HTTPS или localhost.', 'error');
+    return;
+  }
+
+  const candidates = state.failedFileCopies;
+  state.copyingFailedFiles = true;
+  syncBusyControls();
+  let directory;
+  try {
+    directory = await window.showDirectoryPicker({ mode: 'readwrite' });
+  } catch (error) {
+    state.copyingFailedFiles = false;
+    syncBusyControls();
+    if (error.name !== 'AbortError') {
+      showToast(`Не удалось выбрать папку: ${error.message || 'проверьте разрешения браузера.'}`, 'error');
+    }
+    return;
+  }
+
+  let copyResult;
+  try {
+    copyResult = await copyFilesToDirectory(directory, candidates, {
+      onProgress: (candidate, index, total) => {
+        elements.failedFileCopyNote.textContent = `Копируется ${index} из ${total}: ${candidate.path}`;
+      },
+    });
+    state.failedFileCopies = copyResult.failed.map(({ source }) => source);
+  } catch (error) {
+    showToast(`Не удалось скопировать исходные файлы: ${error.message || 'ошибка записи.'}`, 'error');
+  } finally {
+    state.copyingFailedFiles = false;
+    syncBusyControls();
+  }
+
+  if (!copyResult) return;
+  if (copyResult.failed.length) {
+    const firstError = copyResult.failed[0];
+    showToast(
+      `Скопировано ${copyResult.copied.length} из ${candidates.length}. Не удалось: ${firstError.source.path} — ${firstError.error.message || 'ошибка копирования.'}`,
+      'error',
+    );
+  } else {
+    showToast(`Скопировано файлов: ${copyResult.copied.length}. Структура подпапок сохранена внутри «${directory.name}».`);
+  }
+}
+
 async function convertFileToPdfBytes(input, name, engine = state.pdfEngine) {
   const controller = new AbortController();
   state.currentPdfController = controller;
@@ -1834,7 +1923,7 @@ function generateArchiveWithProgress(zip, onProgress) {
 }
 
 async function processBatch() {
-  if (state.processing) return;
+  if (state.processing || state.copyingFailedFiles) return;
   if (state.wordFiles.length && !state.placements.length) {
     showToast('Сначала разместите изображение на странице образца.', 'error');
     return;
@@ -1933,12 +2022,9 @@ async function processBatch() {
   const reservePath = async (requestedPath, label = 'копия') => directSave
     ? reserveUniqueFilePathInDirectory(outputDirectory.handle, usedOutputPaths, requestedPath, label)
     : uniqueArchivePath(zip, requestedPath, label);
-  const reservePowerPointPdfPath = async (requestedPath) => {
-    const label = /\s+\(Impress\)\.pdf$/i.test(requestedPath) ? 'Impress' : 'PowerPoint';
-    return directSave
-      ? reserveUniqueFilePathInDirectory(outputDirectory.handle, usedOutputPaths, requestedPath, label)
-      : reservePresentationPdfOutputPath(requestedPath, (candidate) => Boolean(zip.file(candidate)));
-  };
+  const reservePowerPointPdfPath = async (requestedPath) => directSave
+    ? reserveUniqueFilePathInDirectory(outputDirectory.handle, usedOutputPaths, requestedPath, 'PowerPoint')
+    : reservePresentationPdfOutputPath(requestedPath, (candidate) => Boolean(zip.file(candidate)));
   const saveOutput = async (name, bytes) => {
     if (directSave) await writeFileToDirectory(outputDirectory.handle, name, bytes);
     else zip.file(name, bytes);
@@ -2068,6 +2154,8 @@ async function processBatch() {
   state.lastZipBlob = null;
   state.lastZipName = '';
   state.lastResult = null;
+  state.failedFileCopies = [];
+  updateFailedFileCopyActions();
   state.directSaveRun = directSave;
   state.resultLinesShown = { success: 0, issues: 0 };
   state.omittedResultLines = { success: 0, issues: 0 };
@@ -2296,6 +2384,11 @@ async function processBatch() {
     }
     if (report.length === 0) addResultLine('Обработка', state.stopRequested ? 'warning' : 'error', error.message || 'Не удалось создать результат');
   } finally {
+    state.failedFileCopies = collectFailedSourceFiles(wordFiles, powerPointFiles, logRowByFile, {
+      wordPdfRequested: doWordPdf,
+      fallbackPdfRequested: mayForceFallbackPdf,
+      presentationPdfRequested: doPowerPointPdf,
+    }).map((file) => ({ file, path: outputPathFor(file) }));
     addOmittedResultSummary();
     state.directSaveRun = false;
     setProcessing(false);
@@ -2419,6 +2512,7 @@ function attachEvents() {
   elements.retryPreviewButton.addEventListener('click', () => {
     if (state.sampleFile && !state.processing) void loadPreview(state.sampleFile);
   });
+  elements.copyFailedFilesButton.addEventListener('click', () => { void copyFailedFilesToDirectory(); });
   elements.downloadAgainButton.addEventListener('click', () => {
     if (state.lastZipBlob) triggerDownload(state.lastZipBlob, state.lastZipName || `Результат-${dateStamp()}.zip`);
   });

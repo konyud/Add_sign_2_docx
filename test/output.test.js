@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reserveUniqueFilePath, reserveUniqueFilePathInDirectory, writeFileToDirectory } from '../src/output.js';
+import { copyFilesToDirectory, reserveUniqueFilePath, reserveUniqueFilePathInDirectory, writeFileToDirectory } from '../src/output.js';
 
 function fakeDirectory() {
   const directories = new Map();
@@ -26,7 +26,9 @@ function fakeDirectory() {
           let pendingBytes;
           return {
             async write(bytes) {
-              pendingBytes = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+              pendingBytes = bytes instanceof Blob
+                ? new Uint8Array(await bytes.arrayBuffer())
+                : bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
             },
             async close() {
               entry.bytes = pendingBytes;
@@ -63,10 +65,10 @@ test('avoids overwriting files already present in the chosen output folder', asy
     await reserveUniqueFilePathInDirectory(root, paths, 'Reports/letter.docx', 'DOCX'),
     'Reports/letter (DOCX 3).docx',
   );
-  await writeFileToDirectory(root, 'Slides/Deck (Impress).pdf', existingBytes);
+  await writeFileToDirectory(root, 'Slides/Deck (PowerPoint).pdf', existingBytes);
   assert.equal(
-    await reserveUniqueFilePathInDirectory(root, paths, 'Slides/Deck (Impress).pdf', 'Impress'),
-    'Slides/Deck (Impress 2).pdf',
+    await reserveUniqueFilePathInDirectory(root, paths, 'Slides/Deck (PowerPoint).pdf', 'PowerPoint'),
+    'Slides/Deck (PowerPoint 2).pdf',
   );
   assert.deepEqual(root.directories.get('Reports').files.get('letter.docx').bytes, existingBytes);
 });
@@ -76,6 +78,29 @@ test('writes output bytes into a nested directory without creating an archive', 
   const bytes = new Uint8Array([0, 7, 128, 255]);
   await writeFileToDirectory(root, 'Contracts/2026/signed.docx', bytes);
   assert.deepEqual(root.directories.get('Contracts').directories.get('2026').files.get('signed.docx').bytes, bytes);
+});
+
+test('copies failed source files into nested folders and avoids overwriting a destination collision', async () => {
+  const root = fakeDirectory();
+  const existingBytes = new Uint8Array([1, 1, 1]);
+  const firstBytes = new Uint8Array([2, 3, 4]);
+  const secondBytes = new Uint8Array([5, 6, 7]);
+  await writeFileToDirectory(root, 'Scans/2026/letter.docx', existingBytes);
+  const sources = [
+    { file: new Blob([firstBytes]), path: 'Scans/2026/letter.docx' },
+    { file: new Blob([secondBytes]), path: 'Slides/Q4/summary.odp' },
+  ];
+  const result = await copyFilesToDirectory(root, sources);
+
+  assert.equal(result.copied.length, 2);
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.copied.map(({ outputPath }) => outputPath), [
+    'Scans/2026/letter (копия).docx',
+    'Slides/Q4/summary.odp',
+  ]);
+  assert.deepEqual(root.directories.get('Scans').directories.get('2026').files.get('letter.docx').bytes, existingBytes);
+  assert.deepEqual(root.directories.get('Scans').directories.get('2026').files.get('letter (копия).docx').bytes, firstBytes);
+  assert.deepEqual(root.directories.get('Slides').directories.get('Q4').files.get('summary.odp').bytes, secondBytes);
 });
 
 test('rejects absolute or parent-traversal paths when saving directly', async () => {

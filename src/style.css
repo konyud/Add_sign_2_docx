@@ -204,6 +204,11 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .result-list li.warning .result-status { color: #b88852; }
 .result-list li.result-omitted { color: #9a8071; font-style: italic; }
 .result-list li .result-name { min-width: 0; overflow-wrap: anywhere; }
+.failed-file-copy-actions { display: grid; gap: 6px; margin-top: 9px; }
+.failed-file-copy-actions small { color: #8a806f; font-size: 8px; line-height: 1.4; overflow-wrap: anywhere; }
+.copy-failed-files-button { width: 100%; min-height: 30px; padding: 5px 8px; border: 1px solid #e6d6bf; border-radius: 7px; background: #fffdfa; color: #8c6842; font-size: 9px; font-weight: 670; cursor: pointer; }
+.copy-failed-files-button:hover:not(:disabled) { background: #fbf5ea; border-color: #d8bd98; }
+.copy-failed-files-button:disabled { cursor: not-allowed; opacity: .58; }
 .download-again-button { width: 100%; min-height: 30px; display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; border: 1px solid #c7dcd8; border-radius: 7px; background: #fff; color: #347c74; font-size: 9px; font-weight: 660; cursor: pointer; }
 .download-again-button:hover { background: #f1f8f7; }
 .download-again-button svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; }

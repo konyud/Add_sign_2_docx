@@ -11,11 +11,8 @@ export function presentationPdfOutputPath(relativePath) {
   const slash = pdfPath.lastIndexOf('/');
   const directory = slash >= 0 ? pdfPath.slice(0, slash + 1) : '';
   const filename = slash >= 0 ? pdfPath.slice(slash + 1) : pdfPath;
-  const stem = filename.replace(/\.pdf$/i, '');
-  const extension = String(relativePath).split('.').pop()?.toLowerCase();
-  const label = extension === 'odp' ? 'Impress' : 'PowerPoint';
-  const labeledStem = new RegExp(`\\s+\\(${label}\\)$`, 'i').test(stem) ? stem : `${stem} (${label})`;
-  return `${directory}${labeledStem}.pdf`;
+  const stem = filename.replace(/\.pdf$/i, '').replace(/\s+\((?:PowerPoint|Impress)(?:\s+\d+)?\)$/i, '');
+  return `${directory}${stem} (PowerPoint).pdf`;
 }
 
 export function powerPointPdfOutputPath(relativePath) {
@@ -23,17 +20,19 @@ export function powerPointPdfOutputPath(relativePath) {
 }
 
 export function reservePresentationPdfOutputPath(requestedPath, isTaken) {
-  if (!isTaken(requestedPath)) return requestedPath;
   const slash = requestedPath.lastIndexOf('/');
   const directory = slash >= 0 ? requestedPath.slice(0, slash + 1) : '';
   const filename = slash >= 0 ? requestedPath.slice(slash + 1) : requestedPath;
-  const label = filename.match(/\s+\((PowerPoint|Impress)\)\.pdf$/i)?.[1] || 'PowerPoint';
-  const stem = filename.replace(/\.pdf$/i, '').replace(/\s+\((?:PowerPoint|Impress)\)$/i, '');
-  let index = 2;
-  let candidate = `${directory}${stem} (${label} ${index}).pdf`;
+  const rawStem = filename.replace(/\.pdf$/i, '');
+  const existingLabel = rawStem.match(/\s+\((?:PowerPoint|Impress)(?:\s+(\d+))?\)$/i);
+  const stem = existingLabel ? rawStem.slice(0, existingLabel.index) : rawStem;
+  const existingIndex = Number(existingLabel?.[1] || 1);
+  const makeCandidate = (index) => `${directory}${stem} (PowerPoint${index > 1 ? ` ${index}` : ''}).pdf`;
+  let index = existingIndex;
+  let candidate = makeCandidate(index);
   while (isTaken(candidate)) {
-    index += 1;
-    candidate = `${directory}${stem} (${label} ${index}).pdf`;
+    index = Math.max(2, index + 1);
+    candidate = makeCandidate(index);
   }
   return candidate;
 }
