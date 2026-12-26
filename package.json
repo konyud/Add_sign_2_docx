@@ -38,6 +38,7 @@
   "build": {
     "appId": "com.konyud.addsign2docx",
     "productName": "Подпись — пакетная обработка документов",
+    "executableName": "docx-signature-tool",
     "directories": {
       "output": "release"
     },

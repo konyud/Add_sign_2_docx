@@ -11,11 +11,17 @@ let startupLogPath = '';
 const smokeTest = process.env.DOCX_SIGN_SMOKE_TEST === '1';
 const smokeLogPath = process.env.DOCX_SIGN_SMOKE_LOG || '';
 
+function getStartupLogDirectory() {
+  if (smokeLogPath) return path.dirname(smokeLogPath);
+  if (app.isReady()) return path.join(app.getPath('userData'), 'logs');
+  if (process.env.APPDATA) return path.join(process.env.APPDATA, app.getName(), 'logs');
+  return '';
+}
+
 async function writeStartupLog(message) {
   try {
-    const logDirectory = smokeLogPath
-      ? path.dirname(smokeLogPath)
-      : path.join(app.getPath('userData'), 'logs');
+    const logDirectory = getStartupLogDirectory();
+    if (!logDirectory) return '';
     await mkdir(logDirectory, { recursive: true });
     startupLogPath = smokeLogPath || path.join(logDirectory, 'startup.log');
     const formattedMessage = String(message).replace(/\r?\n/g, '\n  ');
@@ -47,6 +53,9 @@ function withTimeout(promise, timeoutMs, message) {
 
 app.setAppUserModelId(applicationId);
 app.setName('Подпись — пакетная обработка документов');
+if (smokeTest || process.platform === 'win32') {
+  await writeStartupLog('Main process entry loaded.');
+}
 
 if (!app.requestSingleInstanceLock()) {
   if (smokeTest) app.exit(2);

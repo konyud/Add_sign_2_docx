@@ -34,15 +34,16 @@ jobs:
       - name: Smoke test packaged app startup
         shell: pwsh
         run: |
-          $app = Get-ChildItem -LiteralPath 'release/win-unpacked' -Filter '*.exe' -File |
-            Where-Object { $_.Name -notmatch 'uninstall' } |
-            Select-Object -First 1
-          if (-not $app) {
-            throw 'Packaged app executable was not found in release/win-unpacked.'
+          $app = Join-Path $PWD 'release/win-unpacked/docx-signature-tool.exe'
+          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+            $availableExecutables = Get-ChildItem -LiteralPath 'release/win-unpacked' -Filter '*.exe' -File |
+              ForEach-Object { $_.Name } |
+              Join-String -Separator ', '
+            throw "Packaged app executable was not found. Available executables: $availableExecutables"
           }
 
           $smokeLog = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
-          $process = Start-Process -FilePath $app.FullName -PassThru -Environment @{
+          $process = Start-Process -FilePath $app -PassThru -Environment @{
             DOCX_SIGN_SMOKE_TEST = '1'
             DOCX_SIGN_SMOKE_LOG = $smokeLog
           }
