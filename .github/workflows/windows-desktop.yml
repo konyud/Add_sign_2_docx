@@ -1,6 +1,8 @@
 name: Windows desktop installer
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: ['**']
   workflow_dispatch:
