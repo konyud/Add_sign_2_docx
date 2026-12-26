@@ -54,10 +54,14 @@ function withTimeout(promise, timeoutMs, message) {
 app.setAppUserModelId(applicationId);
 app.setName('Подпись — пакетная обработка документов');
 if (smokeTest || process.platform === 'win32') {
-  await writeStartupLog('Main process entry loaded.');
+  await writeStartupLog(`Main process entry loaded. Smoke test mode: ${smokeTest}.`);
 }
 
-if (!app.requestSingleInstanceLock()) {
+await writeStartupLog('Requesting the single-instance lock.');
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+await writeStartupLog(`Single-instance lock acquired: ${hasSingleInstanceLock}.`);
+
+if (!hasSingleInstanceLock) {
   if (smokeTest) app.exit(2);
   else app.quit();
 } else {
@@ -80,6 +84,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   try {
+    await writeStartupLog('Waiting for Electron to become ready.');
     await app.whenReady();
     await writeStartupLog('Electron is ready.');
     await writeStartupLog('Starting the local application server.');

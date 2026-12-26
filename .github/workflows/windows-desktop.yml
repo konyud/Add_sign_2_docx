@@ -42,31 +42,32 @@ jobs:
             throw "Packaged app executable was not found. Available executables: $availableExecutables"
           }
 
-          $smokeLog = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
-          $process = Start-Process -FilePath $app -PassThru -Environment @{
-            DOCX_SIGN_SMOKE_TEST = '1'
-            DOCX_SIGN_SMOKE_LOG = $smokeLog
+          function Get-LogTail([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return 'No log was written.' }
+            try { return (Get-Content -LiteralPath $Path -Tail 30 -ErrorAction Stop) -join ' | ' }
+            catch { return "Could not read log: $($_.Exception.Message)" }
           }
+
+          $smokeLog = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
+          $smokeStdout = Join-Path $env:RUNNER_TEMP 'desktop-startup.stdout.log'
+          $smokeStderr = Join-Path $env:RUNNER_TEMP 'desktop-startup.stderr.log'
+          $process = Start-Process -FilePath $app -ArgumentList @('--enable-logging=stderr', '--v=1') -PassThru `
+            -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr -Environment @{
+              DOCX_SIGN_SMOKE_TEST = '1'
+              DOCX_SIGN_SMOKE_LOG = $smokeLog
+            }
           if (-not $process.WaitForExit(120000)) {
             $process.Refresh()
             $windowInfo = "PID=$($process.Id); WindowHandle=$($process.MainWindowHandle); WindowTitle=$($process.MainWindowTitle)"
-            $details = if (Test-Path -LiteralPath $smokeLog) {
-              (Get-Content -LiteralPath $smokeLog -Tail 20) -join ' | '
-            } else {
-              'No startup diagnostic log was written.'
-            }
-            $details = "$windowInfo; $details" -replace '[\r\n]+', ' ' -replace '%', '%25'
-            Write-Output "::error title=Packaged app startup timed out::$details"
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            $process.WaitForExit(5000) | Out-Null
+            $details = "$windowInfo; startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Packaged app startup timed out::$details"
             throw 'Packaged app did not finish its startup smoke test within 120 seconds.'
           }
           if ($process.ExitCode -ne 0) {
-            $logPath = $smokeLog
-            $details = if (Test-Path -LiteralPath $logPath) {
-              (Get-Content -LiteralPath $logPath -Tail 20) -join ' | '
-            } else {
-              'No startup diagnostic log was written.'
-            }
+            $details = "startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
             $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
             Write-Output "::error title=Packaged app startup failed::$details"
             throw "Packaged app smoke test exited with code $($process.ExitCode)."
