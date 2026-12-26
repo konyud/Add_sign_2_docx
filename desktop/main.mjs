@@ -87,16 +87,15 @@ if (!app.requestSingleInstanceLock()) {
       const uiReady = await mainWindow.webContents.executeJavaScript('window.__DOCX_SIGN_UI_READY__ === true');
       if (!uiReady) throw new Error('Интерфейс приложения не завершил инициализацию.');
       await writeStartupLog('Packaged app smoke test passed.');
-      await closeLocalServer();
       app.exit(0);
     }
   } catch (error) {
     await writeStartupLog(`Startup failed: ${error?.stack || error?.message || String(error)}`);
-    await closeLocalServer();
     if (smokeTest) {
       console.error(error);
       app.exit(1);
     } else {
+      await closeLocalServer();
       dialog.showErrorBox(
         'Не удалось запустить приложение',
         `${error?.message || 'Локальный сервер приложения не запустился. Перезапустите программу.'}\n\nЖурнал запуска: ${getStartupLogPath()}`,

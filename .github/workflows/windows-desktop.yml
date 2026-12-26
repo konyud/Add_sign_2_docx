@@ -45,6 +45,14 @@ jobs:
           $env:DOCX_SIGN_SMOKE_LOG = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
           $process = Start-Process -FilePath $app.FullName -PassThru
           if (-not $process.WaitForExit(120000)) {
+            $logPath = $env:DOCX_SIGN_SMOKE_LOG
+            $details = if (Test-Path -LiteralPath $logPath) {
+              (Get-Content -LiteralPath $logPath -Tail 20) -join ' | '
+            } else {
+              'No startup diagnostic log was written.'
+            }
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Packaged app startup timed out::$details"
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             throw 'Packaged app did not finish its startup smoke test within 120 seconds.'
           }
