@@ -1,22 +1,61 @@
 import { app, BrowserWindow, dialog, shell } from 'electron';
+import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { preview } from 'vite';
 
 const applicationId = 'com.konyud.addsign2docx';
 let localServer = null;
 let mainWindow = null;
 let applicationUrl = '';
 let closingServer = false;
+let startupLogPath = '';
+const smokeTest = process.env.DOCX_SIGN_SMOKE_TEST === '1';
+const smokeLogPath = smokeTest ? process.env.DOCX_SIGN_SMOKE_LOG : '';
+
+async function writeStartupLog(message) {
+  try {
+    const logDirectory = smokeLogPath
+      ? path.dirname(smokeLogPath)
+      : path.join(app.getPath('userData'), 'logs');
+    await mkdir(logDirectory, { recursive: true });
+    startupLogPath = smokeLogPath || path.join(logDirectory, 'startup.log');
+    const formattedMessage = String(message).replace(/\r?\n/g, '\n  ');
+    await appendFile(startupLogPath, `${new Date().toISOString()} ${formattedMessage}\r\n`, 'utf8');
+    return startupLogPath;
+  } catch {
+    return '';
+  }
+}
+
+function getStartupLogPath() {
+  if (startupLogPath) return startupLogPath;
+  try {
+    return path.join(app.getPath('userData'), 'logs', 'startup.log');
+  } catch {
+    return 'не удалось определить путь к журналу';
+  }
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 app.setAppUserModelId(applicationId);
 app.setName('Подпись — пакетная обработка документов');
 
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  if (smokeTest) app.exit(2);
+  else app.quit();
 } else {
   app.on('second-instance', () => {
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
     mainWindow.focus();
   });
 
@@ -31,21 +70,44 @@ if (!app.requestSingleInstanceLock()) {
     void closeLocalServer().finally(() => app.quit());
   });
 
-  await app.whenReady();
   try {
-    applicationUrl = await startLocalServer();
-    await createMainWindow();
-  } catch (error) {
-    await closeLocalServer();
-    dialog.showErrorBox(
-      'Не удалось запустить приложение',
-      error?.message || 'Локальный сервер приложения не запустился. Перезапустите программу.',
+    await app.whenReady();
+    await writeStartupLog('Electron is ready.');
+    await writeStartupLog('Starting the local application server.');
+    applicationUrl = await withTimeout(
+      startLocalServer(),
+      30_000,
+      'Локальный сервер приложения не запустился за 30 секунд.',
     );
-    app.exit(1);
+    await writeStartupLog(`Local application server is listening at ${applicationUrl}.`);
+    await createMainWindow();
+    await writeStartupLog('Main window loaded.');
+
+    if (smokeTest) {
+      const uiReady = await mainWindow.webContents.executeJavaScript('window.__DOCX_SIGN_UI_READY__ === true');
+      if (!uiReady) throw new Error('Интерфейс приложения не завершил инициализацию.');
+      await writeStartupLog('Packaged app smoke test passed.');
+      await closeLocalServer();
+      app.exit(0);
+    }
+  } catch (error) {
+    await writeStartupLog(`Startup failed: ${error?.stack || error?.message || String(error)}`);
+    await closeLocalServer();
+    if (smokeTest) {
+      console.error(error);
+      app.exit(1);
+    } else {
+      dialog.showErrorBox(
+        'Не удалось запустить приложение',
+        `${error?.message || 'Локальный сервер приложения не запустился. Перезапустите программу.'}\n\nЖурнал запуска: ${getStartupLogPath()}`,
+      );
+      app.exit(1);
+    }
   }
 }
 
 async function startLocalServer() {
+  const { preview } = await import('vite');
   const appRoot = app.getAppPath();
   if (app.isPackaged) {
     process.env.DOCX_SIGN_UNPACKED_ROOT = path.join(process.resourcesPath, 'app.asar.unpacked');
@@ -109,7 +171,21 @@ async function createMainWindow() {
   });
   mainWindow.on('ready-to-show', () => mainWindow?.show());
   mainWindow.on('closed', () => { mainWindow = null; });
-  await mainWindow.loadURL(applicationUrl);
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame && errorCode !== -3) {
+      void writeStartupLog(`Main window failed to load (${errorCode}): ${errorDescription}; ${validatedURL}`);
+    }
+  });
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    void writeStartupLog(`Renderer process exited: ${JSON.stringify(details)}`);
+  });
+  mainWindow.show();
+  await withTimeout(
+    mainWindow.loadURL(applicationUrl),
+    30_000,
+    'Окно приложения не загрузилось за 30 секунд.',
+  );
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
 }
 
 async function openExternalUrl(url) {

@@ -28,6 +28,40 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Package unpacked Windows app for smoke test
+        run: npm run desktop:pack:win
+
+      - name: Smoke test packaged app startup
+        shell: pwsh
+        run: |
+          $app = Get-ChildItem -LiteralPath 'release/win-unpacked' -Filter '*.exe' -File |
+            Where-Object { $_.Name -notmatch 'uninstall' } |
+            Select-Object -First 1
+          if (-not $app) {
+            throw 'Packaged app executable was not found in release/win-unpacked.'
+          }
+
+          $env:DOCX_SIGN_SMOKE_TEST = '1'
+          $env:DOCX_SIGN_SMOKE_LOG = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
+          $process = Start-Process -FilePath $app.FullName -PassThru
+          if (-not $process.WaitForExit(120000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw 'Packaged app did not finish its startup smoke test within 120 seconds.'
+          }
+          if ($process.ExitCode -ne 0) {
+            $logPath = $env:DOCX_SIGN_SMOKE_LOG
+            $details = if (Test-Path -LiteralPath $logPath) {
+              (Get-Content -LiteralPath $logPath -Tail 20) -join ' | '
+            } else {
+              'No startup diagnostic log was written.'
+            }
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Packaged app startup failed::$details"
+            throw "Packaged app smoke test exited with code $($process.ExitCode)."
+          }
+
+          Write-Host 'Packaged desktop app started and rendered the UI successfully.'
+
       - name: Build Windows installer
         run: npm run desktop:build:win
 

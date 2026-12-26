@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LIBREOFFICE_PDF_EXTENSIONS, PRESENTATION_EXTENSIONS, WORD_DOCX_CONVERSION_EXTENSIONS } from './src/formats.js';
-import { MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
+import {
+  MAX_PDF_BATCH_FILES,
+  OFFICE_CONVERSION_TIMEOUT_MS,
+  OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MS,
+} from './src/pdf-batch.js';
 import { defineConfig } from 'vite';
 
 const isWindows = process.platform === 'win32';
@@ -78,6 +82,12 @@ try {
 Write-Output (ConvertTo-Json -InputObject @{ files = $results } -Compress -Depth 5)
 `;
 
+function formatTimeoutDuration(timeoutMs) {
+  const totalSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  if (totalSeconds >= 60) return `${Math.ceil(totalSeconds / 60)} мин.`;
+  return `${totalSeconds} сек.`;
+}
+
 function runProcess(command, args, timeoutMs = 10000, { signal } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -109,7 +119,7 @@ function runProcess(command, args, timeoutMs = 10000, { signal } = {}) {
     };
     const timer = setTimeout(() => {
       if (settled || terminationError) return;
-      terminationError = new Error('Превышено время ожидания приложения Office.');
+      terminationError = new Error(`Превышено время ожидания приложения Office (${formatTimeoutDuration(timeoutMs)}).`);
       killChild();
     }, timeoutMs);
     child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
@@ -305,7 +315,7 @@ async function convertBufferToDocx(buffer, filename, executable, { signal } = {}
       '--outdir',
       directory,
       inputPath,
-    ], 120000, { signal });
+    ], OFFICE_CONVERSION_TIMEOUT_MS, { signal });
     const docx = await readFile(outputPath).catch(() => null);
     if (!docx || docx.length < 100) {
       throw new Error(`LibreOffice не создал DOCX из ${sourceFormat}. Проверьте, что файл не повреждён и не защищён паролем.`);
@@ -320,7 +330,12 @@ async function convertBufferToDocx(buffer, filename, executable, { signal } = {}
   }
 }
 
-async function convertBufferToPdf(buffer, filename, executable, { signal } = {}) {
+async function convertBufferToPdf(
+  buffer,
+  filename,
+  executable,
+  { signal, timeoutMs = OFFICE_CONVERSION_TIMEOUT_MS } = {},
+) {
   const filenameExtension = path.extname(filename);
   const extension = filenameExtension.toLowerCase();
   if (!LIBREOFFICE_PDF_EXTENSIONS.includes(extension.slice(1))) {
@@ -345,7 +360,7 @@ async function convertBufferToPdf(buffer, filename, executable, { signal } = {})
       '--outdir',
       directory,
       inputPath,
-    ], 120000, { signal });
+    ], timeoutMs, { signal });
     const pdf = await readFile(outputPath).catch(() => null);
     if (!pdf || pdf.length < 100) throw new Error('LibreOffice не создал PDF. Проверьте, что документ не повреждён и не защищён паролем.');
     return pdf;
@@ -383,7 +398,7 @@ async function convertBatchBuffersToWordPdfs(inputs, { signal } = {}) {
     const { stdout } = await runProcess('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
       '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
-    ], 120000, { signal });
+    ], OFFICE_CONVERSION_TIMEOUT_MS, { signal });
     let manifest;
     try {
       manifest = JSON.parse(stdout.trim());
@@ -471,19 +486,22 @@ async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
     ];
     let conversionError = null;
     try {
-      await runProcess(executable, args, 120000, { signal });
+      await runProcess(executable, args, OFFICE_CONVERSION_TIMEOUT_MS, { signal });
     } catch (error) {
       if (signal?.aborted) throw error;
       conversionError = error;
     }
 
+    const retryTimeoutMs = /превышено время ожидания/i.test(conversionError?.message || '')
+      ? OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MS
+      : OFFICE_CONVERSION_TIMEOUT_MS;
     const results = [];
     for (const input of staged) {
       let pdf = await readFile(input.outputPath).catch(() => null);
       let error = conversionError;
-      if ((!pdf || pdf.length < 100) && !signal?.aborted && !/превышено время ожидания/i.test(conversionError?.message || '')) {
+      if ((!pdf || pdf.length < 100) && !signal?.aborted) {
         try {
-          pdf = await convertBufferToPdf(input.buffer, input.filename, executable, { signal });
+          pdf = await convertBufferToPdf(input.buffer, input.filename, executable, { signal, timeoutMs: retryTimeoutMs });
           error = null;
         } catch (retryError) {
           if (signal?.aborted) throw retryError;

@@ -12,7 +12,13 @@ import {
   WORD_DOCUMENT_EXTENSIONS,
   WORD_DOCX_CONVERSION_EXTENSIONS,
 } from './formats.js';
-import { chunkPdfJobs, MAX_PDF_BATCH_BYTES, MAX_PDF_BATCH_FILES } from './pdf-batch.js';
+import {
+  chunkPdfJobs,
+  MAX_PDF_BATCH_BYTES,
+  MAX_PDF_BATCH_FILES,
+  OFFICE_CONVERSION_TIMEOUT_MINUTES,
+  OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES,
+} from './pdf-batch.js';
 import { collectFailedSourceFiles } from './recovery.js';
 import './style.css';
 
@@ -461,13 +467,13 @@ function updatePdfOptions() {
       ? `Все изображения — по координатам страницы; PDF для такого файла создаётся через ${pdfEngineLabel()}`
       : 'Все изображения — по координатам страницы; PDF — только при включённом экспорте Word';
   elements.powerPointPdfNote.textContent = libreOfficeAvailable
-    ? 'Отдельный PDF через LibreOffice для каждой презентации: «(PowerPoint)»'
+    ? `PDF через LibreOffice; до ${MAX_PDF_BATCH_FILES} файлов за пакет, лимит ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.`
     : 'Для PDF презентаций требуется LibreOffice';
   elements.wordPdfOption.title = selectedAvailable
     ? `Создать PDF-копию обработанного документа Word через ${pdfEngineLabel()}`
     : `Выбранный движок «${pdfEngineLabel()}» не найден`;
   elements.powerPointPdfOption.title = libreOfficeAvailable
-    ? 'Создать отдельный PDF для каждой презентации через LibreOffice'
+    ? `Создать PDF через LibreOffice. Лимит пакета — ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.; недостающие файлы после тайм-аута повторяются по одному до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} мин.`
     : 'Установите LibreOffice для PDF презентаций';
   elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
     ? 'Проверяем Microsoft Word и LibreOffice на компьютере, где запущено приложение…'
@@ -3185,3 +3191,4 @@ updateDirectSaveOption();
 updatePreviewControls();
 setPreviewSurface({ empty: true });
 loadCapabilities();
+window.__DOCX_SIGN_UI_READY__ = true;
