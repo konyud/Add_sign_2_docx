@@ -455,9 +455,14 @@ function fioTokens(value) {
     .match(/[\p{L}\p{N}]+/gu) || [];
 }
 
-export function matchesFioCondition(cellText, conditionText) {
+export function getFioValueKey(value) {
+  return fioTokens(value).sort().join(String.fromCharCode(31));
+}
+
+export function matchesFioCondition(cellText, conditionText, { exact = false } = {}) {
   const expected = fioTokens(conditionText);
   if (expected.length === 0) return false;
+  if (exact) return getFioValueKey(cellText) === getFioValueKey(conditionText);
   const available = new Map();
   for (const token of fioTokens(cellText)) available.set(token, (available.get(token) || 0) + 1);
   for (const token of expected) {
@@ -466,6 +471,16 @@ export function matchesFioCondition(cellText, conditionText) {
     available.set(token, count - 1);
   }
   return true;
+}
+
+export async function getTableCellTextFromDocx(input, cellAnchor) {
+  const zip = await JSZip.loadAsync(input);
+  const documentEntry = zip.file('word/document.xml');
+  if (!documentEntry) throw new Error('В архиве не найден документ Word (word/document.xml).');
+  const xml = parseXml(await documentEntry.async('string'), 'word/document.xml');
+  const analysis = analyzeWordXml(xml);
+  const { cell } = resolveCellAnchor(analysis.tables, cellAnchor);
+  return getTableCellText(cell, analysis.wordNs);
 }
 
 function isConditionalPlacement(placement) {
@@ -578,7 +593,7 @@ export async function addImagesToDocx(input, placements, assetList, { conditionC
       const rules = Array.isArray(placement.condition?.rules) ? placement.condition.rules : [];
       const matchedRule = issue
         ? null
-        : rules.find((rule) => rule?.assetId && matchesFioCondition(conditionCellText, rule.matchText)) || null;
+        : rules.find((rule) => rule?.assetId && matchesFioCondition(conditionCellText, rule.matchText, { exact: rule.exactMatch === true })) || null;
       const assetId = matchedRule?.assetId || placement.assetId;
       const selectedPlacement = { ...placement, assetId };
       selections.push({ placement, assetId, matchedRule, usedFallback: !matchedRule, issue });

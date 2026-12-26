@@ -337,13 +337,18 @@
       <div class="dialog-card placement-rules-card">
         <button id="closePlacementRulesDialog" class="dialog-close" type="button" aria-label="Закрыть">×</button>
         <div class="dialog-kicker">УСЛОВНАЯ ВСТАВКА</div>
-        <h2 id="placementRulesTitle">Фамилии и файлы для позиции</h2>
-        <p class="placement-rules-intro">В эту позицию вставляется ровно один файл: для первой совпавшей фамилии или, если совпадений нет, файл по умолчанию. Если позиция привязана к ячейке таблицы, фамилия автоматически берётся из соседней ячейки справа; для позиции на странице источник нужно выбрать вручную. Источник можно изменить внизу предпросмотра.</p>
+        <h2 id="placementRulesTitle">Фамилии и значения для позиции</h2>
+        <p class="placement-rules-intro">В эту позицию вставляется один файл: по первой совпавшей фамилии или значению ячейки; если совпадения нет — файл по умолчанию. Источник ФИО выберите кнопкой «Выбрать ячейку ФИО» внизу предпросмотра; для позиции в ячейке по умолчанию берётся соседняя справа. Новые точные значения из таблицы можно собрать сразу из всех выбранных документов.</p>
+        <div class="placement-values-scan">
+          <button id="collectPlacementValuesButton" class="collect-placement-values-button" type="button">Собрать уникальные значения из ячейки</button>
+          <small>Сканирует выбранную ячейку во всех DOC/DOCX/ODT и добавляет непустые значения в список для назначения изображений.</small>
+          <span id="placementValuesScanStatus" role="status" hidden></span>
+        </div>
         <label class="placement-fallback-label" for="placementFallbackAsset">
-          <span>Файл по умолчанию — если фамилия не совпала</span>
+          <span>Файл по умолчанию — если значение не совпало</span>
           <select id="placementFallbackAsset"></select>
         </label>
-        <div class="placement-rule-list-heading"><span>Фамилия → файл</span><span id="placementRuleCount">0 правил</span></div>
+        <div class="placement-rule-list-heading"><span>Значение или фамилия → файл</span><span id="placementRuleCount">0 правил</span></div>
         <div id="placementRuleList" class="placement-rule-list" role="list"></div>
         <button id="addPlacementRuleButton" class="add-placement-rule-button" type="button">+ Добавить фамилию и файл</button>
         <div class="placement-rules-actions">

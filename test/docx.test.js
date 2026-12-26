@@ -5,8 +5,10 @@ import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import {
   addImagesToDocx,
   analyzeWordXml,
+  getFioValueKey,
   getRightCellConditionAnchor,
   getTableCellText,
+  getTableCellTextFromDocx,
   matchesFioCondition,
   pageCoordinateFallbackPlacements,
 } from '../src/docx.js';
@@ -119,6 +121,58 @@ test('reads a FIO cell and matches surnames across initials, order, spacing, and
   assert.equal(matchesFioCondition('Иванов И.И.', 'И. И. Иванов'), true);
   assert.equal(matchesFioCondition('Петров И.И.', 'Иванов'), false);
   assert.equal(matchesFioCondition('И.И. Иванов', ''), false);
+});
+
+test('matches harvested cell values exactly while normalizing punctuation, order, and case', () => {
+  assert.equal(getFioValueKey('И. И. Иванов'), getFioValueKey('иванов и.и.'));
+  assert.equal(getFioValueKey('Ёлкин Е.Е.'), getFioValueKey('елкин е е'));
+  assert.notEqual(getFioValueKey('Иванов И.И.'), getFioValueKey('Иванов И.А.'));
+  assert.equal(matchesFioCondition('Иванов И.И.', 'Иванов', { exact: true }), false);
+  assert.equal(matchesFioCondition('Иванов И.И.', 'И. И. Иванов', { exact: true }), true);
+  assert.equal(matchesFioCondition('Иванов Иван Иванович', 'Иванов Иван', { exact: true }), false);
+});
+
+test('reads the selected table cell from each DOCX using its table, row, and cell index', async () => {
+  const bytes = await makeInputDocx(namedRowsDocumentXml('Соколов С.С.', 'Иванов И.И.'));
+  assert.equal(await getTableCellTextFromDocx(bytes, { tableIndex: 0, rowIndex: 1, cellIndex: 1 }), 'Иванов И.И.');
+  await assert.rejects(
+    getTableCellTextFromDocx(bytes, { tableIndex: 0, rowIndex: 99, cellIndex: 1 }),
+    /В документе не найдена таблица 1, строка 100, ячейка 2/,
+  );
+});
+
+test('prioritizes exact harvested values before broader surname rules', async () => {
+  const assets = [
+    imageAssetWithId('exact-initials', 'Иванов И.И..png'),
+    imageAssetWithId('surname', 'Подпись Иванова.png'),
+    imageAssetWithId('fallback', 'Запасная.png'),
+  ];
+  const placement = {
+    id: 'exact-value-placement',
+    assetId: 'fallback',
+    mode: 'condition',
+    pageIndex: 0,
+    x: 0.4,
+    y: 0.5,
+    width: 0.1,
+    conditionCellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 0 },
+    condition: { rules: [
+      { matchText: 'Иванов И.И.', assetId: 'exact-initials', exactMatch: true },
+      { matchText: 'Иванов', assetId: 'surname' },
+    ] },
+  };
+  for (const [value, expected] of [
+    ['И. И. Иванов', ['exact-initials']],
+    ['Иванов Иван Иванович', ['surname']],
+    ['Петров П.П.', ['fallback']],
+  ]) {
+    const output = await addImagesToDocx(
+      await makeInputDocx(namedTableDocumentXml(value)),
+      [placement],
+      assets,
+    );
+    assert.deepEqual(await embeddedAssetIds(await JSZip.loadAsync(output)), expected, value);
+  }
 });
 
 test('selects one surname-matched file per independent position and preserves its coordinates', async () => {

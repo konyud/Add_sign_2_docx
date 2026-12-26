@@ -372,7 +372,14 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .placement-rules-dialog { width: min(620px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; }
 .placement-rules-card { padding: 28px; }
 .placement-rules-card h2 { margin-bottom: 8px; }
-.placement-rules-intro { margin: 0 0 17px; color: #788992; font-size: 10px; line-height: 1.55; }
+.placement-rules-intro { margin: 0 0 14px; color: #788992; font-size: 10px; line-height: 1.55; }
+.placement-values-scan { display: grid; justify-items: start; gap: 5px; margin-bottom: 14px; padding: 10px; border: 1px solid #e1ece9; border-radius: 8px; background: #f7fbfa; }
+.collect-placement-values-button { min-height: 30px; padding: 0 10px; border: 1px solid #cfe1dd; border-radius: 7px; background: #fff; color: #467b73; cursor: pointer; font-size: 9px; font-weight: 680; }
+.collect-placement-values-button:hover:not(:disabled) { border-color: #8ebcb5; background: #e9f5f2; }
+.collect-placement-values-button:disabled { color: #98a5a9; cursor: default; }
+.placement-values-scan small, .placement-values-scan span { color: #778b87; font-size: 8.5px; line-height: 1.45; }
+.placement-values-scan span { color: #4f7770; }
+.placement-values-scan span[data-error="true"] { color: #ad6661; }
 .placement-fallback-label, .placement-rule-row label { display: grid; gap: 5px; color: #6f818b; font-size: 9px; font-weight: 650; }
 .placement-fallback-label select, .placement-rule-row input, .placement-rule-row select { width: 100%; min-height: 34px; padding: 6px 9px; border: 1px solid #dbe5e5; border-radius: 7px; background: #fff; color: #405967; font: inherit; font-size: 10px; }
 .placement-fallback-label select:focus, .placement-rule-row input:focus, .placement-rule-row select:focus { border-color: #83b6ad; outline: 2px solid rgba(93, 155, 145, .15); }

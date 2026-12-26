@@ -2,7 +2,7 @@ import { renderAsync } from 'docx-preview';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
-import { addImagesToDocx, analyzeWordXml, getRightCellConditionAnchor, getSupportedImageExtension, getTableCellText, pageCoordinateFallbackPlacements } from './docx.js';
+import { addImagesToDocx, analyzeWordXml, getFioValueKey, getRightCellConditionAnchor, getSupportedImageExtension, getTableCellText, getTableCellTextFromDocx, pageCoordinateFallbackPlacements } from './docx.js';
 import { buildProcessingLogCsv } from './log.js';
 import { copyFilesToDirectory, reserveUniqueFilePathInDirectory, writeFileToDirectory } from './output.js';
 import { presentationPdfOutputPath, reservePresentationPdfOutputPath, siblingPdfOutputPath, wordDocxOutputPath } from './file-paths.js';
@@ -46,6 +46,9 @@ const state = {
   markOfWebChecking: false,
   markOfWebStatus: '',
   markOfWebStatusError: false,
+  conditionValuesScanRunning: false,
+  conditionValuesScanStatus: '',
+  conditionValuesScanError: false,
   pdfEngine: 'libreoffice',
   capabilitiesLoading: false,
   processing: false,
@@ -162,6 +165,8 @@ const elements = {
   placementRulesDialog: $('#placementRulesDialog'),
   closePlacementRulesDialog: $('#closePlacementRulesDialog'),
   donePlacementRulesButton: $('#donePlacementRulesButton'),
+  collectPlacementValuesButton: $('#collectPlacementValuesButton'),
+  placementValuesScanStatus: $('#placementValuesScanStatus'),
   placementFallbackAsset: $('#placementFallbackAsset'),
   placementRuleList: $('#placementRuleList'),
   placementRuleCount: $('#placementRuleCount'),
@@ -552,7 +557,7 @@ function updateProcessButton() {
   const canProcessWithoutDestination = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
   const hasDestination = !elements.directSaveOption.checked || Boolean(state.outputDirectoryHandle);
   const canProcess = canProcessWithoutDestination && hasDestination;
-  elements.processButton.disabled = state.processing || state.copyingFailedFiles || state.markOfWebChecking || !canProcess;
+  elements.processButton.disabled = state.processing || state.copyingFailedFiles || state.markOfWebChecking || state.conditionValuesScanRunning || !canProcess;
 
   if (state.copyingFailedFiles) {
     elements.processButtonText.textContent = 'Копирование файлов…';
@@ -1160,6 +1165,10 @@ function appendAssetOptions(select, selectedAssetId) {
     select.appendChild(empty);
     return;
   }
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Выберите файл…';
+  select.appendChild(placeholder);
   for (const asset of state.assets) {
     const option = document.createElement('option');
     option.value = asset.id;
@@ -1175,14 +1184,23 @@ function renderPlacementRulesDialog() {
   const placement = getSelectedPlacement();
   if (!placement || !isConditionalPlacement(placement)) return;
   const condition = ensurePlacementCondition(placement);
-  const busy = state.processing || state.copyingFailedFiles;
+  const busy = state.processing || state.copyingFailedFiles || state.conditionValuesScanRunning;
   appendAssetOptions(elements.placementFallbackAsset, placement.assetId);
   elements.placementFallbackAsset.disabled = busy || state.assets.length === 0;
+  elements.collectPlacementValuesButton.disabled = busy || !state.wordFiles.length || !placement.conditionCellAnchor || !state.assets.length;
+  elements.collectPlacementValuesButton.textContent = state.conditionValuesScanRunning
+    ? 'Сканируем документы…'
+    : 'Собрать уникальные значения из ячейки';
+  elements.placementValuesScanStatus.hidden = !state.conditionValuesScanStatus;
+  elements.placementValuesScanStatus.textContent = state.conditionValuesScanStatus;
+  elements.placementValuesScanStatus.dataset.error = String(state.conditionValuesScanError);
+  elements.closePlacementRulesDialog.disabled = state.conditionValuesScanRunning;
+  elements.donePlacementRulesButton.disabled = state.conditionValuesScanRunning;
   elements.placementRuleList.replaceChildren();
   if (condition.rules.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'placement-rule-empty';
-    empty.textContent = 'Добавьте хотя бы одну фамилию и выберите для неё изображение.';
+    empty.textContent = 'Соберите значения из ячейки или добавьте фамилию вручную.';
     elements.placementRuleList.appendChild(empty);
   }
 
@@ -1192,11 +1210,12 @@ function renderPlacementRulesDialog() {
     row.setAttribute('role', 'listitem');
 
     const surnameLabel = document.createElement('label');
-    surnameLabel.textContent = `Фамилия ${index + 1}`;
+    surnameLabel.textContent = `${rule.exactMatch ? 'Значение' : 'Фамилия'} ${index + 1}`;
     const surnameInput = document.createElement('input');
     surnameInput.type = 'text';
     surnameInput.autocomplete = 'off';
-    surnameInput.placeholder = 'Например, Иванов';
+    surnameInput.placeholder = rule.exactMatch ? 'Значение из ячейки' : 'Например, Иванов';
+    if (rule.exactMatch) surnameInput.title = 'Собранное значение сопоставляется целиком; регистр, порядок слов и знаки препинания не учитываются.';
     surnameInput.value = rule.matchText || '';
     surnameInput.disabled = busy;
     surnameInput.addEventListener('input', () => {
@@ -1206,7 +1225,7 @@ function renderPlacementRulesDialog() {
     surnameLabel.appendChild(surnameInput);
 
     const assetLabel = document.createElement('label');
-    assetLabel.textContent = 'Файл для этой фамилии';
+    assetLabel.textContent = rule.exactMatch ? 'Изображение для значения' : 'Файл для этой фамилии';
     const assetSelect = document.createElement('select');
     appendAssetOptions(assetSelect, rule.assetId);
     assetSelect.disabled = busy || state.assets.length === 0;
@@ -1220,7 +1239,7 @@ function renderPlacementRulesDialog() {
     removeButton.className = 'placement-rule-remove';
     removeButton.type = 'button';
     removeButton.textContent = '×';
-    removeButton.setAttribute('aria-label', `Удалить правило «${rule.matchText || `Фамилия ${index + 1}`}»`);
+    removeButton.setAttribute('aria-label', `Удалить правило «${rule.matchText || `${rule.exactMatch ? 'Значение' : 'Фамилия'} ${index + 1}`}»`);
     removeButton.disabled = busy;
     removeButton.addEventListener('click', () => {
       condition.rules.splice(index, 1);
@@ -1240,6 +1259,7 @@ function renderPlacementRulesDialog() {
 function openPlacementRulesDialog() {
   const placement = getSelectedPlacement();
   if (!placement || !isConditionalPlacement(placement)) return;
+  if (!elements.placementRulesDialog.open && !state.conditionValuesScanRunning) setPlacementValuesScanStatus('');
   renderPlacementRulesDialog();
   if (!elements.placementRulesDialog.open) elements.placementRulesDialog.showModal();
 }
@@ -1253,6 +1273,115 @@ function addPlacementRule() {
   invalidateResults();
   renderPlacementRulesDialog();
   elements.placementRuleList.querySelector('.placement-rule-row:last-child input')?.focus();
+}
+
+function setPlacementValuesScanStatus(text, error = false, title = '') {
+  state.conditionValuesScanStatus = text;
+  state.conditionValuesScanError = error;
+  elements.placementValuesScanStatus.hidden = !text;
+  elements.placementValuesScanStatus.textContent = text;
+  elements.placementValuesScanStatus.dataset.error = String(error);
+  elements.placementValuesScanStatus.title = title;
+}
+
+async function collectUniquePlacementValues() {
+  if (state.conditionValuesScanRunning) return;
+  const placement = getSelectedPlacement();
+  if (!placement || !isConditionalPlacement(placement)) return;
+  if (!placement.conditionCellAnchor) {
+    setPlacementValuesScanStatus('Сначала выберите ячейку с ФИО внизу предпросмотра.', true);
+    return;
+  }
+  if (!state.wordFiles.length) {
+    setPlacementValuesScanStatus('В выбранной папке нет Word-документов для сканирования.', true);
+    return;
+  }
+  if (!state.assets.length) {
+    setPlacementValuesScanStatus('Сначала добавьте изображения, которым будут назначены значения.', true);
+    return;
+  }
+
+  const condition = ensurePlacementCondition(placement);
+  const previousRules = condition.rules.slice();
+  const files = [...state.wordFiles];
+  const values = new Map();
+  const errors = [];
+  let emptyCellCount = 0;
+  let readCount = 0;
+  state.conditionValuesScanRunning = true;
+  setPlacementValuesScanStatus(`Сканирование выбранной ячейки: 0 из ${files.length} документов…`);
+  syncBusyControls();
+  renderPlacementRulesDialog();
+
+  try {
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      try {
+        const editableFile = await getEditableWordFile(file);
+        const value = await getTableCellTextFromDocx(await editableFile.arrayBuffer(), placement.conditionCellAnchor);
+        const key = getFioValueKey(value);
+        if (!key) {
+          emptyCellCount += 1;
+        } else if (!values.has(key)) {
+          values.set(key, value);
+        }
+        readCount += 1;
+      } catch (error) {
+        errors.push({ path: relativePath(file), message: error.message || 'ошибка чтения ячейки' });
+      }
+      if ((index + 1) % 10 === 0 || index + 1 === files.length) {
+        setPlacementValuesScanStatus(
+          `Сканирование: ${index + 1} из ${files.length}; уникальных значений — ${values.size}; пропущено — ${errors.length}.`,
+          false,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    if (!values.size) {
+      const message = errors.length
+        ? `Не найдено значений. Прочитано: ${readCount}; пропущено с ошибкой: ${errors.length}.`
+        : `В выбранной ячейке нет непустых значений (${readCount} документов проверено).`;
+      setPlacementValuesScanStatus(message, errors.length > 0, errors.slice(0, 3).map((item) => `${item.path}: ${item.message}`).join('\n'));
+      return;
+    }
+
+    const oldExactRules = new Map();
+    for (const rule of previousRules) {
+      if (!rule.exactMatch) continue;
+      const key = getFioValueKey(rule.matchText);
+      if (key && !oldExactRules.has(key)) oldExactRules.set(key, rule);
+    }
+    const collectedKeys = new Set(values.keys());
+    const collectedRules = [...values.entries()].map(([key, matchText]) => {
+      const oldRule = oldExactRules.get(key);
+      return {
+        matchText,
+        assetId: oldRule && state.assets.some((asset) => asset.id === oldRule.assetId) ? oldRule.assetId : '',
+        exactMatch: true,
+      };
+    });
+    const preservedRules = previousRules.filter((rule) => {
+      if (!isConditionTextUsable(rule.matchText)) return false;
+      if (!rule.exactMatch) return true;
+      return !collectedKeys.has(getFioValueKey(rule.matchText));
+    });
+    condition.rules = [...collectedRules, ...preservedRules];
+    invalidateResults();
+    renderPlacementRulesDialog();
+    updateProcessButton();
+
+    const skippedNote = errors.length ? `; с ошибкой пропущено ${errors.length}` : '';
+    const emptyNote = emptyCellCount ? `; пустых ячеек ${emptyCellCount}` : '';
+    const status = `Добавлено уникальных значений: ${values.size}. Прочитано ${readCount} из ${files.length}${emptyNote}${skippedNote}. Назначьте изображение для каждой новой строки.`;
+    setPlacementValuesScanStatus(status, errors.length > 0, errors.slice(0, 3).map((item) => `${item.path}: ${item.message}`).join('\n'));
+  } catch (error) {
+    setPlacementValuesScanStatus(`Не удалось собрать значения: ${error.message || 'ошибка чтения документов.'}`, true);
+  } finally {
+    state.conditionValuesScanRunning = false;
+    renderPlacementRulesDialog();
+    syncBusyControls();
+  }
 }
 
 function updatePlacementElement(element, placement, pageRect) {
@@ -1940,7 +2069,7 @@ function finishElapsedTimer() {
 }
 
 function syncBusyControls() {
-  const busy = state.processing || state.copyingFailedFiles || state.markOfWebChecking;
+  const busy = state.processing || state.copyingFailedFiles || state.markOfWebChecking || state.conditionValuesScanRunning;
   elements.chooseFolderButton.disabled = busy;
   elements.changeFolderButton.disabled = busy;
   elements.emptyChooseFolderButton.disabled = busy;
@@ -2304,7 +2433,7 @@ function generateArchiveWithProgress(zip, onProgress) {
 }
 
 async function processBatch() {
-  if (state.processing || state.copyingFailedFiles) return;
+  if (state.processing || state.copyingFailedFiles || state.conditionValuesScanRunning) return;
   if (state.wordFiles.length && !state.placements.length) {
     showToast('Сначала разместите изображение на странице образца.', 'error');
     return;
@@ -2953,8 +3082,12 @@ function attachEvents() {
     renderPlacementOverlays();
   });
   elements.addPlacementRuleButton.addEventListener('click', addPlacementRule);
+  elements.collectPlacementValuesButton.addEventListener('click', () => { void collectUniquePlacementValues(); });
   elements.closePlacementRulesDialog.addEventListener('click', () => elements.placementRulesDialog.close());
   elements.donePlacementRulesButton.addEventListener('click', () => elements.placementRulesDialog.close());
+  elements.placementRulesDialog.addEventListener('cancel', (event) => {
+    if (state.conditionValuesScanRunning) event.preventDefault();
+  });
   elements.conditionCellButton.addEventListener('click', () => { void toggleConditionCellSelectionMode(); });
   elements.clearConditionCellButton.addEventListener('click', clearConditionCellAnchor);
   elements.restorePdfPreviewButton.addEventListener('click', () => { void restorePdfPreview(); });
