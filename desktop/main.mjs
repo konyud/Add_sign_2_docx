@@ -51,11 +51,6 @@ function withTimeout(promise, timeoutMs, message) {
   ]).finally(() => clearTimeout(timer));
 }
 
-if (smokeTest) {
-  app.disableHardwareAcceleration();
-  app.commandLine.appendSwitch('disable-gpu');
-  app.commandLine.appendSwitch('no-sandbox');
-}
 app.setAppUserModelId(applicationId);
 app.setName('Подпись — пакетная обработка документов');
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
