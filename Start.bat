@@ -31,12 +31,6 @@ if errorlevel 1 goto install_failed
 goto start_app
 
 :start_app
-choice /C YN /M "Check and unblock downloaded Office files before launch?"
-if errorlevel 2 goto launch_app
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0Check-UnblockOfficeFiles.ps1"
-if errorlevel 1 echo Preflight had a problem; continuing without changes.
-
-:launch_app
 echo Starting the local app and opening your browser...
 echo Keep this window open while using the app.
 call npm run dev:local -- --open

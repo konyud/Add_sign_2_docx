@@ -1,86 +1,146 @@
-$ErrorActionPreference = 'Stop'
+﻿param(
+  [Parameter(Mandatory = $true)]
+  [string]$ManifestPath
+)
 
-function Select-SourceFolder {
-  try {
-    Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.Application]::EnableVisualStyles()
-    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description = 'Choose the same source folder you will load in the app.'
-    $dialog.ShowNewFolderButton = $false
-    try {
-      if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        return $dialog.SelectedPath
-      }
-      return $null
-    } finally {
-      $dialog.Dispose()
-    }
-  } catch {
-    return Read-Host 'Enter the full path to the source folder (or leave blank to skip)'
-  }
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+
+function Write-Result {
+  param([hashtable]$Result)
+  [Console]::Out.WriteLine((ConvertTo-Json -InputObject $Result -Compress -Depth 6))
 }
 
 try {
-  $root = Select-SourceFolder
-  if ([string]::IsNullOrWhiteSpace($root)) {
-    Write-Host 'Folder selection canceled; no files were changed.'
+  Add-Type -AssemblyName System.Windows.Forms
+  $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $entries = @($manifest.files)
+  if ($entries.Count -eq 0) {
+    Write-Result @{ status = 'empty'; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = 0; files = @() }
     exit 0
   }
-  $root = (Resolve-Path -LiteralPath $root -ErrorAction Stop).Path
 
+  $folderDialog = New-Object System.Windows.Forms.FolderBrowserDialog
+  $folderDialog.Description = 'Выберите ту же папку, которая выбрана в приложении.'
+  $folderDialog.ShowNewFolderButton = $false
+  $selectedFolderPath = $null
+  try {
+    $folderDialogResult = $folderDialog.ShowDialog()
+    if ($folderDialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
+      $selectedFolderPath = $folderDialog.SelectedPath
+    }
+  } finally {
+    $folderDialog.Dispose()
+  }
+  if ($folderDialogResult -ne [System.Windows.Forms.DialogResult]::OK) {
+    Write-Result @{ status = 'cancelled'; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = 0; files = @() }
+    exit 0
+  }
+
+  $rootPath = (Resolve-Path -LiteralPath $selectedFolderPath -ErrorAction Stop).Path
+  $rootName = Split-Path -Path $rootPath -Leaf
+  $expectedRootName = [string]$manifest.rootName
+  if ($expectedRootName -and -not [string]::Equals($rootName, $expectedRootName, [System.StringComparison]::OrdinalIgnoreCase)) {
+    [void][System.Windows.Forms.MessageBox]::Show(
+      ("Выбрана не та папка, что загружена в приложение.`nВ приложении: {0}`nВыбрана: {1}`nФайлы не изменены." -f $expectedRootName, $rootName),
+      'Папка не совпадает',
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Warning
+    )
+    Write-Result @{ status = 'folder-mismatch'; rootName = $rootName; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = $entries.Count; files = @() }
+    exit 0
+  }
+
+  $rootFullPath = [System.IO.Path]::GetFullPath($rootPath)
+  if (-not $rootFullPath.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+    $rootFullPath += [System.IO.Path]::DirectorySeparatorChar
+  }
   $supportedExtensions = @('.doc', '.docx', '.odt', '.ppt', '.pptx', '.odp')
-  $officeFiles = @(
-    Get-ChildItem -LiteralPath $root -File -Recurse -ErrorAction SilentlyContinue |
-      Where-Object { $supportedExtensions -contains $_.Extension.ToLowerInvariant() }
-  )
-  $markedFiles = @(
-    foreach ($file in $officeFiles) {
-      try {
-        $zone = Get-Content -LiteralPath $file.FullName -Stream Zone.Identifier -Raw -ErrorAction SilentlyContinue
-        if ($zone -match '(?m)^\s*ZoneId\s*=\s*3\s*$') { $file }
-      } catch {
-        # Filesystems without NTFS alternate data streams are treated as unmarked.
+  $markedFiles = @()
+  $missingCount = 0
+
+  foreach ($entry in $entries) {
+    $relativePath = [string]$entry.path
+    if ([string]::IsNullOrWhiteSpace($relativePath)) { throw 'The selected file list contains an empty path.' }
+    $relativePath = $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+    if ([System.IO.Path]::IsPathRooted($relativePath) -or $relativePath.Contains(':') -or $relativePath -match '(^|[\\/])\.\.?([\\/]|$)') {
+      throw 'The selected file list contains an unsafe path.'
+    }
+    if ($supportedExtensions -notcontains [System.IO.Path]::GetExtension($relativePath).ToLowerInvariant()) { continue }
+
+    $fullPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($rootFullPath, $relativePath))
+    if (-not $fullPath.StartsWith($rootFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw 'The selected file list contains a path outside the chosen folder.'
+    }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+      $missingCount += 1
+      continue
+    }
+
+    $expectedSize = [long]$entry.size
+    $actualFile = Get-Item -LiteralPath $fullPath -ErrorAction Stop
+    if ($actualFile.Length -ne $expectedSize) {
+      $missingCount += 1
+      continue
+    }
+    $expectedLastModified = [long]$entry.lastModified
+    if ($expectedLastModified -gt 0) {
+      $actualLastModified = [long]([System.DateTimeOffset]$actualFile.LastWriteTimeUtc).ToUnixTimeMilliseconds()
+      if ([Math]::Abs($actualLastModified - $expectedLastModified) -gt 2000) {
+        $missingCount += 1
+        continue
       }
     }
-  )
 
-  if ($markedFiles.Count -eq 0) {
-    Write-Host 'No Mark-of-the-Web streams were found on supported Word or presentation files.'
-    Write-Host 'The app will start normally.'
-    exit 0
-  }
-
-  Write-Host ''
-  Write-Host ("Found {0} supported Office file(s) marked as Internet downloads (ZoneId=3):" -f $markedFiles.Count)
-  $shownFiles = @($markedFiles | Select-Object -First 25)
-  foreach ($file in $shownFiles) { Write-Host ("  " + $file.FullName) }
-  if ($markedFiles.Count -gt $shownFiles.Count) {
-    Write-Host ("  ... and {0} more" -f ($markedFiles.Count - $shownFiles.Count))
-  }
-  Write-Host ''
-  Write-Host 'Only the Zone.Identifier security stream will be removed; document contents are not edited.'
-  Write-Host 'Do this only for files from sources you trust.'
-  $confirmation = Read-Host 'Type YES to unblock these files before loading the same folder in the app'
-  if ($confirmation -cne 'YES') {
-    Write-Host 'No files were changed.'
-    exit 0
-  }
-
-  $unblocked = 0
-  $failed = 0
-  foreach ($file in $markedFiles) {
-    try {
-      Unblock-File -LiteralPath $file.FullName -ErrorAction Stop
-      $unblocked += 1
-    } catch {
-      $failed += 1
-      Write-Host ("Could not unblock: {0} ({1})" -f $file.FullName, $_.Exception.Message)
+    $zone = Get-Content -LiteralPath $fullPath -Stream Zone.Identifier -Raw -ErrorAction SilentlyContinue
+    if ($zone -match '(?m)^\s*ZoneId\s*=\s*3\s*$') {
+      $markedFiles += [pscustomobject]@{ RelativePath = $relativePath; FullPath = $fullPath }
     }
   }
-  Write-Host ("Unblocked {0} file(s); failed: {1}." -f $unblocked, $failed)
-  if ($failed -gt 0) { exit 1 }
-  exit 0
+
+  if ($markedFiles.Count -eq 0) {
+    Write-Result @{ status = 'none'; rootName = $rootName; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = $missingCount; files = @() }
+    exit 0
+  }
+
+  $visibleNames = @($markedFiles | Select-Object -First 12 | ForEach-Object { $_.RelativePath })
+  $nameList = $visibleNames -join "`n"
+  if ($markedFiles.Count -gt $visibleNames.Count) {
+    $nameList += "`n... and {0} more" -f ($markedFiles.Count - $visibleNames.Count)
+  }
+  $confirmationText = @(
+    ("Среди выбранных файлов Office найдены файлы с отметкой «Скачано из Интернета» (ZoneId=3): {0}." -f $markedFiles.Count),
+    '',
+    $nameList,
+    '',
+    'Снимайте отметку только у файлов из источников, которым доверяете. Содержимое документов не меняется.',
+    'Снять отметку у этих файлов?'
+  ) -join "`n"
+  $decision = [System.Windows.Forms.MessageBox]::Show(
+    $confirmationText,
+    'Найдена интернет-отметка',
+    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+    [System.Windows.Forms.MessageBoxIcon]::Warning,
+    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+  )
+  if ($decision -ne [System.Windows.Forms.DialogResult]::Yes) {
+    Write-Result @{ status = 'declined'; rootName = $rootName; markedCount = $markedFiles.Count; unblockedCount = 0; failedCount = 0; missingCount = $missingCount; files = @($markedFiles | ForEach-Object { $_.RelativePath }) }
+    exit 0
+  }
+
+  $unblockedCount = 0
+  $failedCount = 0
+  foreach ($file in $markedFiles) {
+    try {
+      Unblock-File -LiteralPath $file.FullPath -ErrorAction Stop
+      $unblockedCount += 1
+    } catch {
+      $failedCount += 1
+    }
+  }
+  $status = if ($failedCount -gt 0) { 'partial' } else { 'unblocked' }
+  Write-Result @{ status = $status; rootName = $rootName; markedCount = $markedFiles.Count; unblockedCount = $unblockedCount; failedCount = $failedCount; missingCount = $missingCount; files = @($markedFiles | ForEach-Object { $_.RelativePath }) }
 } catch {
-  Write-Host ("Preflight could not finish: {0}" -f $_.Exception.Message)
-  exit 1
+  Write-Result @{ status = 'error'; message = $_.Exception.Message; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = 0; files = @() }
 }

@@ -3,12 +3,14 @@ import JSZip from 'jszip';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { LIBREOFFICE_PDF_EXTENSIONS, PRESENTATION_EXTENSIONS, WORD_DOCX_CONVERSION_EXTENSIONS } from './src/formats.js';
 import { MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
 import { defineConfig } from 'vite';
 
 const isWindows = process.platform === 'win32';
+const unblockOfficeFilesScriptPath = fileURLToPath(new URL('./Check-UnblockOfficeFiles.ps1', import.meta.url));
+const unblockOfficeExtensions = new Set(['.doc', '.docx', '.odt', '.ppt', '.pptx', '.odp']);
 const libreOfficeCandidates = [
   process.env.LIBREOFFICE_PATH,
   process.env.SOFFICE_PATH,
@@ -209,7 +211,10 @@ async function readRequestBody(request, maxBytes = 150 * 1024 * 1024) {
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > maxBytes) throw new Error('Файл слишком большой для преобразования (лимит 150 МБ).');
+    if (size > maxBytes) {
+      const limitMb = Math.floor(maxBytes / 1024 / 1024);
+      throw Object.assign(new Error(`Переданные данные превышают лимит ${limitMb} МБ.`), { statusCode: 413 });
+    }
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -220,6 +225,55 @@ function cleanFilename(rawName) {
   const base = path.basename(normalized).replace(/[\u0000-\u001f]/g, '').trim();
   if (!base || base === '.' || base === '..') return 'document.docx';
   return base;
+}
+
+export function isSameOriginLocalRequest(request) {
+  const origin = request.headers.origin;
+  const host = request.headers.host;
+  if (!origin || !host) return false;
+  try {
+    const parsed = new URL(origin);
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(hostname) || hostname.endsWith('.localhost');
+    return isLoopback && parsed.host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeOfficeFileManifest(payload) {
+  const rootName = typeof payload?.rootName === 'string' ? payload.rootName.trim() : '';
+  if (!rootName || rootName.length > 255 || /[\\/:\u0000-\u001f]/.test(rootName) || rootName === '.' || rootName === '..') {
+    throw new Error('Не удалось безопасно определить выбранную папку. Выберите её заново.');
+  }
+  if (!Array.isArray(payload?.files) || payload.files.length < 1 || payload.files.length > 20000) {
+    throw new Error('Список файлов пуст или слишком велик для проверки.');
+  }
+
+  const seen = new Set();
+  const files = [];
+  for (const entry of payload.files) {
+    const rawPath = typeof entry?.path === 'string' ? entry.path : '';
+    const relativePath = rawPath.replace(/\\/g, '/');
+    const parts = relativePath.split('/');
+    if (!relativePath || relativePath.length > 4096 || relativePath.startsWith('/')
+      || /^[a-z]:/i.test(relativePath)
+      || parts.some((part) => !part || part === '.' || part === '..' || part.includes(':') || /[\u0000-\u001f]/.test(part))) {
+      throw new Error('Список содержит некорректный путь к файлу.');
+    }
+    const extension = path.posix.extname(relativePath).toLowerCase();
+    if (!unblockOfficeExtensions.has(extension)) throw new Error('Список содержит неподдерживаемый тип файла.');
+    const size = Number(entry.size);
+    const lastModified = Number(entry.lastModified);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error('Список содержит некорректный размер файла.');
+    if (!Number.isSafeInteger(lastModified) || lastModified < 0) throw new Error('Список содержит некорректную дату изменения файла.');
+    const key = relativePath.toLocaleLowerCase('en-US');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    files.push({ path: relativePath, size, lastModified });
+  }
+  if (!files.length) throw new Error('Нет поддерживаемых файлов для проверки.');
+  return { rootName, files };
 }
 
 async function convertBufferToDocx(buffer, filename, executable, { signal } = {}) {
@@ -466,6 +520,7 @@ function localOfficeApi() {
         pdfExport: office.available,
         docxConversion: office.available,
         pdfEngines: { libreoffice: office.available, word: word.available },
+        markOfWebUnblock: isWindows,
         engine: office.available ? 'LibreOffice' : word.available ? 'Microsoft Word' : null,
         hint: office.available
           ? null
@@ -473,6 +528,52 @@ function localOfficeApi() {
             ? 'LibreOffice не найден: Microsoft Word доступен для PDF документов, но DOC/ODT требуют конвертации, а PowerPoint/Impress PDF требуют LibreOffice.'
             : 'Microsoft Word и LibreOffice не найдены на компьютере, где запущено приложение. Установите один из них и нажмите «Проверить снова».',
       });
+      return;
+    }
+
+    if (url.pathname === '/api/unblock-office-files' && request.method === 'POST') {
+      if (!isWindows) {
+        sendJson(response, 501, { error: 'Проверка отметки Zone.Identifier доступна только в локальном приложении для Windows.' });
+        return;
+      }
+      if (!isSameOriginLocalRequest(request)) {
+        sendJson(response, 403, { error: 'Запрос проверки должен прийти из локального приложения.' });
+        return;
+      }
+
+      let body;
+      let manifest;
+      try {
+        body = await readRequestBody(request, 8 * 1024 * 1024);
+        manifest = normalizeOfficeFileManifest(JSON.parse(body.toString('utf8')));
+      } catch (error) {
+        if (response.destroyed) return;
+        sendJson(response, error.statusCode || 400, { error: error.message || 'Некорректный список файлов.' });
+        return;
+      }
+
+      let directory;
+      try {
+        directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-unblock-'));
+        const manifestPath = path.join(directory, 'selected-files.json');
+        await writeFile(manifestPath, JSON.stringify(manifest), 'utf8');
+        const { stdout } = await runProcess('powershell.exe', [
+          '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File',
+          unblockOfficeFilesScriptPath, '-ManifestPath', manifestPath,
+        ], 5 * 60 * 1000);
+        if (response.destroyed) return;
+        let result;
+        try {
+          result = JSON.parse(stdout.trim());
+        } catch {
+          throw new Error('Локальная проверка не вернула корректный результат.');
+        }
+        sendJson(response, 200, result);
+      } catch (error) {
+        if (!response.destroyed) sendJson(response, 500, { error: error.message || 'Не удалось запустить локальную проверку файлов.' });
+      } finally {
+        if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+      }
       return;
     }
 

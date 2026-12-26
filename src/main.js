@@ -42,7 +42,10 @@ const state = {
   previewPageCount: 1,
   pageIndex: 0,
   zoom: 0.85,
-  capabilities: { pdfExport: false, docxConversion: false, pdfEngines: { libreoffice: false, word: false }, engine: null, hint: null },
+  capabilities: { pdfExport: false, docxConversion: false, pdfEngines: { libreoffice: false, word: false }, markOfWebUnblock: false, engine: null, hint: null },
+  markOfWebChecking: false,
+  markOfWebStatus: '',
+  markOfWebStatusError: false,
   pdfEngine: 'libreoffice',
   capabilitiesLoading: false,
   processing: false,
@@ -91,6 +94,9 @@ const elements = {
   folderName: $('#folderName'),
   folderHint: $('#folderHint'),
   fileSummary: $('#fileSummary'),
+  motwControls: $('#motwControls'),
+  unblockOfficeFilesButton: $('#unblockOfficeFilesButton'),
+  unblockOfficeFilesStatus: $('#unblockOfficeFilesStatus'),
   docxCount: $('#docxCount'),
   pptCount: $('#pptCount'),
   fileDetails: $('#fileDetails'),
@@ -372,6 +378,22 @@ function renderFolderSummary() {
     more.textContent = `И ещё ${allFiles.length - 120} файлов`;
     elements.supportedFileList.appendChild(more);
   }
+  updateMarkOfWebControls();
+}
+
+function updateMarkOfWebControls() {
+  const available = state.folderSelected
+    && state.sourceFiles.length > 0
+    && isLocalAppOrigin()
+    && state.capabilities.markOfWebUnblock;
+  elements.motwControls.hidden = !available;
+  elements.unblockOfficeFilesButton.disabled = state.processing || state.copyingFailedFiles || state.markOfWebChecking;
+  elements.unblockOfficeFilesButton.textContent = state.markOfWebChecking
+    ? 'Проверяем…'
+    : 'Проверить и разблокировать…';
+  elements.unblockOfficeFilesStatus.hidden = !state.markOfWebStatus;
+  elements.unblockOfficeFilesStatus.textContent = state.markOfWebStatus;
+  elements.unblockOfficeFilesStatus.dataset.error = String(state.markOfWebStatusError);
 }
 
 function renderSampleSelect() {
@@ -475,6 +497,7 @@ async function loadCapabilities({ refresh = false } = {}) {
       pdfExport: pdfEngines.libreoffice,
       docxConversion: Boolean(result.docxConversion),
       pdfEngines,
+      markOfWebUnblock: Boolean(result.markOfWebUnblock),
       engine: result.engine || null,
       hint: result.hint || null,
     };
@@ -486,6 +509,7 @@ async function loadCapabilities({ refresh = false } = {}) {
       pdfExport: false,
       docxConversion: false,
       pdfEngines: { libreoffice: false, word: false },
+      markOfWebUnblock: false,
       engine: null,
       hint: `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`,
     };
@@ -493,6 +517,7 @@ async function loadCapabilities({ refresh = false } = {}) {
   } finally {
     state.capabilitiesLoading = false;
     updatePdfOptions();
+    updateMarkOfWebControls();
   }
   const pdfEngineChanged = previousPdfEngine !== state.pdfEngine;
   const pdfPreviewBecameAvailable = !previousPdfSupport && hasWordPdfEngine() && state.previewMode === 'docx';
@@ -527,7 +552,7 @@ function updateProcessButton() {
   const canProcessWithoutDestination = hasWordFiles ? Boolean(hasWordPlacement && hasWordOutput) : canMakePowerPointPdf;
   const hasDestination = !elements.directSaveOption.checked || Boolean(state.outputDirectoryHandle);
   const canProcess = canProcessWithoutDestination && hasDestination;
-  elements.processButton.disabled = state.processing || state.copyingFailedFiles || !canProcess;
+  elements.processButton.disabled = state.processing || state.copyingFailedFiles || state.markOfWebChecking || !canProcess;
 
   if (state.copyingFailedFiles) {
     elements.processButtonText.textContent = 'Копирование файлов…';
@@ -1758,6 +1783,67 @@ function changeZoom(delta) {
   }
 }
 
+async function checkAndUnblockOfficeFiles() {
+  if (state.markOfWebChecking || state.processing || state.copyingFailedFiles || !state.sourceFiles.length) return;
+  if (!isLocalAppOrigin() || !state.capabilities.markOfWebUnblock) {
+    showToast('Проверка доступна только в локальном приложении для Windows.', 'error');
+    return;
+  }
+
+  state.markOfWebChecking = true;
+  state.markOfWebStatus = 'В системном окне выберите ту же папку, что загружена в приложение.';
+  state.markOfWebStatusError = false;
+  syncBusyControls();
+  try {
+    const response = await fetch('/api/unblock-office-files', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        rootName: state.rootName,
+        files: state.sourceFiles.map((file) => ({ path: relativePath(file), size: file.size, lastModified: file.lastModified })),
+      }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || `Проверка не выполнена (${response.status}).`);
+
+    const missingNote = result.missingCount ? ` Не совпало с выбранной папкой: ${result.missingCount}.` : '';
+    if (result.status === 'unblocked') {
+      state.markOfWebStatus = `Снята интернет-отметка у файлов: ${result.unblockedCount}.${missingNote}`;
+      state.markOfWebStatusError = result.failedCount > 0 || result.missingCount > 0;
+    } else if (result.status === 'partial') {
+      state.markOfWebStatus = `Разблокировано: ${result.unblockedCount}; не удалось: ${result.failedCount}.${missingNote}`;
+      state.markOfWebStatusError = true;
+    } else if (result.status === 'none') {
+      state.markOfWebStatus = result.missingCount
+        ? `Отметка не найдена среди совпавших файлов. Проверьте ту же папку и структуру подпапок.${missingNote}`
+        : 'У выбранных файлов интернет-отметка не найдена.';
+      state.markOfWebStatusError = result.missingCount > 0;
+    } else if (result.status === 'declined') {
+      state.markOfWebStatus = 'Снятие отметки отменено; файлы не изменены.';
+      state.markOfWebStatusError = false;
+    } else if (result.status === 'cancelled') {
+      state.markOfWebStatus = 'Выбор папки отменён; файлы не изменены.';
+      state.markOfWebStatusError = false;
+    } else if (result.status === 'folder-mismatch') {
+      state.markOfWebStatus = `Выбрана папка «${result.rootName || 'другая'}», а в приложении — «${state.rootName}». Ничего не изменено.`;
+      state.markOfWebStatusError = true;
+    } else if (result.status === 'empty') {
+      state.markOfWebStatus = 'В выбранной папке нет совпавших поддерживаемых файлов.';
+      state.markOfWebStatusError = true;
+    } else {
+      throw new Error(result.message || 'Не удалось проверить отметку Windows.');
+    }
+    showToast(state.markOfWebStatus, state.markOfWebStatusError ? 'error' : 'info');
+  } catch (error) {
+    state.markOfWebStatus = `Проверка не выполнена: ${error.message || 'ошибка локальной службы.'}`;
+    state.markOfWebStatusError = true;
+    showToast(state.markOfWebStatus, 'error');
+  } finally {
+    state.markOfWebChecking = false;
+    syncBusyControls();
+  }
+}
+
 function processSourceFolder(files) {
   if (state.processing || state.copyingFailedFiles) return;
   state.folderSelected = true;
@@ -1769,6 +1855,8 @@ function processSourceFolder(files) {
   state.wordFiles = state.sourceFiles.filter((file) => WORD_DOCUMENT_EXTENSIONS.includes(extensionOf(file)));
   state.powerPointFiles = state.sourceFiles.filter((file) => PRESENTATION_EXTENSIONS.includes(extensionOf(file)));
   state.rootName = files.find((file) => file.webkitRelativePath)?.webkitRelativePath.split('/')[0] || 'Выбранная папка';
+  state.markOfWebStatus = '';
+  state.markOfWebStatusError = false;
   state.placements = [];
   state.selectedPlacementId = null;
   state.cellSelectionMode = false;
@@ -1852,7 +1940,7 @@ function finishElapsedTimer() {
 }
 
 function syncBusyControls() {
-  const busy = state.processing || state.copyingFailedFiles;
+  const busy = state.processing || state.copyingFailedFiles || state.markOfWebChecking;
   elements.chooseFolderButton.disabled = busy;
   elements.changeFolderButton.disabled = busy;
   elements.emptyChooseFolderButton.disabled = busy;
@@ -1879,6 +1967,7 @@ function syncBusyControls() {
   elements.placementFallbackAsset.disabled = busy;
   updatePreviewControls();
   updateTableAnchorControls();
+  updateMarkOfWebControls();
   updateProcessButton();
 }
 
@@ -2813,6 +2902,7 @@ function attachEvents() {
     processSourceFolder(files);
     elements.folderInput.value = '';
   });
+  elements.unblockOfficeFilesButton.addEventListener('click', () => { void checkAndUnblockOfficeFiles(); });
 
   elements.addImagesButton.addEventListener('click', () => elements.imageInput.click());
   elements.imageInput.addEventListener('change', async () => {
