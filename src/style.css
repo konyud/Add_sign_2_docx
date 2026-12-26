@@ -318,6 +318,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .guidance-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .placement-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 1; min-width: 0; }
 .placement-picker-control, .placement-mode-control { display: grid; gap: 2px; min-width: 0; color: #87969e; font-size: 7px; line-height: 1.1; }
+.placement-mode-control { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
 .placement-picker-control select, .placement-mode-control select { min-height: 26px; max-width: 185px; padding: 3px 6px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 8px; }
 .placement-picker-control select { width: 150px; }
 .placement-mode-control select { width: 88px; }
