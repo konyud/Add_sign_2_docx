@@ -9,7 +9,7 @@ let applicationUrl = '';
 let closingServer = false;
 let startupLogPath = '';
 const smokeTest = process.env.DOCX_SIGN_SMOKE_TEST === '1';
-const smokeLogPath = smokeTest ? process.env.DOCX_SIGN_SMOKE_LOG : '';
+const smokeLogPath = process.env.DOCX_SIGN_SMOKE_LOG || '';
 
 async function writeStartupLog(message) {
   try {

@@ -41,23 +41,26 @@ jobs:
             throw 'Packaged app executable was not found in release/win-unpacked.'
           }
 
-          $env:DOCX_SIGN_SMOKE_TEST = '1'
-          $env:DOCX_SIGN_SMOKE_LOG = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
-          $process = Start-Process -FilePath $app.FullName -PassThru
+          $smokeLog = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
+          $process = Start-Process -FilePath $app.FullName -PassThru -Environment @{
+            DOCX_SIGN_SMOKE_TEST = '1'
+            DOCX_SIGN_SMOKE_LOG = $smokeLog
+          }
           if (-not $process.WaitForExit(120000)) {
-            $logPath = $env:DOCX_SIGN_SMOKE_LOG
-            $details = if (Test-Path -LiteralPath $logPath) {
-              (Get-Content -LiteralPath $logPath -Tail 20) -join ' | '
+            $process.Refresh()
+            $windowInfo = "PID=$($process.Id); WindowHandle=$($process.MainWindowHandle); WindowTitle=$($process.MainWindowTitle)"
+            $details = if (Test-Path -LiteralPath $smokeLog) {
+              (Get-Content -LiteralPath $smokeLog -Tail 20) -join ' | '
             } else {
               'No startup diagnostic log was written.'
             }
-            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            $details = "$windowInfo; $details" -replace '[\r\n]+', ' ' -replace '%', '%25'
             Write-Output "::error title=Packaged app startup timed out::$details"
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             throw 'Packaged app did not finish its startup smoke test within 120 seconds.'
           }
           if ($process.ExitCode -ne 0) {
-            $logPath = $env:DOCX_SIGN_SMOKE_LOG
+            $logPath = $smokeLog
             $details = if (Test-Path -LiteralPath $logPath) {
               (Get-Content -LiteralPath $logPath -Tail 20) -join ' | '
             } else {
