@@ -78,6 +78,68 @@ jobs:
       - name: Build Windows installer
         run: npm run desktop:build:win
 
+      - name: Install and smoke-test the Windows installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -LiteralPath 'release' -Filter '*.exe' -File |
+            Select-Object -First 1
+          if (-not $installer) { throw 'Windows installer was not found in release/.' }
+
+          function Get-LogTail([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return 'No log was written.' }
+            try { return (Get-Content -LiteralPath $Path -Tail 30 -ErrorAction Stop) -join ' | ' }
+            catch { return "Could not read log: $($_.Exception.Message)" }
+          }
+
+          $installDir = Join-Path $env:RUNNER_TEMP 'docx-signature-installed'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "Silent installer exited with code $($install.ExitCode)."
+          }
+
+          $app = Join-Path $installDir 'docx-signature-tool.exe'
+          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+            $installedFiles = if (Test-Path -LiteralPath $installDir) {
+              Get-ChildItem -LiteralPath $installDir -Recurse -File | ForEach-Object { $_.FullName }
+            } else {
+              @('Install directory was not created.')
+            }
+            throw "Installed app executable was not found. Files: $($installedFiles -join '; ')"
+          }
+
+          Get-Process -Name 'docx-signature-tool' -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          $smokeLog = Join-Path $env:RUNNER_TEMP 'installed-desktop-startup.log'
+          $smokeStdout = Join-Path $env:RUNNER_TEMP 'installed-desktop-startup.stdout.log'
+          $smokeStderr = Join-Path $env:RUNNER_TEMP 'installed-desktop-startup.stderr.log'
+          $process = Start-Process -FilePath $app -WorkingDirectory $installDir `
+            -ArgumentList @('--enable-logging=stderr', '--v=1') -PassThru `
+            -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr -Environment @{
+              DOCX_SIGN_SMOKE_TEST = '1'
+              DOCX_SIGN_SMOKE_LOG = $smokeLog
+            }
+
+          if (-not $process.WaitForExit(120000)) {
+            $process.Refresh()
+            $windowInfo = "PID=$($process.Id); WindowHandle=$($process.MainWindowHandle); WindowTitle=$($process.MainWindowTitle)"
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            $process.WaitForExit(5000) | Out-Null
+            $details = "$windowInfo; startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Installed app startup timed out::$details"
+            throw 'Installed app did not finish its startup smoke test within 120 seconds.'
+          }
+          if ($process.ExitCode -ne 0) {
+            $details = "startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Installed app startup failed::$details"
+            throw "Installed app smoke test exited with code $($process.ExitCode)."
+          }
+          if (-not ((Get-Content -LiteralPath $smokeLog -Raw) -match 'Packaged app smoke test passed')) {
+            throw 'Installed app exited without recording the UI-ready success marker.'
+          }
+          Write-Host 'The NSIS-installed app launched and rendered the UI successfully.'
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
