@@ -9,7 +9,10 @@ import { MAX_PDF_BATCH_FILES } from './src/pdf-batch.js';
 import { defineConfig } from 'vite';
 
 const isWindows = process.platform === 'win32';
-const unblockOfficeFilesScriptPath = fileURLToPath(new URL('./Check-UnblockOfficeFiles.ps1', import.meta.url));
+const unpackedResourceRoot = process.env.DOCX_SIGN_UNPACKED_ROOT;
+const unblockOfficeFilesScriptPath = unpackedResourceRoot
+  ? path.join(unpackedResourceRoot, 'Check-UnblockOfficeFiles.ps1')
+  : fileURLToPath(new URL('./Check-UnblockOfficeFiles.ps1', import.meta.url));
 const unblockOfficeExtensions = new Set(['.doc', '.docx', '.odt', '.ppt', '.pptx', '.odp']);
 const libreOfficeCandidates = [
   process.env.LIBREOFFICE_PATH,
@@ -503,7 +506,7 @@ async function convertBatchBuffersToPdfs(inputs, executable, { signal } = {}) {
   }
 }
 
-function localOfficeApi() {
+export function localOfficeApi() {
   const handle = async (request, response, next) => {
     let url;
     try {
