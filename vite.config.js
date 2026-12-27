@@ -73,10 +73,11 @@ $results = @{}
 try {
   Write-OfficeDiagnostic 'engine=Word stage=launch-start'
   $word = New-Object -ComObject Word.Application
-  $word.Visible = $false
-  $word.DisplayAlerts = 0
+  $showWord = $env:DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE -eq '1'
+  $word.Visible = $showWord
+  $word.DisplayAlerts = if ($showWord) { -1 } else { 0 }
   try { $word.AutomationSecurity = 3 } catch {}
-  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds)"
+  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds) visible=$showWord display_alerts=$($word.DisplayAlerts)"
   $enumerationClock = [System.Diagnostics.Stopwatch]::StartNew()
   Write-OfficeDiagnostic 'engine=Word stage=enumerate-start'
   $documents = @(Get-ChildItem -LiteralPath $InputDirectory -Filter '*.docx' -File | Sort-Object Name)

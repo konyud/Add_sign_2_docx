@@ -148,14 +148,24 @@ jobs:
           Copy-Item -Path @('README.md', 'Start.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
           Copy-Item -Path 'src' -Destination $bundle -Recurse
           @'
+          @echo off
+          setlocal
+          set "DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE=1"
+          set "VITE_DISABLE_WORD_PDF_PREVIEW=1"
+          call "%~dp0Start.bat"
+          exit /b %ERRORLEVEL%
+          '@ | Set-Content -Path (Join-Path $bundle 'Start-Diagnostics.bat') -Encoding ascii
+          @'
           ПОДПИСЬ — браузерная версия с диагностикой Word
 
-          1. Распакуйте архив и запустите Start.bat. Не закрывайте окно сервера.
-          2. В браузере откройте F12 → Console.
-          3. Выберите Microsoft Word и повторите обработку тех же файлов.
-          4. Для диагностики пришлите строки [Office diagnostic ...] из Console и окна сервера.
+          Запускайте Start-Diagnostics.bat, а не Start.bat: в этом режиме автоматически отключён отдельный PDF-предпросмотр Word, а окно Word будет показано во время пакетного экспорта. Структурный предпросмотр DOCX останется доступен.
 
-          Логи содержат только этапы, время и размеры; документы и изображения отправлять не нужно.
+          1. Сохраните и закройте открытые документы Word, затем распакуйте архив и запустите Start-Diagnostics.bat. Не закрывайте окно сервера.
+          2. В браузере откройте F12 → Console и выберите Microsoft Word.
+          3. Повторите обработку; при зависании проверьте появившееся окно Word. Если виден диалог, не закрывайте его — пришлите его текст или скриншот.
+          4. Пришлите строки [Office diagnostic ...] из Console и окна сервера, включая строки после save-pdf-start, если они появятся.
+
+          Логи содержат только этапы, время и размеры; документы и изображения отправлять не нужно. Не отправляйте сами документы.
           '@ | Set-Content -Path (Join-Path $bundle 'START_HERE.txt') -Encoding utf8
           $archive = Join-Path $PWD 'release/docx-signature-browser-diagnostics.zip'
           Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive -Force

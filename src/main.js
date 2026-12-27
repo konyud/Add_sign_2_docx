@@ -2101,8 +2101,10 @@ async function loadPreview(file) {
     state.pageIndex = 0;
     elements.previewHost.hidden = false;
 
-    const needsPdfPreview = hasWordPdfEngine() && isLocalAppOrigin();
     const engine = state.pdfEngine;
+    const wordPdfPreviewDisabledForDiagnostics = import.meta.env.VITE_DISABLE_WORD_PDF_PREVIEW === '1';
+    const needsPdfPreview = hasWordPdfEngine() && isLocalAppOrigin()
+      && !(engine === 'word' && wordPdfPreviewDisabledForDiagnostics);
     const rendered = await renderDocxFallback(editableFile, token, diagnosticId);
     if (!rendered || token !== state.renderToken) return;
     state.previewLoading = false;
@@ -2112,6 +2114,9 @@ async function loadPreview(file) {
     updatePlacementTools();
     updateProcessButton();
     logOfficeDiagnostic(diagnosticId, `client=preview stage=structural-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} needs_pdf=${needsPdfPreview}`);
+    if (wordPdfPreviewDisabledForDiagnostics && engine === 'word') {
+      logOfficeDiagnostic(diagnosticId, 'client=preview stage=pdf-upgrade-skipped reason=diagnostic-isolation');
+    }
 
     if (needsPdfPreview) {
       setPreviewStatus(`Структурный предпросмотр · готовим точный PDF через ${pdfEngineLabel(engine)}…`, true);
