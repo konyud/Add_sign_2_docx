@@ -36,7 +36,8 @@ jobs:
           if (-not $match.Success) { throw 'The embedded Word VBScript host was not found.' }
           $scriptPath = Join-Path $env:RUNNER_TEMP 'word-pdf-host-check.vbs'
           Set-Content -LiteralPath $scriptPath -Value $match.Groups[1].Value -Encoding ascii
-          $scriptArgs = @('//NoLogo', '//B', $scriptPath, '--self-test')
+          $env:DOCX_SIGN_WORD_HOST_SELF_TEST = '1'
+          $scriptArgs = @('//NoLogo', $scriptPath)
           $output = (& "$env:WINDIR\System32\cscript.exe" @scriptArgs 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $output -notmatch 'WORD_VBS_HOST_OK') {
             $details = ($output -replace '[\r\n]+', ' | ').Trim().Replace('%', '%25')

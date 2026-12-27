@@ -162,8 +162,8 @@ Dim resultJson, firstResult, fileIndex, fileCount, pdfBytes, errorCode
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 Set env = shell.Environment("PROCESS")
-If WScript.Arguments.Count = 1 And WScript.Arguments(0) = "--self-test" Then
-  WScript.Echo "WORD_VBS_HOST_OK"
+If CStr(env("DOCX_SIGN_WORD_HOST_SELF_TEST")) = "1" Then
+  WScript.StdOut.WriteLine "WORD_VBS_HOST_OK"
   WScript.Quit 0
 End If
 inputDirectory = WScript.Arguments(0)
@@ -276,7 +276,7 @@ If Not word Is Nothing Then
   Set word = Nothing
   Call WriteDiagnostic("engine=Word stage=quit-done total_ms=" & ElapsedMs(batchStarted))
 End If
-WScript.Echo resultJson & "}}"
+WScript.StdOut.WriteLine resultJson & "}}"
 WScript.Quit 0
 
 Sub WriteDiagnostic(message)
@@ -879,7 +879,7 @@ async function convertWordPdfBatchOnce(inputs, {
     try {
       const processCommand = useWindowsScriptHost ? 'cscript.exe' : 'powershell.exe';
       const processArgs = useWindowsScriptHost
-        ? ['//NoLogo', '//B', scriptPath, inputDirectory, outputDirectory]
+        ? ['//NoLogo', scriptPath, inputDirectory, outputDirectory]
         : [
             '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
             '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
