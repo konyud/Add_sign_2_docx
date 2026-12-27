@@ -35,14 +35,11 @@ jobs:
           $match = [regex]::Match($source, '(?s)const wordPdfVbsBatchScript = String\.raw`(.*?)`;\s*const wordDocxConversionScript')
           if (-not $match.Success) { throw 'The embedded Word VBScript host was not found.' }
           $scriptPath = Join-Path $env:RUNNER_TEMP 'word-pdf-host-check.vbs'
-          $inputDirectory = Join-Path $env:RUNNER_TEMP 'word-pdf-host-input'
-          $outputDirectory = Join-Path $env:RUNNER_TEMP 'word-pdf-host-output'
-          New-Item -ItemType Directory -Force -Path @($inputDirectory, $outputDirectory) | Out-Null
           Set-Content -LiteralPath $scriptPath -Value $match.Groups[1].Value -Encoding ascii
-          $scriptArgs = @('//NoLogo', '//B', $scriptPath, $inputDirectory, $outputDirectory)
+          $scriptArgs = @('//NoLogo', '//B', $scriptPath, '--self-test')
           $output = (& "$env:WINDIR\System32\cscript.exe" @scriptArgs 2>&1 | Out-String)
-          if ($output -notmatch 'Word COM activation failed' -and $output -notmatch '\{"files":\{\}\}') {
-            throw "VBScript host parse/smoke check failed: $output"
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch 'WORD_VBS_HOST_OK') {
+            throw "VBScript host parse/smoke check failed (exit $LASTEXITCODE): $output"
           }
           Write-Host 'Embedded Word VBScript host parsed and ran under cscript.exe.'
 

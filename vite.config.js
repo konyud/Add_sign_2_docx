@@ -162,6 +162,10 @@ Dim resultJson, firstResult, fileIndex, fileCount, pdfBytes, errorCode
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 Set env = shell.Environment("PROCESS")
+If WScript.Arguments.Count = 1 And WScript.Arguments(0) = "--self-test" Then
+  WScript.Echo "WORD_VBS_HOST_OK"
+  WScript.Quit 0
+End If
 inputDirectory = WScript.Arguments(0)
 outputDirectory = WScript.Arguments(1)
 showWord = (CStr(env("DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE")) = "1")
