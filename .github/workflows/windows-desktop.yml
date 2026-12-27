@@ -178,7 +178,7 @@ jobs:
           @'
           ПОДПИСЬ — браузерная версия с диагностикой Word
 
-          Запускайте Start-Diagnostics.bat, а не Start.bat: он отключает отдельный PDF-предпросмотр Word, показывает окно Word и вызывает тот же COM-экспорт через cscript/VBScript вместо PowerShell, чтобы проверить, зависит ли зависание от хоста автоматизации. Структурный предпросмотр DOCX остаётся доступен; выбор движка остаётся Word, без LibreOffice-fallback.
+          Запускайте Start-Diagnostics.bat, а не Start.bat: он отключает отдельный PDF-предпросмотр Word и показывает окно Word. Структурный предпросмотр DOCX остаётся доступен; Word PDF экспорт на Windows выполняется через cscript/VBScript, без LibreOffice-fallback.
 
           1. Сохраните и закройте открытые документы Word, затем распакуйте архив и запустите Start-Diagnostics.bat. Не закрывайте окно сервера.
           2. В браузере откройте F12 → Console и выберите Microsoft Word.

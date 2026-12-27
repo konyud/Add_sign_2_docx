@@ -838,7 +838,7 @@ async function convertWordPdfBatchOnce(inputs, {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-word-pdf-'));
   const inputDirectory = path.join(directory, 'input');
   const outputDirectory = path.join(directory, 'output');
-  const useWindowsScriptHost = process.env.DOCX_SIGN_WORD_COM_HOST === 'cscript';
+  const useWindowsScriptHost = isWindows && process.env.DOCX_SIGN_WORD_COM_HOST !== 'powershell';
   const scriptPath = path.join(directory, useWindowsScriptHost ? 'convert-word-pdf.vbs' : 'convert-word-pdf.ps1');
   try {
     await Promise.all([mkdir(inputDirectory), mkdir(outputDirectory)]);
