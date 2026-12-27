@@ -39,6 +39,8 @@ jobs:
           $scriptArgs = @('//NoLogo', '//B', $scriptPath, '--self-test')
           $output = (& "$env:WINDIR\System32\cscript.exe" @scriptArgs 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $output -notmatch 'WORD_VBS_HOST_OK') {
+            $details = ($output -replace '[\r\n]+', ' | ').Trim().Replace('%', '%25')
+            Write-Host "::error title=VBScript host self-test::cscript exit $LASTEXITCODE; output=$details"
             throw "VBScript host parse/smoke check failed (exit $LASTEXITCODE): $output"
           }
           Write-Host 'Embedded Word VBScript host parsed and ran under cscript.exe.'
