@@ -152,6 +152,7 @@ jobs:
           setlocal
           set "DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE=1"
           set "VITE_DISABLE_WORD_PDF_PREVIEW=1"
+          set "NPM_CONFIG_OMIT=dev"
           call "%~dp0Start.bat"
           exit /b %ERRORLEVEL%
           '@ | Set-Content -Path (Join-Path $bundle 'Start-Diagnostics.bat') -Encoding ascii
