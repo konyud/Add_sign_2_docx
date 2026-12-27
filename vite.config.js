@@ -91,12 +91,12 @@ try {
       $document = $word.Documents.Open($inputFile.FullName, $false, $true, $false)
       Write-OfficeDiagnostic "engine=Word file=$fileId stage=open-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
       [void]$stageClock.Restart()
-      Write-OfficeDiagnostic "engine=Word file=$fileId stage=export-start total_ms=$($batchClock.ElapsedMilliseconds)"
-      [void]$document.ExportAsFixedFormat($outputPath, 17)
+      Write-OfficeDiagnostic "engine=Word file=$fileId stage=save-pdf-start total_ms=$($batchClock.ElapsedMilliseconds)"
+      [void]$document.SaveAs2($outputPath, 17)
       if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
         $pdfBytes = (Get-Item -LiteralPath $outputPath).Length
         $results[$fileId] = @{ ok = $true }
-        Write-OfficeDiagnostic "engine=Word file=$fileId stage=export-done elapsed_ms=$($stageClock.ElapsedMilliseconds) pdf_bytes=$pdfBytes total_ms=$($batchClock.ElapsedMilliseconds)"
+        Write-OfficeDiagnostic "engine=Word file=$fileId stage=save-pdf-done elapsed_ms=$($stageClock.ElapsedMilliseconds) pdf_bytes=$pdfBytes total_ms=$($batchClock.ElapsedMilliseconds)"
       } else {
         throw 'Microsoft Word did not create a PDF file.'
       }
