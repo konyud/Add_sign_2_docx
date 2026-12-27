@@ -49,7 +49,16 @@ const state = {
   previewPageCount: 1,
   pageIndex: 0,
   zoom: 0.85,
-  capabilities: { pdfExport: false, docxConversion: false, pdfEngines: { libreoffice: false, word: false }, markOfWebUnblock: false, engine: null, hint: null },
+  capabilities: {
+    pdfExport: false,
+    presentationPdf: false,
+    docxConversion: false,
+    docxEngines: { libreoffice: false, word: false },
+    pdfEngines: { libreoffice: false, word: false, powerpoint: false },
+    markOfWebUnblock: false,
+    engine: null,
+    hint: null,
+  },
   markOfWebChecking: false,
   markOfWebStatus: '',
   markOfWebStatusError: false,
@@ -252,6 +261,20 @@ function hasWordPdfEngine() {
   return isPdfEngineAvailable(state.pdfEngine);
 }
 
+function canCreatePresentationPdf() {
+  if (typeof state.capabilities.presentationPdf === 'boolean') return state.capabilities.presentationPdf;
+  const powerPointAvailable = isPdfEngineAvailable('powerpoint');
+  return isPdfEngineAvailable('libreoffice') || (state.pdfEngine === 'word' && powerPointAvailable);
+}
+
+function docxConversionEngineLabel() {
+  const engines = state.capabilities.docxEngines || {};
+  if (engines.libreoffice) {
+    return engines.word ? 'LibreOffice (или Microsoft Word, если LibreOffice отсутствует)' : 'LibreOffice';
+  }
+  return engines.word ? 'Microsoft Word' : null;
+}
+
 function updatePrivacyNotice() {
   const local = isLocalAppOrigin();
   elements.privacyBadge.dataset.mode = local ? 'local' : 'remote';
@@ -262,15 +285,15 @@ function updatePrivacyNotice() {
       ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере, DOC/ODT локально преобразуются в DOCX; PDF-предпросмотр и экспорт используют API этого компьютера.'
       : 'DOCX обрабатываются и показываются в браузере. DOC и ODT не отправляются на удалённый сервер и требуют локального запуска. Остальные документы передаются серверу только при явно включённом PDF-экспорте.';
   const processingNote = desktopApp
-    ? 'В настольном приложении документы обрабатываются локально. DOC и ODT преобразуются через LibreOffice; PDF-предпросмотр и экспорт используют службы на этом компьютере.'
+    ? 'В настольном приложении документы обрабатываются локально. DOC и ODT преобразуются в DOCX через LibreOffice или Microsoft Word; PDF-презентации используют LibreOffice либо PowerPoint при выборе Word.'
     : local
-      ? 'При запуске через Start.bat DOCX обрабатываются в браузере; DOC и ODT преобразуются локально. PDF-предпросмотр и экспорт используют API этого компьютера.'
+      ? 'При запуске через Start.bat DOCX обрабатываются в браузере; DOC и ODT преобразуются локально через LibreOffice или Microsoft Word. PDF-презентации используют LibreOffice либо PowerPoint при выборе Word.'
       : 'В удалённом превью DOCX остаются в браузере, а DOC и ODT требуют локального запуска через Start.bat. Для резервного размещения изображений включите экспорт Word; остальные документы передаются удалённому серверу только при явно включённом PDF-экспорте.';
   const saveNote = desktopApp
     ? 'ZIP сохраняется в системную папку «Загрузки»; для прямой записи выберите папку в приложении.'
     : 'В браузере ZIP скачивается согласно настройкам загрузки; прямая запись в папку доступна в актуальном Chrome/Edge по HTTPS или localhost.';
   const pdfTimeoutNote = `Пакетный запуск PDF ограничен ${OFFICE_CONVERSION_TIMEOUT_MINUTES} минутами; файлы без результата повторяются отдельно до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} минут на файл.`;
-  elements.helpDialogNote.textContent = `${saveNote} ${processingNote} ${pdfTimeoutNote} Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до ${MAX_PDF_BATCH_FILES} файлов за пакет; Word PDF использует выбранный движок, PDF презентаций — LibreOffice.`;
+  elements.helpDialogNote.textContent = `${saveNote} ${processingNote} ${pdfTimeoutNote} Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до ${MAX_PDF_BATCH_FILES} файлов за пакет; PDF документов Word использует выбранный движок, а PDF презентаций — LibreOffice или PowerPoint, если выбран Microsoft Word и LibreOffice недоступен.`;
 }
 
 function supportsDirectFolderSave() {
@@ -334,7 +357,9 @@ function updateDirectSaveOption() {
       ? 'Результат будет собран в ZIP-архив и сохранён в системную папку «Загрузки».'
       : 'Результат будет собран в ZIP-архив и скачан браузером.';
   const legacyDocNote = state.wordFiles.some((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)))
-    ? 'Файлы DOC/ODT преобразуются в DOCX перед обработкой.'
+    ? state.capabilities.docxConversion
+      ? `Файлы DOC/ODT преобразуются в DOCX через ${docxConversionEngineLabel()}.`
+      : 'Для DOC/ODT → DOCX установите LibreOffice или Microsoft Word.'
     : '';
   elements.outputNote.textContent = `${destination} ${wordOutput} ${legacyDocNote} Табличный CSV-журнал будет добавлен к результатам.`;
 }
@@ -382,7 +407,7 @@ function renderFolderSummary() {
   elements.folderName.title = state.rootName || '';
   if (count) {
     const officeConversionNote = state.wordFiles.some((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)))
-      ? ' · DOC/ODT локально преобразуются в DOCX через LibreOffice'
+      ? ` · DOC/ODT → DOCX: ${docxConversionEngineLabel() || 'нужен LibreOffice или Microsoft Word'}`
       : '';
     elements.folderHint.textContent = `${count} поддерживаемых файлов · все подпапки${officeConversionNote}`;
   } else if (state.folderSelected) {
@@ -460,7 +485,12 @@ function renderSampleSelect() {
 function updatePdfOptions() {
   const libreOfficeAvailable = isPdfEngineAvailable('libreoffice');
   const wordAvailable = isPdfEngineAvailable('word');
+  const powerPointAvailable = isPdfEngineAvailable('powerpoint');
   const selectedAvailable = isPdfEngineAvailable(state.pdfEngine);
+  const presentationPdfAvailable = canCreatePresentationPdf();
+  const presentationEngine = libreOfficeAvailable
+    ? 'LibreOffice'
+    : wordAvailable && powerPointAvailable ? 'Microsoft PowerPoint' : null;
   const local = isLocalAppOrigin();
   const libreOfficeChoice = elements.pdfEngineSelect.querySelector('option[value="libreoffice"]');
   const wordChoice = elements.pdfEngineSelect.querySelector('option[value="word"]');
@@ -472,19 +502,27 @@ function updatePdfOptions() {
   elements.pdfEngineSelect.disabled = state.processing || state.copyingFailedFiles || state.capabilitiesLoading
     || Number(libreOfficeAvailable) + Number(wordAvailable) < 2;
   elements.wordPdfOption.disabled = !selectedAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
-  elements.powerPointPdfOption.disabled = !libreOfficeAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
+  elements.powerPointPdfOption.disabled = !presentationPdfAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
   elements.keepDocxOption.disabled = state.processing || state.copyingFailedFiles;
   elements.cellFallbackOption.disabled = state.processing || state.copyingFailedFiles;
   elements.libreOfficeNotice.hidden = !state.capabilitiesLoading && selectedAvailable && libreOfficeAvailable;
+
+  const docxEngineLabel = state.capabilities.docxEngines?.libreoffice
+    ? state.capabilities.docxEngines?.word ? 'LibreOffice (или Microsoft Word, если LibreOffice отсутствует)' : 'LibreOffice'
+    : state.capabilities.docxEngines?.word ? 'Microsoft Word' : 'не найден';
   elements.pdfEngineNote.textContent = state.capabilitiesLoading
-    ? 'Проверяем установленные приложения на компьютере, где запущен сервер.'
-    : wordAvailable && libreOfficeAvailable
-      ? 'Для PDF документов Word используйте выбранный движок. PDF презентаций и преобразование DOC/ODT в DOCX выполняются через LibreOffice.'
+    ? 'Проверяем Word, PowerPoint и LibreOffice на компьютере, где запущен сервер.'
+    : libreOfficeAvailable
+      ? wordAvailable
+        ? `PDF документов Word использует выбранный движок; PDF презентаций — LibreOffice. DOC/ODT → DOCX: ${docxEngineLabel}.`
+        : `LibreOffice создаёт PDF презентаций и преобразует DOC/ODT → DOCX; Microsoft Word можно выбрать для PDF документов после установки.`
       : wordAvailable
-        ? 'Word доступен для PDF документов. Для PDF презентаций и преобразования DOC/ODT в DOCX нужен LibreOffice.'
-        : libreOfficeAvailable
-          ? 'Доступен только LibreOffice; для переключения на Word установите Microsoft Word и перезапустите проверку.'
-          : 'На компьютере, где запущено приложение, не найден ни Microsoft Word, ни LibreOffice.';
+        ? powerPointAvailable
+          ? 'Microsoft Word создаёт PDF документов и преобразует DOC/ODT → DOCX; Microsoft PowerPoint создаёт PDF презентаций.'
+          : 'Microsoft Word создаёт PDF документов и преобразует DOC/ODT → DOCX. Для PDF презентаций установите PowerPoint или LibreOffice.'
+        : powerPointAvailable
+          ? 'Microsoft PowerPoint обнаружен, но для PDF-маршрутизации через него нужен Microsoft Word; установите Word или LibreOffice.'
+          : 'На компьютере, где запущено приложение, не найдены Microsoft Word и LibreOffice.';
   elements.wordPdfNote.textContent = selectedAvailable
     ? `${pdfEngineLabel()}; до ${MAX_PDF_BATCH_FILES} файлов за пакет`
     : `${pdfEngineLabel()} недоступен`;
@@ -493,22 +531,20 @@ function updatePdfOptions() {
     : local
       ? `Все изображения — по координатам страницы; PDF для такого файла создаётся через ${pdfEngineLabel()}`
       : 'Все изображения — по координатам страницы; PDF — только при включённом экспорте Word';
-  elements.powerPointPdfNote.textContent = libreOfficeAvailable
-    ? `PDF через LibreOffice; до ${MAX_PDF_BATCH_FILES} файлов за пакет, лимит ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.`
-    : 'Для PDF презентаций требуется LibreOffice';
+  elements.powerPointPdfNote.textContent = presentationPdfAvailable
+    ? `PDF через ${presentationEngine}; до ${MAX_PDF_BATCH_FILES} файлов за пакет, лимит ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.`
+    : 'Нужен LibreOffice либо Microsoft PowerPoint при выбранном движке Microsoft Word';
   elements.wordPdfOption.title = selectedAvailable
     ? `Создать PDF-копию обработанного документа Word через ${pdfEngineLabel()}`
     : `Выбранный движок «${pdfEngineLabel()}» не найден`;
-  elements.powerPointPdfOption.title = libreOfficeAvailable
-    ? `Создать PDF через LibreOffice. Лимит пакета — ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.; недостающие файлы после тайм-аута повторяются по одному до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} мин.`
-    : 'Установите LibreOffice для PDF презентаций';
+  elements.powerPointPdfOption.title = presentationPdfAvailable
+    ? `Создать PDF через ${presentationEngine}. Лимит пакета — ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.; недостающие файлы после тайм-аута повторяются по одному до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} мин.`
+    : 'Установите LibreOffice или выберите Microsoft Word при установленном PowerPoint';
   elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
-    ? 'Проверяем Microsoft Word и LibreOffice на компьютере, где запущено приложение…'
+    ? 'Проверяем Microsoft Word, PowerPoint и LibreOffice на компьютере, где запущено приложение…'
     : !local
-      ? 'Открыто удалённое превью: движки проверяются на сервере приложения. Для локальных Word/LibreOffice запустите Start.bat.'
-      : !libreOfficeAvailable && wordAvailable
-        ? 'Microsoft Word доступен для PDF Word; для PDF презентаций и преобразования DOC/ODT установите LibreOffice.'
-        : state.capabilities.hint || 'PDF-движки не обнаружены. Установите Word или LibreOffice и нажмите «Проверить снова».';
+      ? 'Открыто удалённое превью: движки проверяются на сервере приложения. Для локальных Word/PowerPoint/LibreOffice запустите Start.bat.'
+      : state.capabilities.hint || 'Движки не обнаружены. Установите LibreOffice либо Microsoft Word; для PDF презентаций через Office также нужен PowerPoint.';
   elements.refreshPdfButton.disabled = state.capabilitiesLoading || state.processing || state.copyingFailedFiles;
   elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
   updateDirectSaveOption();
@@ -530,10 +566,17 @@ async function loadCapabilities({ refresh = false } = {}) {
     const pdfEngines = {
       libreoffice: Boolean(result.pdfEngines?.libreoffice ?? result.pdfExport),
       word: Boolean(result.pdfEngines?.word),
+      powerpoint: Boolean(result.pdfEngines?.powerpoint),
+    };
+    const docxEngines = {
+      libreoffice: Boolean(result.docxEngines?.libreoffice ?? (result.docxConversion && pdfEngines.libreoffice)),
+      word: Boolean(result.docxEngines?.word ?? (result.docxConversion && pdfEngines.word)),
     };
     state.capabilities = {
       pdfExport: pdfEngines.libreoffice,
+      presentationPdf: Boolean(result.presentationPdf ?? (pdfEngines.libreoffice || (pdfEngines.word && pdfEngines.powerpoint))),
       docxConversion: Boolean(result.docxConversion),
+      docxEngines,
       pdfEngines,
       markOfWebUnblock: Boolean(result.markOfWebUnblock),
       engine: result.engine || null,
@@ -545,8 +588,10 @@ async function loadCapabilities({ refresh = false } = {}) {
   } catch (error) {
     state.capabilities = {
       pdfExport: false,
+      presentationPdf: false,
       docxConversion: false,
-      pdfEngines: { libreoffice: false, word: false },
+      docxEngines: { libreoffice: false, word: false },
+      pdfEngines: { libreoffice: false, word: false, powerpoint: false },
       markOfWebUnblock: false,
       engine: null,
       hint: `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`,
@@ -573,7 +618,7 @@ function updateProcessButton() {
   const libreOfficeConversionFiles = state.wordFiles.filter((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)));
   const canConvertWordSources = isLocalAppOrigin() && state.capabilities.docxConversion;
   const canMakeWordPdf = elements.wordPdfOption.checked && hasWordPdfEngine();
-  const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && state.capabilities.pdfExport;
+  const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && canCreatePresentationPdf();
   const conditionalPlacements = state.placements.filter(isConditionalPlacement);
   const hasInvalidConditionalRules = conditionalPlacements.some((placement) => !areConditionalRulesValid(placement));
   const hasMissingPlacementAsset = state.placements.some((placement) => {
@@ -634,11 +679,11 @@ function updateProcessButton() {
 
   if (libreOfficeConversionFiles.length && !canConvertWordSources && libreOfficeConversionFiles.length === state.wordFiles.length) {
     elements.runHint.textContent = isLocalAppOrigin()
-      ? 'Для предпросмотра и обработки DOC/ODT нужен установленный LibreOffice. После установки нажмите «Проверить снова».'
-      : 'DOC и ODT преобразуются только локально. Запустите приложение через Start.bat на компьютере с LibreOffice.';
+      ? 'Для предпросмотра и обработки DOC/ODT нужен LibreOffice или Microsoft Word. Установите один из них и нажмите «Проверить снова».'
+      : 'DOC и ODT преобразуются только локально. Запустите приложение через Start.bat на компьютере с LibreOffice или Microsoft Word.';
   } else if (libreOfficeConversionFiles.length && !canConvertWordSources) {
     elements.runHint.textContent = isLocalAppOrigin()
-      ? 'В пакете есть DOC/ODT: без LibreOffice они будут отмечены ошибкой, а DOCX обработаются.'
+      ? 'В пакете есть DOC/ODT: без LibreOffice или Microsoft Word они будут отмечены ошибкой, а DOCX обработаются.'
       : 'В пакете есть DOC/ODT: для их обработки запустите приложение локально через Start.bat; DOCX можно обработать здесь.';
   } else if (hasWordFiles && !state.assets.length) {
     elements.runHint.textContent = 'Добавьте PNG или JPG, затем перетащите изображение на образец.';
@@ -674,8 +719,8 @@ function updateProcessButton() {
     elements.runHint.textContent = `Будут созданы ${outputs.join(' и ')}.${conditionalFallbackPdf ? ' PDF также будет создан для документов, где ячейка не найдётся.' : ''}`;
   } else if (canMakePowerPointPdf) {
     elements.runHint.textContent = `Будут созданы PDF-копии презентаций: ${state.powerPointFiles.length}.`;
-  } else if (state.powerPointFiles.length && !state.capabilities.pdfExport) {
-    elements.runHint.textContent = 'Для создания PDF-копий презентаций PowerPoint/Impress нужен LibreOffice.';
+  } else if (state.powerPointFiles.length && !canCreatePresentationPdf()) {
+    elements.runHint.textContent = 'Для PDF презентаций нужен LibreOffice либо Microsoft PowerPoint при выбранном движке Microsoft Word.';
   } else if (state.folderSelected) {
     elements.runHint.textContent = 'В выбранной папке нет поддерживаемых документов Word/Writer или презентаций.';
   } else {
@@ -1682,7 +1727,7 @@ function setSampleFile(file) {
 
 async function convertWordSourceToDocx(file) {
   if (!isLocalAppOrigin()) {
-    throw new Error('Файлы DOC и ODT можно преобразовать только локально. Запустите приложение через Start.bat на компьютере с LibreOffice.');
+    throw new Error('Файлы DOC и ODT можно преобразовать только локально. Запустите приложение через Start.bat на компьютере с LibreOffice или Microsoft Word.');
   }
   const response = await fetch(`/api/convert-to-docx?filename=${encodeURIComponent(file.name)}`, {
     method: 'POST',
@@ -1694,7 +1739,7 @@ async function convertWordSourceToDocx(file) {
     throw new Error(payload.error || `Не удалось преобразовать ${extensionOf(file).toUpperCase()} в DOCX (${response.status}).`);
   }
   const bytes = await response.arrayBuffer();
-  if (bytes.byteLength < 100) throw new Error('LibreOffice вернул пустой или повреждённый DOCX.');
+  if (bytes.byteLength < 100) throw new Error('Выбранный конвертер вернул пустой или повреждённый DOCX.');
   return new File([bytes], wordDocxOutputPath(file.name), { type: DOCX_MIME_TYPE });
 }
 
@@ -2192,7 +2237,7 @@ function syncBusyControls() {
   elements.pdfEngineSelect.disabled = busy || state.capabilitiesLoading
     || !(isPdfEngineAvailable('libreoffice') && isPdfEngineAvailable('word'));
   elements.wordPdfOption.disabled = busy || state.capabilitiesLoading || !hasWordPdfEngine();
-  elements.powerPointPdfOption.disabled = busy || state.capabilitiesLoading || !state.capabilities.pdfExport;
+  elements.powerPointPdfOption.disabled = busy || state.capabilitiesLoading || !canCreatePresentationPdf();
   elements.keepDocxOption.disabled = busy;
   elements.cellFallbackOption.disabled = busy;
   updateDirectSaveOption();
@@ -2572,7 +2617,7 @@ async function processBatch() {
   const keepDocxCopy = elements.keepDocxOption.checked;
   const fallbackOnMissingCell = elements.cellFallbackOption.checked;
   const doWordPdf = hasWordPdfEngine() && elements.wordPdfOption.checked;
-  const doPowerPointPdf = state.capabilities.pdfExport && elements.powerPointPdfOption.checked;
+  const doPowerPointPdf = canCreatePresentationPdf() && elements.powerPointPdfOption.checked;
   if (state.wordFiles.length && !keepDocxCopy && !doWordPdf) {
     showToast('Чтобы получить только PDF, включите «PDF для документов Word» и выберите доступный движок.', 'error');
     return;
