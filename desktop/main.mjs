@@ -1,5 +1,6 @@
-import { app, BrowserWindow, dialog, shell } from 'electron';
-import { appendFile, mkdir } from 'node:fs/promises';
+import { app, BrowserWindow, dialog, session, shell } from 'electron';
+import { existsSync, mkdirSync } from 'node:fs';
+import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 const applicationId = 'com.konyud.addsign2docx';
@@ -10,6 +11,110 @@ let closingServer = false;
 let startupLogPath = '';
 const smokeTest = process.env.DOCX_SIGN_SMOKE_TEST === '1';
 const smokeLogPath = process.env.DOCX_SIGN_SMOKE_LOG || '';
+const reservedDownloadPaths = new Set();
+let smokeDownloadExpectation = null;
+
+function reserveDownloadPath(filename) {
+  const rawName = path.basename(String(filename || 'Результат.zip'));
+  const safeName = Array.from(rawName, (character) => {
+    const codePoint = character.codePointAt(0);
+    return codePoint < 32 || codePoint === 92 || '<>:"/|?*'.includes(character) ? '_' : character;
+  }).join('').replace(/[. ]+$/g, '') || 'Результат.zip';
+  const extension = path.extname(safeName);
+  const baseName = extension ? safeName.slice(0, -extension.length) : safeName;
+  const downloadDirectory = app.getPath('downloads');
+  mkdirSync(downloadDirectory, { recursive: true });
+
+  for (let index = 0; ; index += 1) {
+    const candidateName = index === 0 ? safeName : `${baseName} (${index})${extension}`;
+    const candidate = path.join(downloadDirectory, candidateName);
+    const reservationKey = candidate.toLowerCase();
+    if (!existsSync(candidate) && !reservedDownloadPaths.has(reservationKey)) {
+      reservedDownloadPaths.add(reservationKey);
+      return { path: candidate, reservationKey };
+    }
+  }
+}
+
+function configureElectronDownloads() {
+  session.defaultSession.on('will-download', (_event, item, webContents) => {
+    if (webContents !== mainWindow?.webContents) return;
+
+    let reservation;
+    try {
+      reservation = reserveDownloadPath(item.getFilename());
+      item.setSavePath(reservation.path);
+      void writeStartupLog(`Application download saved to ${reservation.path}.`);
+    } catch (error) {
+      const expectedDownload = smokeDownloadExpectation;
+      if (expectedDownload?.filename === item.getFilename()) {
+        smokeDownloadExpectation = null;
+        expectedDownload.fail(error);
+      }
+      void writeStartupLog(`Could not set the application download path: ${error?.stack || error?.message || String(error)}`);
+      return;
+    }
+    item.once('done', (_event, state) => {
+      reservedDownloadPaths.delete(reservation.reservationKey);
+      const expectedDownload = smokeDownloadExpectation;
+      if (expectedDownload?.filename !== item.getFilename()) return;
+      smokeDownloadExpectation = null;
+      if (state === 'completed') expectedDownload.complete(reservation.path);
+      else expectedDownload.fail(new Error(`Smoke download finished with state: ${state}.`));
+    });
+  });
+}
+
+async function verifySmokeDownload(webContents) {
+  const filename = `docx-sign-smoke-${process.pid}.txt`;
+  const expectedContents = 'Electron download path smoke test';
+  const expectedPath = path.join(app.getPath('downloads'), filename);
+  let timeout;
+  let observer;
+  const downloadCompleted = new Promise((resolve, reject) => {
+    observer = {
+      filename,
+      complete: (savedPath) => {
+        clearTimeout(timeout);
+        resolve(savedPath);
+      },
+      fail: (error) => {
+        clearTimeout(timeout);
+        reject(error);
+      },
+    };
+    smokeDownloadExpectation = observer;
+    timeout = setTimeout(() => {
+      if (smokeDownloadExpectation === observer) smokeDownloadExpectation = null;
+      reject(new Error('Electron did not finish the smoke download within 15 seconds.'));
+    }, 15_000);
+  });
+
+  try {
+    await webContents.executeJavaScript(`(() => {
+      const blob = new Blob([${JSON.stringify(expectedContents)}], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = ${JSON.stringify(filename)};
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
+    })()`, true);
+    const savedPath = await downloadCompleted;
+    if (path.resolve(savedPath) !== path.resolve(expectedPath)) {
+      throw new Error(`Electron saved the smoke download to an unexpected path: ${savedPath}`);
+    }
+    const savedContents = await readFile(savedPath, 'utf8');
+    if (savedContents !== expectedContents) throw new Error('Electron smoke download contents did not match.');
+    await unlink(savedPath);
+    await writeStartupLog(`Smoke download was saved to and verified in the system Downloads folder: ${savedPath}.`);
+  } finally {
+    clearTimeout(timeout);
+    if (smokeDownloadExpectation === observer) smokeDownloadExpectation = null;
+    if (existsSync(expectedPath)) await unlink(expectedPath).catch(() => {});
+  }
+}
 
 function getStartupLogDirectory() {
   if (smokeLogPath) return path.dirname(smokeLogPath);
@@ -88,6 +193,8 @@ async function startApplication() {
     await writeStartupLog('Waiting for Electron to become ready.');
     await app.whenReady();
     await writeStartupLog('Electron is ready.');
+    configureElectronDownloads();
+    await writeStartupLog('Configured application downloads to the system Downloads folder.');
     await writeStartupLog('Starting the local application server.');
     applicationUrl = await withTimeout(
       startLocalServer(),
@@ -99,8 +206,39 @@ async function startApplication() {
     await writeStartupLog('Main window loaded.');
 
     if (smokeTest) {
-      const uiReady = await mainWindow.webContents.executeJavaScript('window.__DOCX_SIGN_UI_READY__ === true');
-      if (!uiReady) throw new Error('Интерфейс приложения не завершил инициализацию.');
+      const uiState = await mainWindow.webContents.executeJavaScript(`({
+        ready: window.__DOCX_SIGN_UI_READY__ === true,
+        secureContext: window.isSecureContext,
+        hasDirectoryPicker: typeof window.showDirectoryPicker === 'function',
+        isElectron: navigator.userAgent.includes('Electron/'),
+        documentTitle: document.title,
+        privacyMessage: document.getElementById('privacyMessage')?.textContent || '',
+        outputDirectoryName: document.getElementById('outputDirectoryName')?.textContent || '',
+        outputNote: document.getElementById('outputNote')?.textContent || '',
+        downloadAgainLabel: document.getElementById('downloadAgainButton')?.textContent || '',
+        helpNote: document.getElementById('helpDialogNote')?.textContent || '',
+      })`);
+      uiState.windowTitle = mainWindow.getTitle();
+      await writeStartupLog(`Renderer startup checks: ${JSON.stringify(uiState)}.`);
+      if (!uiState.ready) throw new Error('Интерфейс приложения не завершил инициализацию.');
+      if (!uiState.secureContext || !uiState.hasDirectoryPicker) {
+        throw new Error('В окне Electron недоступен системный выбор папки для прямого сохранения.');
+      }
+      if (!uiState.isElectron || !uiState.documentTitle.includes('© К.И. Юдин') || !uiState.windowTitle.includes('© К.И. Юдин')) {
+        throw new Error('В заголовке окна Electron отсутствует авторская надпись.');
+      }
+      const browserOnlyCopyShown = uiState.outputDirectoryName.includes('загрузок браузера')
+        || uiState.outputNote.includes('скачан браузером')
+        || uiState.helpNote.includes('В браузере ZIP скачивается');
+      if (browserOnlyCopyShown || !uiState.outputDirectoryName.includes('системная папка «Загрузки»')
+        || !uiState.outputNote.includes('сохранён в системную папку «Загрузки»')
+        || !uiState.downloadAgainLabel.includes('Сохранить')) {
+        throw new Error('В настольном интерфейсе показан неверный способ сохранения ZIP.');
+      }
+      if (uiState.privacyMessage !== 'Локальная обработка') {
+        throw new Error('В настольном интерфейсе показан неверный статус обработки.');
+      }
+      await verifySmokeDownload(mainWindow.webContents);
       await writeStartupLog('Packaged app smoke test passed.');
       app.exit(0);
     }
@@ -152,6 +290,7 @@ async function startLocalServer() {
 async function createMainWindow() {
   const appOrigin = new URL(applicationUrl).origin;
   mainWindow = new BrowserWindow({
+    title: 'Подпись — пакетная обработка документов © К.И. Юдин',
     width: 1440,
     height: 940,
     minWidth: 960,

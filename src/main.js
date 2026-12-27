@@ -24,6 +24,7 @@ import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+const desktopApp = /Electron\//i.test(navigator.userAgent);
 const $ = (selector) => document.querySelector(selector);
 const state = {
   sourceFiles: [],
@@ -203,6 +204,7 @@ const elements = {
   downloadAgainButton: $('#downloadAgainButton'),
   helpButton: $('#helpButton'),
   helpDialog: $('#helpDialog'),
+  helpDialogNote: $('#helpDialogNote'),
 };
 
 function isSupportedDocument(file) {
@@ -251,10 +253,22 @@ function hasWordPdfEngine() {
 function updatePrivacyNotice() {
   const local = isLocalAppOrigin();
   elements.privacyBadge.dataset.mode = local ? 'local' : 'remote';
-  elements.privacyMessage.textContent = local ? 'Обработка локальная' : 'Удалённый сервер';
-  elements.privacyBadge.title = local
-    ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере, DOC/ODT локально преобразуются в DOCX; PDF-предпросмотр и экспорт используют API этого компьютера.'
-    : 'DOCX обрабатываются и показываются в браузере. DOC и ODT не отправляются на удалённый сервер и требуют локального запуска. Остальные документы передаются серверу только при явно включённом PDF-экспорте.';
+  elements.privacyMessage.textContent = desktopApp ? 'Локальная обработка' : local ? 'Обработка локальная' : 'Удалённый сервер';
+  elements.privacyBadge.title = desktopApp
+    ? 'DOCX обрабатываются в окне приложения, DOC и ODT преобразуются локально; PDF-предпросмотр и экспорт используют службы на этом компьютере.'
+    : local
+      ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере, DOC/ODT локально преобразуются в DOCX; PDF-предпросмотр и экспорт используют API этого компьютера.'
+      : 'DOCX обрабатываются и показываются в браузере. DOC и ODT не отправляются на удалённый сервер и требуют локального запуска. Остальные документы передаются серверу только при явно включённом PDF-экспорте.';
+  const processingNote = desktopApp
+    ? 'В настольном приложении документы обрабатываются локально. DOC и ODT преобразуются через LibreOffice; PDF-предпросмотр и экспорт используют службы на этом компьютере.'
+    : local
+      ? 'При запуске через Start.bat DOCX обрабатываются в браузере; DOC и ODT преобразуются локально. PDF-предпросмотр и экспорт используют API этого компьютера.'
+      : 'В удалённом превью DOCX остаются в браузере, а DOC и ODT требуют локального запуска через Start.bat. Для резервного размещения изображений включите экспорт Word; остальные документы передаются удалённому серверу только при явно включённом PDF-экспорте.';
+  const saveNote = desktopApp
+    ? 'ZIP сохраняется в системную папку «Загрузки»; для прямой записи выберите папку в приложении.'
+    : 'В браузере ZIP скачивается согласно настройкам загрузки; прямая запись в папку доступна в актуальном Chrome/Edge по HTTPS или localhost.';
+  const pdfTimeoutNote = `Пакетный запуск PDF ограничен ${OFFICE_CONVERSION_TIMEOUT_MINUTES} минутами; файлы без результата повторяются отдельно до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} минут на файл.`;
+  elements.helpDialogNote.textContent = `${saveNote} ${processingNote} ${pdfTimeoutNote} Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до ${MAX_PDF_BATCH_FILES} файлов за пакет; Word PDF использует выбранный движок, PDF презентаций — LibreOffice.`;
 }
 
 function supportsDirectFolderSave() {
@@ -269,7 +283,9 @@ function updateFailedFileCopyActions() {
     ? 'Копирование исходных файлов; сохраняем структуру подпапок…'
     : canChooseDirectory
       ? `Найдено файлов: ${failedCount}. Скопируются исходники, структура подпапок сохранится.`
-      : `Найдено файлов: ${failedCount}. Для выбора папки откройте приложение в Chrome/Edge по HTTPS или localhost.`;
+      : desktopApp
+        ? `Найдено файлов: ${failedCount}. Выбор папки недоступен в этом окне приложения.`
+        : `Найдено файлов: ${failedCount}. Для выбора папки откройте приложение в Chrome/Edge по HTTPS или localhost.`;
   elements.copyFailedFilesButton.disabled = !canChooseDirectory || state.processing || state.copyingFailedFiles;
   elements.copyFailedFilesButton.textContent = state.copyingFailedFiles
     ? 'Копирование…'
@@ -282,22 +298,29 @@ function updateDirectSaveOption() {
   elements.directSaveOption.disabled = !supported || state.processing || state.copyingFailedFiles;
   elements.directSaveNote.textContent = supported
     ? selectedName ? `Папка назначения: «${selectedName}»` : 'Выберите любой диск и папку для результатов'
-    : 'Нужен Chrome/Edge и защищённый адрес (HTTPS или localhost)';
+    : desktopApp ? 'Выбор папки недоступен в этом окне приложения' : 'Нужен Chrome/Edge и защищённый адрес (HTTPS или localhost)';
   elements.directSaveOption.title = supported
     ? selectedName ? `Результаты будут сохранены в выбранную папку «${selectedName}».` : 'Выберите, куда сохранять результаты; исходная папка не меняется.'
-    : 'Выбор папки доступен в актуальном Chrome или Edge при запуске на HTTPS или localhost.';
+    : desktopApp
+      ? 'В этом окне приложения недоступен выбор папки для прямого сохранения.'
+      : 'Выбор папки доступен в актуальном Chrome или Edge при запуске на HTTPS или localhost.';
   elements.chooseOutputDirectoryButton.disabled = !supported || state.processing || state.copyingFailedFiles;
   elements.chooseOutputDirectoryButton.textContent = selectedName ? 'Изменить папку…' : 'Выбрать диск и папку…';
+  elements.downloadAgainButton.textContent = desktopApp ? 'Сохранить архив ещё раз' : 'Скачать архив ещё раз';
   elements.outputDirectoryName.textContent = elements.directSaveOption.checked
     ? selectedName || 'Папка сохранения не выбрана'
-    : 'ZIP-архив · папка загрузок браузера';
+    : desktopApp ? 'ZIP-архив · системная папка «Загрузки»' : 'ZIP-архив · папка загрузок браузера';
   elements.outputDirectoryHint.textContent = !supported
-    ? 'Для выбора папки откройте приложение в Chrome или Edge по HTTPS либо через Start.bat.'
+    ? desktopApp
+      ? 'В этом окне приложения недоступен выбор папки для прямого сохранения.'
+      : 'Для выбора папки откройте приложение в Chrome или Edge по HTTPS либо через Start.bat.'
     : elements.directSaveOption.checked
       ? selectedName
         ? 'Результаты будут записаны прямо сюда; структура подпапок документов сохранится.'
         : 'Сначала укажите папку назначения кнопкой выше.'
-      : 'Выберите папку, чтобы сохранять файлы туда без ZIP-архива.';
+      : desktopApp
+        ? 'ZIP сохраняется в системную папку «Загрузки».'
+        : 'Браузер скачает ZIP согласно своим настройкам загрузки.';
   const wordOutput = state.wordFiles.length
     ? !elements.keepDocxOption.checked
       ? elements.wordPdfOption.checked && hasWordPdfEngine() ? 'Word будет сохранён только в PDF.' : 'Копия Word отключена — включите PDF для Word.'
@@ -305,7 +328,9 @@ function updateDirectSaveOption() {
     : 'Исходные документы не перезаписываются.';
   const destination = elements.directSaveOption.checked
     ? selectedName ? `Результаты будут сохранены в выбранную папку «${selectedName}».` : 'Выберите папку назначения для результатов.'
-    : 'Результат будет собран в ZIP-архив и скачан браузером.';
+    : desktopApp
+      ? 'Результат будет собран в ZIP-архив и сохранён в системную папку «Загрузки».'
+      : 'Результат будет собран в ZIP-архив и скачан браузером.';
   const legacyDocNote = state.wordFiles.some((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)))
     ? 'Файлы DOC/ODT преобразуются в DOCX перед обработкой.'
     : '';
@@ -2299,7 +2324,9 @@ async function selectOutputDirectory() {
 async function copyFailedFilesToDirectory() {
   if (state.processing || state.copyingFailedFiles || !state.failedFileCopies.length) return;
   if (!supportsDirectFolderSave()) {
-    showToast('Выбор папки доступен в Chrome/Edge по HTTPS или localhost.', 'error');
+    showToast(desktopApp
+      ? 'Выбор папки недоступен в этом окне приложения.'
+      : 'Выбор папки доступен в Chrome/Edge по HTTPS или localhost.', 'error');
     return;
   }
 
@@ -2313,7 +2340,7 @@ async function copyFailedFilesToDirectory() {
     state.copyingFailedFiles = false;
     syncBusyControls();
     if (error.name !== 'AbortError') {
-      showToast(`Не удалось выбрать папку: ${error.message || 'проверьте разрешения браузера.'}`, 'error');
+      showToast(`Не удалось выбрать папку: ${error.message || (desktopApp ? 'проверьте разрешения системы.' : 'проверьте разрешения браузера.')}`, 'error');
     }
     return;
   }
@@ -2924,14 +2951,19 @@ async function processBatch() {
     state.lastZipBlob = archive;
     state.lastZipName = archiveName;
     triggerDownload(archive, archiveName);
+    const archiveAction = desktopApp ? 'сохранён в системную папку «Загрузки»' : 'скачан браузером';
     elements.resultsTitle.textContent = stopped
-      ? 'Остановлено — частичный архив скачан'
-      : errors || warnings ? 'Архив собран с замечаниями' : 'Готово — архив скачан';
-      elements.resultsSummary.textContent = `${outputCount} файлов, включая CSV-журнал · ${formatBytes(archive.size)}${stopped ? ' · остановлено' : ''}`;
+      ? `Остановлено — частичный архив ${archiveAction}`
+      : errors || warnings ? 'Архив собран с замечаниями' : `Готово — архив ${archiveAction}`;
+    elements.resultsSummary.textContent = `${outputCount} файлов, включая CSV-журнал · ${formatBytes(archive.size)}${stopped ? ' · остановлено' : ''}`;
     elements.downloadAgainButton.hidden = false;
-    updateProgress(completed, tasks, stopped ? `Частичный архив ${archiveName} скачан` : `Архив ${archiveName} скачан`);
+    updateProgress(completed, tasks, stopped
+      ? `Частичный архив ${archiveName} ${archiveAction}`
+      : `Архив ${archiveName} ${archiveAction}`);
     elements.runHint.textContent = stopped
-      ? 'Обработка остановлена; скачан архив с уже подготовленными файлами.'
+      ? desktopApp
+        ? 'Обработка остановлена; частичный архив сохранён в системную папку «Загрузки».'
+        : 'Обработка остановлена; скачан браузером архив с уже подготовленными файлами.'
       : errors || warnings ? `Архив создан; ошибок: ${errors}, замечаний: ${warnings}. Проверьте отчёт и CSV-журнал.` : 'Архив готов. Оригиналы в выбранной папке не изменялись.';
   } catch (error) {
     if (!state.lastResult) {
@@ -3157,7 +3189,7 @@ function attachEvents() {
       await selectOutputDirectory();
     } catch (error) {
       if (error.name !== 'AbortError') {
-        showToast(`Не удалось выбрать папку сохранения: ${error.message || 'проверьте разрешения браузера.'}`, 'error');
+        showToast(`Не удалось выбрать папку сохранения: ${error.message || (desktopApp ? 'проверьте разрешения системы.' : 'проверьте разрешения браузера.')}`, 'error');
       }
     }
   });
