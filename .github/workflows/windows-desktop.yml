@@ -28,6 +28,24 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Validate Word diagnostic VBScript host
+        shell: pwsh
+        run: |
+          $source = Get-Content -LiteralPath 'vite.config.js' -Raw
+          $match = [regex]::Match($source, '(?s)const wordPdfVbsBatchScript = String\.raw`(.*?)`;\s*const wordDocxConversionScript')
+          if (-not $match.Success) { throw 'The embedded Word VBScript host was not found.' }
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'word-pdf-host-check.vbs'
+          $inputDirectory = Join-Path $env:RUNNER_TEMP 'word-pdf-host-input'
+          $outputDirectory = Join-Path $env:RUNNER_TEMP 'word-pdf-host-output'
+          New-Item -ItemType Directory -Force -Path @($inputDirectory, $outputDirectory) | Out-Null
+          Set-Content -LiteralPath $scriptPath -Value $match.Groups[1].Value -Encoding ascii
+          $scriptArgs = @('//NoLogo', '//B', $scriptPath, $inputDirectory, $outputDirectory)
+          $output = (& "$env:WINDIR\System32\cscript.exe" @scriptArgs 2>&1 | Out-String)
+          if ($output -notmatch 'Word COM activation failed' -and $output -notmatch '\{"files":\{\}\}') {
+            throw "VBScript host parse/smoke check failed: $output"
+          }
+          Write-Host 'Embedded Word VBScript host parsed and ran under cscript.exe.'
+
       - name: Package unpacked Windows app for smoke test
         run: npm run desktop:pack:win
 
@@ -152,6 +170,7 @@ jobs:
           setlocal
           set "DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE=1"
           set "VITE_DISABLE_WORD_PDF_PREVIEW=1"
+          set "DOCX_SIGN_WORD_COM_HOST=cscript"
           set "NPM_CONFIG_OMIT=dev"
           call "%~dp0Start.bat"
           exit /b %ERRORLEVEL%
@@ -159,14 +178,14 @@ jobs:
           @'
           ПОДПИСЬ — браузерная версия с диагностикой Word
 
-          Запускайте Start-Diagnostics.bat, а не Start.bat: в этом режиме автоматически отключён отдельный PDF-предпросмотр Word, а окно Word будет показано во время пакетного экспорта. Структурный предпросмотр DOCX останется доступен.
+          Запускайте Start-Diagnostics.bat, а не Start.bat: он отключает отдельный PDF-предпросмотр Word, показывает окно Word и вызывает тот же COM-экспорт через cscript/VBScript вместо PowerShell, чтобы проверить, зависит ли зависание от хоста автоматизации. Структурный предпросмотр DOCX остаётся доступен; выбор движка остаётся Word, без LibreOffice-fallback.
 
           1. Сохраните и закройте открытые документы Word, затем распакуйте архив и запустите Start-Diagnostics.bat. Не закрывайте окно сервера.
           2. В браузере откройте F12 → Console и выберите Microsoft Word.
           3. Повторите обработку; при зависании проверьте появившееся окно Word. Если виден диалог, не закрывайте его — пришлите его текст или скриншот.
-          4. Пришлите строки [Office diagnostic ...] из Console и окна сервера, особенно export-pdf-start и последующие output-watch с размерами PDF.
+          4. Пришлите строки [Office diagnostic ...] из Console и окна сервера, особенно export-pdf-start и последующие output-watch с размерами PDF. Также важно значение owned_word_pid в строке Word launch-done.
 
-          Логи содержат только этапы, время и размеры; документы и изображения отправлять не нужно. Не отправляйте сами документы.
+          Логи содержат только этапы, время, размеры и временный PID процесса; документы и изображения отправлять не нужно. Не отправляйте сами документы.
           '@ | Set-Content -Path (Join-Path $bundle 'START_HERE.txt') -Encoding utf8
           $archive = Join-Path $PWD 'release/docx-signature-browser-diagnostics.zip'
           Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive -Force

@@ -90,10 +90,14 @@ public static class DocxSignWordNativeMethods
   $word.DisplayAlerts = if ($showWord) { -1 } else { 0 }
   try { $word.AutomationSecurity = 3 } catch {}
   $wordPidValue = [uint32]0
-  try {
-    [void][DocxSignWordNativeMethods]::GetWindowThreadProcessId([IntPtr]$word.Hwnd, [ref]$wordPidValue)
-    if ($wordPidValue -gt 0 -and $existingWordPids -notcontains [int]$wordPidValue) { $ownedWordPid = [int]$wordPidValue }
-  } catch {}
+  try { [void][DocxSignWordNativeMethods]::GetWindowThreadProcessId([IntPtr]$word.Hwnd, [ref]$wordPidValue) } catch {}
+  if ($wordPidValue -eq 0) {
+    try {
+      $newWordProcesses = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | Where-Object { $existingWordPids -notcontains [int]$_.Id })
+      if ($newWordProcesses.Count -eq 1) { $wordPidValue = [uint32]$newWordProcesses[0].Id }
+    } catch {}
+  }
+  if ($wordPidValue -gt 0 -and $existingWordPids -notcontains [int]$wordPidValue) { $ownedWordPid = [int]$wordPidValue }
   Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds) visible=$showWord display_alerts=$($word.DisplayAlerts) word_pid=$wordPidValue owned_word_pid=$ownedWordPid"
   $enumerationClock = [System.Diagnostics.Stopwatch]::StartNew()
   Write-OfficeDiagnostic 'engine=Word stage=enumerate-start'
@@ -147,6 +151,154 @@ public static class DocxSignWordNativeMethods
   }
 }
 Write-Output (ConvertTo-Json -InputObject @{ files = $results } -Compress -Depth 5)
+`;
+
+const wordPdfVbsBatchScript = String.raw`Option Explicit
+On Error Resume Next
+Dim fso, shell, env, inputDirectory, outputDirectory, word, document
+Dim existingWordPids, currentWordPids, wordPid, ownedWordPid, processKey
+Dim showWord, batchStarted, stageStarted, fileId, inputPath, outputPath
+Dim resultJson, firstResult, fileIndex, fileCount, pdfBytes, errorCode
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
+Set env = shell.Environment("PROCESS")
+inputDirectory = WScript.Arguments(0)
+outputDirectory = WScript.Arguments(1)
+showWord = (CStr(env("DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE")) = "1")
+Set existingWordPids = GetWordPids()
+wordPid = 0
+ownedWordPid = 0
+batchStarted = Timer
+Call WriteDiagnostic("engine=Word stage=launch-start")
+Set word = CreateObject("Word.Application")
+If Err.Number <> 0 Then
+  errorCode = Hex(Err.Number)
+  Call WriteDiagnostic("engine=Word stage=launch-error hresult=" & errorCode)
+  WScript.StdErr.WriteLine "Word COM activation failed: " & errorCode
+  WScript.Quit 1
+End If
+Err.Clear
+word.Visible = showWord
+If showWord Then
+  word.DisplayAlerts = -1
+Else
+  word.DisplayAlerts = 0
+End If
+word.AutomationSecurity = 3
+Err.Clear
+Set currentWordPids = GetWordPids()
+For Each processKey In currentWordPids.Keys
+  If Not existingWordPids.Exists(CStr(processKey)) Then
+    If wordPid = 0 Then
+      wordPid = CLng(processKey)
+    Else
+      wordPid = 0
+      Exit For
+    End If
+  End If
+Next
+If wordPid > 0 Then ownedWordPid = wordPid
+Call WriteDiagnostic("engine=Word stage=launch-done elapsed_ms=" & ElapsedMs(batchStarted) & " visible=" & LCase(CStr(showWord)) & " word_pid=" & wordPid & " owned_word_pid=" & ownedWordPid)
+fileCount = 0
+For fileIndex = 0 To 9999
+  fileId = Right("0000" & CStr(fileIndex), 4)
+  inputPath = fso.BuildPath(inputDirectory, fileId & ".docx")
+  If fso.FileExists(inputPath) Then fileCount = fileCount + 1
+Next
+Call WriteDiagnostic("engine=Word stage=enumerate-done elapsed_ms=" & ElapsedMs(batchStarted) & " file_count=" & fileCount)
+resultJson = "{""files"":{"
+firstResult = True
+For fileIndex = 0 To 9999
+  fileId = Right("0000" & CStr(fileIndex), 4)
+  inputPath = fso.BuildPath(inputDirectory, fileId & ".docx")
+  If fso.FileExists(inputPath) Then
+    outputPath = fso.BuildPath(outputDirectory, fileId & ".pdf")
+    Set document = Nothing
+    stageStarted = Timer
+    Call WriteDiagnostic("engine=Word file=" & fileId & " stage=open-start total_ms=" & ElapsedMs(batchStarted))
+    Set document = word.Documents.Open(inputPath, False, True, False)
+    If Err.Number <> 0 Then
+      errorCode = Hex(Err.Number)
+      Err.Clear
+      Call WriteDiagnostic("engine=Word file=" & fileId & " stage=open-error hresult=" & errorCode & " elapsed_ms=" & ElapsedMs(stageStarted))
+      If Not firstResult Then resultJson = resultJson & ","
+      resultJson = resultJson & Chr(34) & fileId & Chr(34) & ":{""ok"":false}"
+      firstResult = False
+    Else
+      Call WriteDiagnostic("engine=Word file=" & fileId & " stage=open-done elapsed_ms=" & ElapsedMs(stageStarted) & " total_ms=" & ElapsedMs(batchStarted))
+      stageStarted = Timer
+      Call WriteDiagnostic("engine=Word file=" & fileId & " stage=export-pdf-start total_ms=" & ElapsedMs(batchStarted))
+      document.ExportAsFixedFormat outputPath, 17
+      If Err.Number <> 0 Then
+        errorCode = Hex(Err.Number)
+        Err.Clear
+        Call WriteDiagnostic("engine=Word file=" & fileId & " stage=export-pdf-error hresult=" & errorCode & " elapsed_ms=" & ElapsedMs(stageStarted))
+      End If
+      If fso.FileExists(outputPath) Then
+        pdfBytes = fso.GetFile(outputPath).Size
+        If pdfBytes >= 100 Then
+          Call WriteDiagnostic("engine=Word file=" & fileId & " stage=export-pdf-done elapsed_ms=" & ElapsedMs(stageStarted) & " pdf_bytes=" & pdfBytes & " total_ms=" & ElapsedMs(batchStarted))
+          If Not firstResult Then resultJson = resultJson & ","
+          resultJson = resultJson & Chr(34) & fileId & Chr(34) & ":{""ok"":true}"
+          firstResult = False
+        Else
+          Call WriteDiagnostic("engine=Word file=" & fileId & " stage=export-pdf-invalid pdf_bytes=" & pdfBytes)
+          If Not firstResult Then resultJson = resultJson & ","
+          resultJson = resultJson & Chr(34) & fileId & Chr(34) & ":{""ok"":false}"
+          firstResult = False
+        End If
+      Else
+        If Err.Number = 0 Then Call WriteDiagnostic("engine=Word file=" & fileId & " stage=export-pdf-missing elapsed_ms=" & ElapsedMs(stageStarted))
+        Err.Clear
+        If Not firstResult Then resultJson = resultJson & ","
+        resultJson = resultJson & Chr(34) & fileId & Chr(34) & ":{""ok"":false}"
+        firstResult = False
+      End If
+    End If
+    If Not document Is Nothing Then
+      Call WriteDiagnostic("engine=Word file=" & fileId & " stage=close-start total_ms=" & ElapsedMs(batchStarted))
+      document.Close 0
+      Err.Clear
+      Set document = Nothing
+      Call WriteDiagnostic("engine=Word file=" & fileId & " stage=close-done total_ms=" & ElapsedMs(batchStarted))
+    End If
+  End If
+Next
+Call WriteDiagnostic("engine=Word stage=batch-done elapsed_ms=" & ElapsedMs(batchStarted))
+If Not word Is Nothing Then
+  Call WriteDiagnostic("engine=Word stage=quit-start total_ms=" & ElapsedMs(batchStarted))
+  word.Quit 0
+  Err.Clear
+  Set word = Nothing
+  Call WriteDiagnostic("engine=Word stage=quit-done total_ms=" & ElapsedMs(batchStarted))
+End If
+WScript.Echo resultJson & "}}"
+WScript.Quit 0
+
+Sub WriteDiagnostic(message)
+  WScript.StdErr.WriteLine "DOCX_SIGN_OFFICE_DIAG " & message
+End Sub
+
+Function ElapsedMs(startValue)
+  Dim elapsed
+  elapsed = Timer - startValue
+  If elapsed < 0 Then elapsed = elapsed + 86400
+  ElapsedMs = CLng(elapsed * 1000)
+End Function
+
+Function GetWordPids()
+  Dim pidSet, wmi, processes, process
+  Set pidSet = CreateObject("Scripting.Dictionary")
+  On Error Resume Next
+  Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+  Set processes = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name='WINWORD.EXE'")
+  For Each process In processes
+    pidSet(CStr(process.ProcessId)) = True
+  Next
+  Err.Clear
+  On Error GoTo 0
+  Set GetWordPids = pidSet
+End Function
 `;
 
 const wordDocxConversionScript = String.raw`param([string]$InputPath, [string]$OutputPath)
@@ -682,7 +834,8 @@ async function convertWordPdfBatchOnce(inputs, {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-word-pdf-'));
   const inputDirectory = path.join(directory, 'input');
   const outputDirectory = path.join(directory, 'output');
-  const scriptPath = path.join(directory, 'convert-word-pdf.ps1');
+  const useWindowsScriptHost = process.env.DOCX_SIGN_WORD_COM_HOST === 'cscript';
+  const scriptPath = path.join(directory, useWindowsScriptHost ? 'convert-word-pdf.vbs' : 'convert-word-pdf.ps1');
   try {
     await Promise.all([mkdir(inputDirectory), mkdir(outputDirectory)]);
     for (const input of inputs) {
@@ -691,7 +844,7 @@ async function convertWordPdfBatchOnce(inputs, {
       }
       await writeFile(path.join(inputDirectory, `${input.id}.docx`), input.buffer);
     }
-    await writeFile(scriptPath, wordPdfBatchScript, 'utf8');
+    await writeFile(scriptPath, useWindowsScriptHost ? wordPdfVbsBatchScript : wordPdfBatchScript, 'utf8');
     logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=staging-done elapsed_ms=${elapsedOfficeDiagnosticMs(operationStartedAt)} input_bytes=${inputBytes}`);
 
     const diagnostics = createOfficeDiagnosticReporter('Word PDF', diagnosticId);
@@ -720,10 +873,14 @@ async function convertWordPdfBatchOnce(inputs, {
     outputWatchTimer.unref?.();
     logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-start timeout_ms=${timeoutMs}`);
     try {
-      const { stdout } = await runProcess('powershell.exe', [
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
-        '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
-      ], timeoutMs, {
+      const processCommand = useWindowsScriptHost ? 'cscript.exe' : 'powershell.exe';
+      const processArgs = useWindowsScriptHost
+        ? ['//NoLogo', '//B', scriptPath, inputDirectory, outputDirectory]
+        : [
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
+            '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
+          ];
+      const { stdout } = await runProcess(processCommand, processArgs, timeoutMs, {
         signal,
         onStderr: diagnostics.onStderr,
         onTerminate: ({ reason }) => {
