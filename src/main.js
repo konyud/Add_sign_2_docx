@@ -74,6 +74,7 @@ const state = {
   progressMessage: '',
   pausedProgressMessage: '',
   previewLoading: false,
+  previewController: null,
   renderToken: 0,
   lastZipBlob: null,
   lastZipName: '',
@@ -87,6 +88,7 @@ const state = {
 };
 const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const PREVIEW_PDF_TIMEOUT_MS = 90_000;
 
 const elements = {
   privacyBadge: $('#privacyBadge'),
@@ -1646,10 +1648,11 @@ function updatePreviewControls() {
   elements.placeImageButton.disabled = state.processing || state.copyingFailedFiles || !state.activeAssetId || !state.sampleFile || !canPlaceAtCurrentTarget();
 }
 
-function setPreviewStatus(text, approximate = false) {
+function setPreviewStatus(text, approximate = false, detail = '') {
   elements.previewStatus.hidden = !text;
   elements.previewStatus.classList.toggle('approximate', approximate);
   elements.previewStatusText.textContent = text || '';
+  elements.previewStatus.title = detail || '';
 }
 
 function setSampleFile(file) {
@@ -1746,20 +1749,69 @@ async function convertToPdf(blobOrFile, filename, { signal, engine = state.pdfEn
   return response.blob();
 }
 
-async function renderPdfDocument(pdfBlob, token) {
+async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine) {
   const data = new Uint8Array(await pdfBlob.arrayBuffer());
   const pdf = await pdfjsLib.getDocument({ data }).promise;
   if (token !== state.renderToken) return false;
   state.pdfDocument = pdf;
-  state.previewMode = 'pdf';
+
+  if (state.cellSelectionMode || state.conditionCellSelectionMode) {
+    setPreviewStatus(`Структурный просмотр · PDF через ${pdfEngineLabel(engine)} готов`, true);
+    return true;
+  }
+
+  const hasStructuralPreview = state.docxPages.length > 0;
+  const structuralPageCount = state.previewPageCount;
+  const structuralPageIndex = state.pageIndex;
   state.previewPageCount = pdf.numPages;
   state.pageIndex = Math.min(state.pageIndex, pdf.numPages - 1);
-  elements.docxPreviewMount.hidden = true;
-  elements.pdfPreviewMount.hidden = false;
-  elements.docxPreviewMount.replaceChildren();
-  elements.docxStyles.replaceChildren();
-  setPreviewStatus(`Точный просмотр · ${pdfEngineLabel()}`, false);
-  await renderCurrentPdfPage(token);
+  if (!hasStructuralPreview) {
+    state.previewMode = 'pdf';
+    elements.docxPreviewMount.hidden = true;
+    elements.pdfPreviewMount.hidden = false;
+    elements.docxPreviewMount.replaceChildren();
+    elements.docxStyles.replaceChildren();
+  } else {
+    elements.pdfPreviewMount.hidden = true;
+  }
+
+  try {
+    await renderCurrentPdfPage(token);
+  } catch (error) {
+    if (token === state.renderToken && hasStructuralPreview) {
+      state.pdfDocument = null;
+      state.previewMode = 'docx';
+      state.previewPageCount = structuralPageCount;
+      state.pageIndex = structuralPageIndex;
+      elements.pdfPreviewMount.hidden = true;
+      elements.pdfPreviewMount.replaceChildren();
+      elements.docxPreviewMount.hidden = false;
+      updatePreviewControls();
+      renderPlacementOverlays();
+    }
+    throw error;
+  }
+  if (token !== state.renderToken) return false;
+  if (hasStructuralPreview && (state.cellSelectionMode || state.conditionCellSelectionMode)) {
+    state.previewMode = 'docx';
+    state.previewPageCount = structuralPageCount;
+    state.pageIndex = structuralPageIndex;
+    elements.pdfPreviewMount.hidden = true;
+    elements.docxPreviewMount.hidden = false;
+    updatePreviewControls();
+    setPreviewStatus(`Структурный просмотр · PDF через ${pdfEngineLabel(engine)} готов`, true);
+    return true;
+  }
+
+  if (hasStructuralPreview) {
+    state.previewMode = 'pdf';
+    elements.docxPreviewMount.hidden = true;
+    elements.pdfPreviewMount.hidden = false;
+    elements.docxPreviewMount.replaceChildren();
+    elements.docxStyles.replaceChildren();
+    renderPlacementOverlays();
+  }
+  setPreviewStatus(`Точный просмотр · ${pdfEngineLabel(engine)}`, false);
   return true;
 }
 
@@ -1848,7 +1900,44 @@ async function renderDocxFallback(file, token) {
   return true;
 }
 
+async function upgradePreviewToPdf(buffer, filename, token, controller, engine) {
+  let timeout;
+  try {
+    timeout = setTimeout(() => {
+      controller.abort(Object.assign(
+        new Error(`Предпросмотр PDF не подготовлен за ${PREVIEW_PDF_TIMEOUT_MS / 1000} секунд.`),
+        { name: 'TimeoutError' },
+      ));
+    }, PREVIEW_PDF_TIMEOUT_MS);
+    const pdf = await convertToPdf(buffer, filename, { signal: controller.signal, engine });
+    clearTimeout(timeout);
+    timeout = null;
+    if (controller.signal.aborted || token !== state.renderToken) return;
+    const rendered = await renderPdfDocument(pdf, token, engine);
+    if (!rendered || token !== state.renderToken) return;
+    updatePreviewControls();
+    updatePlacementTools();
+    updateProcessButton();
+  } catch (error) {
+    if (token !== state.renderToken) return;
+    const timedOut = controller.signal.reason?.name === 'TimeoutError';
+    if (controller.signal.aborted && !timedOut) return;
+    const engineName = pdfEngineLabel(engine);
+    const detail = timedOut
+      ? `Точный PDF через ${engineName} не подготовлен за ${PREVIEW_PDF_TIMEOUT_MS / 1000} секунд. Можно продолжить в структурном предпросмотре; выберите другой движок или повторите позже.`
+      : `Не удалось создать PDF через ${engineName}: ${error?.message || 'неизвестная ошибка.'}`;
+    setPreviewStatus(`Структурный предпросмотр · точный PDF через ${engineName} недоступен`, true, detail);
+    console.warn('PDF preview unavailable; keeping the structural DOCX preview:', error);
+  } finally {
+    clearTimeout(timeout);
+    if (state.previewController === controller) state.previewController = null;
+  }
+}
+
 async function loadPreview(file) {
+  state.previewController?.abort();
+  const controller = new AbortController();
+  state.previewController = controller;
   state.renderToken += 1;
   const token = state.renderToken;
   state.previewLoading = true;
@@ -1878,24 +1967,8 @@ async function loadPreview(file) {
     state.pageIndex = 0;
     elements.previewHost.hidden = false;
 
-    if (hasWordPdfEngine() && isLocalAppOrigin()) {
-      try {
-        const pdf = await convertToPdf(buffer, editableFile.name);
-        if (token !== state.renderToken) return;
-        await renderPdfDocument(pdf, token);
-        if (token !== state.renderToken) return;
-        state.previewLoading = false;
-        elements.previewLoading.hidden = true;
-        updatePreviewControls();
-        updatePlacementTools();
-        updateProcessButton();
-        return;
-      } catch (error) {
-        if (token !== state.renderToken) return;
-        console.warn('PDF preview unavailable, falling back to DOCX renderer:', error);
-      }
-    }
-
+    const needsPdfPreview = hasWordPdfEngine() && isLocalAppOrigin();
+    const engine = state.pdfEngine;
     const rendered = await renderDocxFallback(editableFile, token);
     if (!rendered || token !== state.renderToken) return;
     state.previewLoading = false;
@@ -1904,8 +1977,16 @@ async function loadPreview(file) {
     updatePreviewControls();
     updatePlacementTools();
     updateProcessButton();
+
+    if (needsPdfPreview) {
+      setPreviewStatus(`Структурный предпросмотр · готовим точный PDF через ${pdfEngineLabel(engine)}…`, true);
+      void upgradePreviewToPdf(buffer, editableFile.name, token, controller, engine);
+    } else if (state.previewController === controller) {
+      state.previewController = null;
+    }
   } catch (error) {
     if (token !== state.renderToken) return;
+    if (state.previewController === controller) state.previewController = null;
     state.previewLoading = false;
     elements.previewLoading.hidden = true;
     elements.previewHost.hidden = true;
