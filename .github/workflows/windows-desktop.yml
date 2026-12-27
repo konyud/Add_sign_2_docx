@@ -140,10 +140,38 @@ jobs:
           }
           Write-Host 'The NSIS-installed app launched and rendered the UI successfully.'
 
+      - name: Package browser diagnostics ZIP
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'docx-signature-browser-diagnostics'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item -Path @('README.md', 'Start.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
+          Copy-Item -Path 'src' -Destination $bundle -Recurse
+          @'
+          ПОДПИСЬ — браузерная версия с диагностикой Word
+
+          1. Распакуйте архив и запустите Start.bat. Не закрывайте окно сервера.
+          2. В браузере откройте F12 → Console.
+          3. Выберите Microsoft Word и повторите обработку тех же файлов.
+          4. Для диагностики пришлите строки [Office diagnostic ...] из Console и окна сервера.
+
+          Логи содержат только этапы, время и размеры; документы и изображения отправлять не нужно.
+          '@ | Set-Content -Path (Join-Path $bundle 'START_HERE.txt') -Encoding utf8
+          $archive = Join-Path $PWD 'release/docx-signature-browser-diagnostics.zip'
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive -Force
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: windows-desktop-installer
           path: release/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload browser diagnostics ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-diagnostics-zip
+          path: release/docx-signature-browser-diagnostics.zip
           if-no-files-found: error
           retention-days: 14
