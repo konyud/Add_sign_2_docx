@@ -98,6 +98,21 @@ const state = {
 const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const PREVIEW_PDF_TIMEOUT_MS = 90_000;
+let officeDiagnosticSequence = 0;
+
+function createOfficeDiagnosticId(scope) {
+  officeDiagnosticSequence += 1;
+  const time = Date.now().toString(36);
+  return `browser-${scope}-${time}-${officeDiagnosticSequence.toString(36)}`;
+}
+
+function logOfficeDiagnostic(diagnosticId, message) {
+  console.info(`[Office diagnostic ${diagnosticId}] ${message}`);
+}
+
+function elapsedOfficeDiagnosticMs(startedAt) {
+  return Math.max(0, Math.round(performance.now() - startedAt));
+}
 
 const elements = {
   privacyBadge: $('#privacyBadge'),
@@ -1725,35 +1740,51 @@ function setSampleFile(file) {
   if (file) void loadPreview(file);
 }
 
-async function convertWordSourceToDocx(file) {
+async function convertWordSourceToDocx(file, diagnosticId) {
   if (!isLocalAppOrigin()) {
     throw new Error('Файлы DOC и ODT можно преобразовать только локально. Запустите приложение через Start.bat на компьютере с LibreOffice или Microsoft Word.');
   }
-  const response = await fetch(`/api/convert-to-docx?filename=${encodeURIComponent(file.name)}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/octet-stream' },
-    body: await file.arrayBuffer(),
-  });
+  const bodyStartedAt = performance.now();
+  const body = await file.arrayBuffer();
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=source-docx-request-ready input_bytes=${body.byteLength} elapsed_ms=${elapsedOfficeDiagnosticMs(bodyStartedAt)}`);
+  const requestStartedAt = performance.now();
+  let response;
+  try {
+    response = await fetch(`/api/convert-to-docx?filename=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        ...(diagnosticId ? { 'x-docx-sign-diagnostic-id': diagnosticId } : {}),
+      },
+      body,
+    });
+  } catch (error) {
+    if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=source-docx-request-failed elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} error_name=${error.name || 'Error'}`);
+    throw error;
+  }
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=source-docx-response-headers elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=${response.status} engine=${response.headers.get('x-conversion-engine') || 'unknown'}`);
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     throw new Error(payload.error || `Не удалось преобразовать ${extensionOf(file).toUpperCase()} в DOCX (${response.status}).`);
   }
+  const responseBodyStartedAt = performance.now();
   const bytes = await response.arrayBuffer();
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=source-docx-response-body-done elapsed_ms=${elapsedOfficeDiagnosticMs(responseBodyStartedAt)} output_bytes=${bytes.byteLength}`);
   if (bytes.byteLength < 100) throw new Error('Выбранный конвертер вернул пустой или повреждённый DOCX.');
   return new File([bytes], wordDocxOutputPath(file.name), { type: DOCX_MIME_TYPE });
 }
 
-async function getEditableWordFile(file, { useCache = file === state.sampleFile } = {}) {
+async function getEditableWordFile(file, { useCache = file === state.sampleFile, diagnosticId } = {}) {
   const extension = extensionOf(file);
   if (extension === 'docx') return file;
   if (!WORD_DOCX_CONVERSION_EXTENSIONS.includes(extension)) {
     throw new Error('Для обработки Word поддерживаются файлы DOC, DOCX и ODT.');
   }
-  if (!useCache) return convertWordSourceToDocx(file);
+  if (!useCache) return convertWordSourceToDocx(file, diagnosticId);
 
   let conversion = convertedWordFilesCache.get(file);
   if (!conversion) {
-    conversion = convertWordSourceToDocx(file);
+    conversion = convertWordSourceToDocx(file, diagnosticId);
     convertedWordFilesCache.set(file, conversion);
   }
   try {
@@ -1764,44 +1795,82 @@ async function getEditableWordFile(file, { useCache = file === state.sampleFile 
   }
 }
 
-async function getWordAnalysis(file) {
-  const editableFile = await getEditableWordFile(file);
+async function getWordAnalysis(file, diagnosticId) {
+  const editableStartedAt = performance.now();
+  const editableFile = await getEditableWordFile(file, { diagnosticId });
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=editable-docx-ready elapsed_ms=${elapsedOfficeDiagnosticMs(editableStartedAt)} format=${extensionOf(editableFile)} bytes=${editableFile.size}`);
   const buffer = await editableFile.arrayBuffer();
+  const zipStartedAt = performance.now();
   const zip = await JSZip.loadAsync(buffer);
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=docx-zip-load-done elapsed_ms=${elapsedOfficeDiagnosticMs(zipStartedAt)} bytes=${buffer.byteLength}`);
   const entry = zip.file('word/document.xml');
   if (!entry) throw new Error('В архиве не найден документ Word (word/document.xml).');
-  const xml = new DOMParser().parseFromString(await entry.async('string'), 'application/xml');
+  const xmlExtractionStartedAt = performance.now();
+  const xmlText = await entry.async('string');
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=document-xml-extract-done elapsed_ms=${elapsedOfficeDiagnosticMs(xmlExtractionStartedAt)} chars=${xmlText.length}`);
+  const xmlAnalysisStartedAt = performance.now();
+  const xml = new DOMParser().parseFromString(xmlText, 'application/xml');
   const parseError = xml.getElementsByTagName('parsererror')[0];
   if (parseError) throw new Error('Файл DOCX содержит повреждённый XML.');
-  return { analysis: analyzeWordXml(xml), buffer, editableFile };
+  const analysis = analyzeWordXml(xml);
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=word-analysis-done elapsed_ms=${elapsedOfficeDiagnosticMs(xmlAnalysisStartedAt)}`);
+  return { analysis, buffer, editableFile };
 }
 
-async function convertToPdf(blobOrFile, filename, { signal, engine = state.pdfEngine } = {}) {
+async function convertToPdf(blobOrFile, filename, {
+  signal,
+  engine = state.pdfEngine,
+  diagnosticId = createOfficeDiagnosticId('preview-pdf'),
+} = {}) {
+  const bodyStartedAt = performance.now();
   const body = blobOrFile instanceof ArrayBuffer || blobOrFile instanceof Uint8Array
     ? blobOrFile
     : await blobOrFile.arrayBuffer();
+  const inputBytes = body.byteLength;
+  logOfficeDiagnostic(diagnosticId, `client=pdf-single stage=request-ready engine=${engine} input_bytes=${inputBytes} body_ms=${elapsedOfficeDiagnosticMs(bodyStartedAt)}`);
   const params = new URLSearchParams({ filename, engine });
-  const response = await fetch(`/api/convert-to-pdf?${params}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/octet-stream' },
-    body,
-    signal,
-  });
+  const requestStartedAt = performance.now();
+  let response;
+  try {
+    response = await fetch(`/api/convert-to-pdf?${params}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-docx-sign-diagnostic-id': diagnosticId,
+      },
+      body,
+      signal,
+    });
+  } catch (error) {
+    logOfficeDiagnostic(diagnosticId, `client=pdf-single stage=request-failed elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} error_name=${error.name || 'Error'}`);
+    throw error;
+  }
+  logOfficeDiagnostic(diagnosticId, `client=pdf-single stage=response-headers elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=${response.status} engine=${response.headers.get('x-conversion-engine') || 'unknown'} content_length=${response.headers.get('content-length') || 'unknown'}`);
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
+    logOfficeDiagnostic(diagnosticId, `client=pdf-single stage=request-rejected status=${response.status}`);
     throw new Error(payload.error || `Не удалось создать PDF (${response.status}).`);
   }
-  return response.blob();
+  const responseBodyStartedAt = performance.now();
+  const pdf = await response.blob();
+  logOfficeDiagnostic(diagnosticId, `client=pdf-single stage=response-body-done elapsed_ms=${elapsedOfficeDiagnosticMs(responseBodyStartedAt)} pdf_bytes=${pdf.size}`);
+  return pdf;
 }
 
-async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine) {
+async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagnosticId) {
+  const previewStartedAt = performance.now();
+  const bytesStartedAt = performance.now();
   const data = new Uint8Array(await pdfBlob.arrayBuffer());
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-buffer-ready elapsed_ms=${elapsedOfficeDiagnosticMs(bytesStartedAt)} pdf_bytes=${data.byteLength}`);
+  const documentLoadStartedAt = performance.now();
   const pdf = await pdfjsLib.getDocument({ data }).promise;
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-document-load-done elapsed_ms=${elapsedOfficeDiagnosticMs(documentLoadStartedAt)} page_count=${pdf.numPages}`);
   if (token !== state.renderToken) return false;
   state.pdfDocument = pdf;
 
   if (state.cellSelectionMode || state.conditionCellSelectionMode) {
     setPreviewStatus(`Структурный просмотр · PDF через ${pdfEngineLabel(engine)} готов`, true);
+    if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=structural page_count=${pdf.numPages}`);
     return true;
   }
 
@@ -1821,7 +1890,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine) {
   }
 
   try {
-    await renderCurrentPdfPage(token);
+    await renderCurrentPdfPage(token, diagnosticId);
   } catch (error) {
     if (token === state.renderToken && hasStructuralPreview) {
       state.pdfDocument = null;
@@ -1845,6 +1914,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine) {
     elements.docxPreviewMount.hidden = false;
     updatePreviewControls();
     setPreviewStatus(`Структурный просмотр · PDF через ${pdfEngineLabel(engine)} готов`, true);
+    if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=structural page_count=${pdf.numPages}`);
     return true;
   }
 
@@ -1857,13 +1927,16 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine) {
     renderPlacementOverlays();
   }
   setPreviewStatus(`Точный просмотр · ${pdfEngineLabel(engine)}`, false);
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=pdf page_count=${pdf.numPages}`);
   return true;
 }
 
-async function renderCurrentPdfPage(expectedToken = state.renderToken) {
+async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosticId) {
   if (!state.pdfDocument || expectedToken !== state.renderToken) return;
   const pageNumber = Math.min(state.pageIndex + 1, state.pdfDocument.numPages);
+  const pageLoadStartedAt = performance.now();
   const page = await state.pdfDocument.getPage(pageNumber);
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-page-load-done elapsed_ms=${elapsedOfficeDiagnosticMs(pageLoadStartedAt)} page=${pageNumber}`);
   if (expectedToken !== state.renderToken) return;
   const baseViewport = page.getViewport({ scale: 1 });
   const availableWidth = Math.max(280, elements.canvasArea.clientWidth - 80);
@@ -1889,7 +1962,9 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken) {
   const layer = document.createElement('div');
   layer.className = 'signature-layer';
   paper.appendChild(layer);
+  const canvasRenderStartedAt = performance.now();
   await page.render({ canvasContext: context, viewport }).promise;
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-canvas-render-done elapsed_ms=${elapsedOfficeDiagnosticMs(canvasRenderStartedAt)} page=${pageNumber} pixel_width=${canvas.width} pixel_height=${canvas.height}`);
   if (expectedToken !== state.renderToken) return;
   renderPlacementOverlays();
 }
@@ -1910,14 +1985,16 @@ async function restorePdfPreview() {
   updatePlacementTools();
 }
 
-async function renderDocxFallback(file, token) {
-  const editableFile = await getEditableWordFile(file);
+async function renderDocxFallback(file, token, diagnosticId) {
+  const editableFile = await getEditableWordFile(file, { diagnosticId });
   const buffer = await editableFile.arrayBuffer();
   if (token !== state.renderToken) return false;
   elements.pdfPreviewMount.hidden = true;
   elements.docxPreviewMount.hidden = false;
   elements.docxPreviewMount.replaceChildren();
   elements.docxStyles.replaceChildren();
+  const renderStartedAt = performance.now();
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=structural-render-start bytes=${buffer.byteLength}`);
   await renderAsync(buffer, elements.docxPreviewMount, elements.docxStyles, {
     breakPages: true,
     ignoreLastRenderedPageBreak: false,
@@ -1942,11 +2019,14 @@ async function renderDocxFallback(file, token) {
   setPreviewStatus('Структурный просмотр · вёрстка может отличаться', true);
   updatePreviewControls();
   renderPlacementOverlays();
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=structural-preview-ready elapsed_ms=${elapsedOfficeDiagnosticMs(renderStartedAt)} page_count=${state.previewPageCount}`);
   return true;
 }
 
-async function upgradePreviewToPdf(buffer, filename, token, controller, engine) {
+async function upgradePreviewToPdf(buffer, filename, token, controller, engine, diagnosticId) {
+  const upgradeStartedAt = performance.now();
   let timeout;
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-upgrade-start engine=${engine} timeout_ms=${PREVIEW_PDF_TIMEOUT_MS} input_bytes=${buffer.byteLength}`);
   try {
     timeout = setTimeout(() => {
       controller.abort(Object.assign(
@@ -1954,19 +2034,24 @@ async function upgradePreviewToPdf(buffer, filename, token, controller, engine) 
         { name: 'TimeoutError' },
       ));
     }, PREVIEW_PDF_TIMEOUT_MS);
-    const pdf = await convertToPdf(buffer, filename, { signal: controller.signal, engine });
+    const pdf = await convertToPdf(buffer, filename, { signal: controller.signal, engine, diagnosticId });
     clearTimeout(timeout);
     timeout = null;
     if (controller.signal.aborted || token !== state.renderToken) return;
-    const rendered = await renderPdfDocument(pdf, token, engine);
+    const rendered = await renderPdfDocument(pdf, token, engine, diagnosticId);
     if (!rendered || token !== state.renderToken) return;
     updatePreviewControls();
     updatePlacementTools();
     updateProcessButton();
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-upgrade-done elapsed_ms=${elapsedOfficeDiagnosticMs(upgradeStartedAt)}`);
   } catch (error) {
     if (token !== state.renderToken) return;
     const timedOut = controller.signal.reason?.name === 'TimeoutError';
-    if (controller.signal.aborted && !timedOut) return;
+    if (controller.signal.aborted && !timedOut) {
+      logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-upgrade-cancelled elapsed_ms=${elapsedOfficeDiagnosticMs(upgradeStartedAt)}`);
+      return;
+    }
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-upgrade-failed elapsed_ms=${elapsedOfficeDiagnosticMs(upgradeStartedAt)} timed_out=${timedOut} error_name=${error?.name || 'Error'}`);
     const engineName = pdfEngineLabel(engine);
     const detail = timedOut
       ? `Точный PDF через ${engineName} не подготовлен за ${PREVIEW_PDF_TIMEOUT_MS / 1000} секунд. Можно продолжить в структурном предпросмотре; выберите другой движок или повторите позже.`
@@ -1980,6 +2065,9 @@ async function upgradePreviewToPdf(buffer, filename, token, controller, engine) 
 }
 
 async function loadPreview(file) {
+  const diagnosticId = createOfficeDiagnosticId('preview');
+  const previewStartedAt = performance.now();
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-start format=${extensionOf(file) || 'unknown'}`);
   state.previewController?.abort();
   const controller = new AbortController();
   state.previewController = controller;
@@ -2006,15 +2094,16 @@ async function loadPreview(file) {
   elements.pdfPreviewMount.hidden = true;
   elements.sampleSelect.title = relativePath(file);
   try {
-    const { analysis, buffer, editableFile } = await getWordAnalysis(file);
+    const { analysis, buffer, editableFile } = await getWordAnalysis(file, diagnosticId);
     if (token !== state.renderToken) return;
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=analysis-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} docx_bytes=${buffer.byteLength}`);
     state.wordAnalysis = analysis;
     state.pageIndex = 0;
     elements.previewHost.hidden = false;
 
     const needsPdfPreview = hasWordPdfEngine() && isLocalAppOrigin();
     const engine = state.pdfEngine;
-    const rendered = await renderDocxFallback(editableFile, token);
+    const rendered = await renderDocxFallback(editableFile, token, diagnosticId);
     if (!rendered || token !== state.renderToken) return;
     state.previewLoading = false;
     elements.previewLoading.hidden = true;
@@ -2022,15 +2111,17 @@ async function loadPreview(file) {
     updatePreviewControls();
     updatePlacementTools();
     updateProcessButton();
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=structural-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} needs_pdf=${needsPdfPreview}`);
 
     if (needsPdfPreview) {
       setPreviewStatus(`Структурный предпросмотр · готовим точный PDF через ${pdfEngineLabel(engine)}…`, true);
-      void upgradePreviewToPdf(buffer, editableFile.name, token, controller, engine);
+      void upgradePreviewToPdf(buffer, editableFile.name, token, controller, engine, diagnosticId);
     } else if (state.previewController === controller) {
       state.previewController = null;
     }
   } catch (error) {
     if (token !== state.renderToken) return;
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-failed elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} error_name=${error?.name || 'Error'}`);
     if (state.previewController === controller) state.previewController = null;
     state.previewLoading = false;
     elements.previewLoading.hidden = true;
@@ -2514,38 +2605,75 @@ async function convertFilesToPdfBatch(jobs) {
   state.currentPdfController = controller;
   const requestZip = new JSZip();
   const ids = jobs.map((job, index) => String(index).padStart(4, '0'));
+  const diagnosticId = createOfficeDiagnosticId('pdf-batch');
+  const batchStartedAt = performance.now();
+  const inputBytes = jobs.reduce((total, job) => total + job.bytes.byteLength, 0);
+  let diagnosticStage = 'request-zip-build';
+  logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=batch-start engine=${state.pdfEngine} file_count=${jobs.length} input_bytes=${inputBytes}`);
   try {
+    const requestZipStartedAt = performance.now();
     jobs.forEach((job, index) => {
       const extension = extensionOf(job.file);
       requestZip.file(`${ids[index]}.${extension}`, job.bytes, { compression: 'STORE' });
     });
     const requestBody = await requestZip.generateAsync({ type: 'uint8array', compression: 'STORE' });
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=request-zip-done elapsed_ms=${elapsedOfficeDiagnosticMs(requestZipStartedAt)} zip_bytes=${requestBody.byteLength}`);
+
+    diagnosticStage = 'request';
+    const requestStartedAt = performance.now();
     const response = await fetch(`/api/convert-to-pdf-batch?engine=${encodeURIComponent(state.pdfEngine)}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/zip' },
+      headers: {
+        'content-type': 'application/zip',
+        'x-docx-sign-diagnostic-id': diagnosticId,
+      },
       body: requestBody,
       signal: controller.signal,
     });
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=response-headers elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=${response.status} engine=${response.headers.get('x-conversion-engine') || 'unknown'} content_length=${response.headers.get('content-length') || 'unknown'}`);
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
+      logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=request-rejected status=${response.status}`);
       throw new Error(payload.error || `Не удалось создать PDF-пакет (${response.status}).`);
     }
-    const resultZip = await JSZip.loadAsync(await response.arrayBuffer());
+
+    diagnosticStage = 'response-body-read';
+    const responseBodyStartedAt = performance.now();
+    const responseBody = await response.arrayBuffer();
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=response-body-done elapsed_ms=${elapsedOfficeDiagnosticMs(responseBodyStartedAt)} zip_bytes=${responseBody.byteLength}`);
+
+    diagnosticStage = 'output-zip-load';
+    const outputZipStartedAt = performance.now();
+    const resultZip = await JSZip.loadAsync(responseBody);
+    const outputEntries = Object.values(resultZip.files).filter((entry) => !entry.dir);
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=output-zip-load-done elapsed_ms=${elapsedOfficeDiagnosticMs(outputZipStartedAt)} entry_count=${outputEntries.length}`);
     const manifestFile = resultZip.file('manifest.json');
     if (!manifestFile) throw new Error('Сервер не вернул отчёт PDF-пакета.');
+    const manifestStartedAt = performance.now();
     const manifest = JSON.parse(await manifestFile.async('string'));
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=manifest-parse-done elapsed_ms=${elapsedOfficeDiagnosticMs(manifestStartedAt)}`);
+
+    diagnosticStage = 'pdf-extract';
+    const extractionStartedAt = performance.now();
     const results = [];
     for (let index = 0; index < jobs.length; index += 1) {
       const id = ids[index];
       const record = manifest.files?.[id];
       const pdfFile = resultZip.file(`${id}.pdf`);
       if (record?.ok && pdfFile) {
-        results.push({ job: jobs[index], bytes: await pdfFile.async('uint8array'), error: null });
+        const pdfBytes = await pdfFile.async('uint8array');
+        results.push({ job: jobs[index], bytes: pdfBytes, error: null });
+        logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=pdf-extract-done file=${id} ok=true pdf_bytes=${pdfBytes.byteLength}`);
       } else {
         results.push({ job: jobs[index], bytes: null, error: record?.error || 'Выбранный PDF-движок не создал PDF для этого файла.' });
+        logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=pdf-extract-done file=${id} ok=false pdf_bytes=0`);
       }
     }
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=batch-results-done elapsed_ms=${elapsedOfficeDiagnosticMs(extractionStartedAt)} total_ms=${elapsedOfficeDiagnosticMs(batchStartedAt)} success_count=${results.filter((result) => result.bytes).length} failure_count=${results.filter((result) => !result.bytes).length}`);
     return results;
+  } catch (error) {
+    logOfficeDiagnostic(diagnosticId, `client=pdf-batch stage=failed failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(batchStartedAt)} error_name=${error.name || 'Error'}`);
+    throw error;
   } finally {
     if (state.currentPdfController === controller) state.currentPdfController = null;
   }

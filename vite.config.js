@@ -14,6 +14,28 @@ import { resolveDocxConversionEngine, resolvePresentationPdfEngine } from './src
 import { defineConfig } from 'vite';
 
 const isWindows = process.platform === 'win32';
+let officeDiagnosticSequence = 0;
+
+function createOfficeDiagnosticId(prefix = 'server') {
+  officeDiagnosticSequence += 1;
+  return `${prefix}-${officeDiagnosticSequence}`;
+}
+
+function getOfficeDiagnosticId(request) {
+  const requestedId = request.headers['x-docx-sign-diagnostic-id'];
+  return typeof requestedId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(requestedId)
+    ? requestedId
+    : createOfficeDiagnosticId();
+}
+
+function logOfficeDiagnostic(diagnosticId, message) {
+  console.info(`[Office diagnostic ${diagnosticId}] ${message}`);
+}
+
+function elapsedOfficeDiagnosticMs(startedAt) {
+  return Math.max(0, Math.round(performance.now() - startedAt));
+}
+
 const unpackedResourceRoot = process.env.DOCX_SIGN_UNPACKED_ROOT;
 const unblockOfficeFilesScriptPath = unpackedResourceRoot
   ? path.join(unpackedResourceRoot, 'Check-UnblockOfficeFiles.ps1')
@@ -41,43 +63,69 @@ const wordPdfBatchScript = String.raw`param([string]$InputDirectory, [string]$Ou
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
+$batchClock = [System.Diagnostics.Stopwatch]::StartNew()
+function Write-OfficeDiagnostic([string]$Message) {
+  [Console]::Error.WriteLine("DOCX_SIGN_OFFICE_DIAG $Message")
+  [Console]::Error.Flush()
+}
 $word = $null
 $results = @{}
 try {
+  Write-OfficeDiagnostic 'engine=Word stage=launch-start'
   $word = New-Object -ComObject Word.Application
   $word.Visible = $false
   $word.DisplayAlerts = 0
   try { $word.AutomationSecurity = 3 } catch {}
-  $documents = Get-ChildItem -LiteralPath $InputDirectory -Filter '*.docx' -File | Sort-Object Name
+  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds)"
+  $enumerationClock = [System.Diagnostics.Stopwatch]::StartNew()
+  Write-OfficeDiagnostic 'engine=Word stage=enumerate-start'
+  $documents = @(Get-ChildItem -LiteralPath $InputDirectory -Filter '*.docx' -File | Sort-Object Name)
+  Write-OfficeDiagnostic "engine=Word stage=enumerate-done elapsed_ms=$($enumerationClock.ElapsedMilliseconds) file_count=$($documents.Count)"
   foreach ($inputFile in $documents) {
+    $fileId = $inputFile.BaseName
     $document = $null
-    $outputPath = Join-Path $OutputDirectory ($inputFile.BaseName + '.pdf')
+    $stageClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $outputPath = Join-Path $OutputDirectory ($fileId + '.pdf')
     try {
+      Write-OfficeDiagnostic "engine=Word file=$fileId stage=open-start total_ms=$($batchClock.ElapsedMilliseconds)"
       $document = $word.Documents.Open($inputFile.FullName, $false, $true, $false)
+      Write-OfficeDiagnostic "engine=Word file=$fileId stage=open-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
+      [void]$stageClock.Restart()
+      Write-OfficeDiagnostic "engine=Word file=$fileId stage=export-start total_ms=$($batchClock.ElapsedMilliseconds)"
       [void]$document.ExportAsFixedFormat($outputPath, 17)
-      if (Test-Path -LiteralPath $outputPath) {
-        $results[$inputFile.BaseName] = @{ ok = $true }
+      if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
+        $pdfBytes = (Get-Item -LiteralPath $outputPath).Length
+        $results[$fileId] = @{ ok = $true }
+        Write-OfficeDiagnostic "engine=Word file=$fileId stage=export-done elapsed_ms=$($stageClock.ElapsedMilliseconds) pdf_bytes=$pdfBytes total_ms=$($batchClock.ElapsedMilliseconds)"
       } else {
         throw 'Microsoft Word did not create a PDF file.'
       }
     } catch {
-      $results[$inputFile.BaseName] = @{ ok = $false; error = [string]$_.Exception.Message }
+      $results[$fileId] = @{ ok = $false; error = [string]$_.Exception.Message }
+      Write-OfficeDiagnostic "engine=Word file=$fileId stage=file-error elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
     } finally {
       if ($null -ne $document) {
+        [void]$stageClock.Restart()
+        Write-OfficeDiagnostic "engine=Word file=$fileId stage=close-start total_ms=$($batchClock.ElapsedMilliseconds)"
         try { [void]$document.Close(0) } catch {}
         try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($document) } catch {}
+        Write-OfficeDiagnostic "engine=Word file=$fileId stage=close-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
       }
     }
   }
+  Write-OfficeDiagnostic "engine=Word stage=batch-done elapsed_ms=$($batchClock.ElapsedMilliseconds)"
 } catch {
   [Console]::Error.WriteLine([string]$_.Exception.Message)
+  Write-OfficeDiagnostic "engine=Word stage=batch-error elapsed_ms=$($batchClock.ElapsedMilliseconds)"
   exit 1
 } finally {
   if ($null -ne $word) {
+    Write-OfficeDiagnostic "engine=Word stage=quit-start total_ms=$($batchClock.ElapsedMilliseconds)"
     try { [void]$word.Quit(0) } catch {}
     try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {}
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
+    Write-OfficeDiagnostic "engine=Word stage=quit-done total_ms=$($batchClock.ElapsedMilliseconds)"
   }
 }
 Write-Output (ConvertTo-Json -InputObject @{ files = $results } -Compress -Depth 5)
@@ -87,35 +135,55 @@ const wordDocxConversionScript = String.raw`param([string]$InputPath, [string]$O
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
+$batchClock = [System.Diagnostics.Stopwatch]::StartNew()
+$stageClock = [System.Diagnostics.Stopwatch]::StartNew()
+function Write-OfficeDiagnostic([string]$Message) {
+  [Console]::Error.WriteLine("DOCX_SIGN_OFFICE_DIAG $Message")
+  [Console]::Error.Flush()
+}
 $word = $null
 $document = $null
 try {
+  Write-OfficeDiagnostic 'engine=Word stage=launch-start'
   $word = New-Object -ComObject Word.Application
   $word.Visible = $false
   $word.DisplayAlerts = 0
   try { $word.AutomationSecurity = 3 } catch {}
+  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds)"
+  Write-OfficeDiagnostic "engine=Word stage=open-start total_ms=$($batchClock.ElapsedMilliseconds)"
+  [void]$stageClock.Restart()
   $document = $word.Documents.Open($InputPath, $false, $true, $false)
+  Write-OfficeDiagnostic "engine=Word stage=open-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
+  Write-OfficeDiagnostic "engine=Word stage=save-docx-start total_ms=$($batchClock.ElapsedMilliseconds)"
+  [void]$stageClock.Restart()
   [void]$document.SaveAs2($OutputPath, 12)
   if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf)) {
     throw 'Microsoft Word did not create a DOCX file.'
   }
+  Write-OfficeDiagnostic "engine=Word stage=save-docx-done elapsed_ms=$($stageClock.ElapsedMilliseconds) output_bytes=$((Get-Item -LiteralPath $OutputPath).Length) total_ms=$($batchClock.ElapsedMilliseconds)"
   Write-Output 'WORD_DOCX_CREATED'
 } catch {
   [Console]::Error.WriteLine([string]$_.Exception.Message)
+  Write-OfficeDiagnostic "engine=Word stage=conversion-error elapsed_ms=$($batchClock.ElapsedMilliseconds)"
   exit 1
 } finally {
   if ($null -ne $document) {
+    [void]$stageClock.Restart()
+    Write-OfficeDiagnostic "engine=Word stage=close-start total_ms=$($batchClock.ElapsedMilliseconds)"
     try { [void]$document.Close(0) } catch {}
     try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($document) } catch {}
+    Write-OfficeDiagnostic "engine=Word stage=close-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
   }
   if ($null -ne $word) {
+    [void]$stageClock.Restart()
+    Write-OfficeDiagnostic "engine=Word stage=quit-start total_ms=$($batchClock.ElapsedMilliseconds)"
     try { [void]$word.Quit(0) } catch {}
     try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {}
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
+    Write-OfficeDiagnostic "engine=Word stage=quit-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
   }
-}
-`;
+}`;
 
 const powerPointPdfBatchScript = String.raw`param([string]$InputDirectory, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
@@ -169,7 +237,29 @@ function formatTimeoutDuration(timeoutMs) {
   return `${totalSeconds} сек.`;
 }
 
-function runProcess(command, args, timeoutMs = 10000, { signal } = {}) {
+function createOfficeDiagnosticReporter(engine, diagnosticId = createOfficeDiagnosticId()) {
+  let buffered = '';
+  let latest = '';
+  return {
+    onStderr(chunk) {
+      buffered += chunk.toString();
+      const lines = buffered.split(/\r?\n/);
+      buffered = lines.pop() || '';
+      for (const line of lines) {
+        const marker = 'DOCX_SIGN_OFFICE_DIAG ';
+        const markerIndex = line.indexOf(marker);
+        if (markerIndex < 0) continue;
+        latest = line.slice(markerIndex + marker.length).trim();
+        if (latest) logOfficeDiagnostic(diagnosticId, `engine=${engine} ${latest}`);
+      }
+    },
+    latest() {
+      return latest;
+    },
+  };
+}
+
+function runProcess(command, args, timeoutMs = 10000, { signal, onStdout, onStderr } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let settled = false;
@@ -203,8 +293,16 @@ function runProcess(command, args, timeoutMs = 10000, { signal } = {}) {
       terminationError = new Error(`Превышено время ожидания приложения Office (${formatTimeoutDuration(timeoutMs)}).`);
       killChild();
     }, timeoutMs);
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.stdout.on('data', (chunk) => {
+      const text = chunk.toString();
+      stdout += text;
+      onStdout?.(text);
+    });
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString();
+      stderr += text;
+      onStderr?.(text);
+    });
     child.on('error', (error) => finish(error));
     child.on('close', (code) => {
       if (terminationError) {
@@ -274,13 +372,20 @@ async function findMicrosoftWord(refresh = false) {
   if (!isWindows) return { available: false };
   if (refresh || !wordDetection) {
     wordDetection = (async () => {
-      const script = "$ErrorActionPreference='Stop'; $word=$null; try { $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; Write-Output 'WORD_AVAILABLE' } catch { [Console]::Error.WriteLine([string]$_.Exception.Message); exit 1 } finally { if($null -ne $word) { try { [void]$word.Quit(0) } catch {}; try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {} } }";
+      const diagnosticId = createOfficeDiagnosticId('word-probe');
+      const diagnostics = createOfficeDiagnosticReporter('Word capability probe', diagnosticId);
+      const startedAt = performance.now();
+      const script = "$ErrorActionPreference='Stop'; $word=$null; try { [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-launch-start'); $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-launch-done'); Write-Output 'WORD_AVAILABLE' } catch { [Console]::Error.WriteLine([string]$_.Exception.Message); exit 1 } finally { if($null -ne $word) { [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-quit-start'); try { [void]$word.Quit(0) } catch {}; try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {}; [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-quit-done') } }";
+      logOfficeDiagnostic(diagnosticId, 'stage=probe-start timeout_ms=30000');
       try {
         const { stdout } = await runProcess('powershell.exe', [
           '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-Command', script,
-        ], 30000);
-        return { available: stdout.includes('WORD_AVAILABLE') };
-      } catch {
+        ], 30000, { onStderr: diagnostics.onStderr });
+        const available = stdout.includes('WORD_AVAILABLE');
+        logOfficeDiagnostic(diagnosticId, `stage=probe-done elapsed_ms=${elapsedOfficeDiagnosticMs(startedAt)} available=${available}`);
+        return { available };
+      } catch (error) {
+        logOfficeDiagnostic(diagnosticId, `stage=probe-failed elapsed_ms=${elapsedOfficeDiagnosticMs(startedAt)} error_name=${error.name || 'Error'} last_stage=${diagnostics.latest() || 'unknown'}`);
         return { available: false };
       }
     })();
@@ -433,7 +538,7 @@ async function convertBufferToDocx(buffer, filename, executable, { signal } = {}
   }
 }
 
-async function convertBufferToDocxWithWord(buffer, filename, { signal } = {}) {
+async function convertBufferToDocxWithWord(buffer, filename, { signal, diagnosticId } = {}) {
   const filenameExtension = path.extname(filename);
   const extension = filenameExtension.toLowerCase();
   const sourceFormat = extension.slice(1).toUpperCase();
@@ -444,13 +549,20 @@ async function convertBufferToDocxWithWord(buffer, filename, { signal } = {}) {
   const inputPath = path.join(directory, filename);
   const outputPath = path.join(directory, `${path.basename(filename).slice(0, -filenameExtension.length)}.docx`);
   const scriptPath = path.join(directory, 'convert-word-source-to-docx.ps1');
+  const diagnostics = createOfficeDiagnosticReporter('Word DOCX', diagnosticId);
   try {
     await writeFile(inputPath, buffer);
     await writeFile(scriptPath, wordDocxConversionScript, 'utf8');
-    await runProcess('powershell.exe', [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
-      '-InputPath', inputPath, '-OutputPath', outputPath,
-    ], OFFICE_CONVERSION_TIMEOUT_MS, { signal });
+    try {
+      await runProcess('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
+        '-InputPath', inputPath, '-OutputPath', outputPath,
+      ], OFFICE_CONVERSION_TIMEOUT_MS, { signal, onStderr: diagnostics.onStderr });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const lastStage = diagnostics.latest();
+      throw new Error(lastStage ? `${error.message} Последний этап Word: ${lastStage}.` : error.message);
+    }
     const docx = await readFile(outputPath).catch(() => null);
     if (!docx || docx.length < 100) {
       throw new Error(`Microsoft Word не создал DOCX из ${sourceFormat}. Проверьте, что файл не повреждён и не защищён паролем.`);
@@ -504,19 +616,28 @@ async function convertBufferToPdf(
   }
 }
 
-async function convertBufferToWordPdf(buffer, filename, { signal } = {}) {
+async function convertBufferToWordPdf(buffer, filename, { signal, diagnosticId } = {}) {
   if (path.extname(filename).toLowerCase() !== '.docx') {
     throw new Error('Microsoft Word создаёт PDF непосредственно из DOCX; ODT и презентации требуют соответствующего этапа конвертации.');
   }
   const [result] = await convertBatchBuffersToWordPdfs([
     { id: '0000', filename: '0000.docx', buffer },
-  ], { signal });
+  ], { signal, diagnosticId });
   if (!result?.pdf) throw new Error(result?.error || 'Microsoft Word не создал PDF.');
   return result.pdf;
 }
 
-async function convertWordPdfBatchOnce(inputs, { signal, timeoutMs = OFFICE_CONVERSION_TIMEOUT_MS } = {}) {
+async function convertWordPdfBatchOnce(inputs, {
+  signal,
+  timeoutMs = OFFICE_CONVERSION_TIMEOUT_MS,
+  diagnosticId = createOfficeDiagnosticId('word-pdf'),
+  attempt = 'batch',
+} = {}) {
   if (!inputs.length) return [];
+  const operationStartedAt = performance.now();
+  const operationLabel = `engine=Word PDF attempt=${attempt}`;
+  const inputBytes = inputs.reduce((total, input) => total + input.buffer.length, 0);
+  logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=staging-start file_count=${inputs.length} input_bytes=${inputBytes} timeout_ms=${timeoutMs}`);
   const directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-word-pdf-'));
   const inputDirectory = path.join(directory, 'input');
   const outputDirectory = path.join(directory, 'output');
@@ -530,50 +651,77 @@ async function convertWordPdfBatchOnce(inputs, { signal, timeoutMs = OFFICE_CONV
       await writeFile(path.join(inputDirectory, `${input.id}.docx`), input.buffer);
     }
     await writeFile(scriptPath, wordPdfBatchScript, 'utf8');
+    logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=staging-done elapsed_ms=${elapsedOfficeDiagnosticMs(operationStartedAt)} input_bytes=${inputBytes}`);
+
+    const diagnostics = createOfficeDiagnosticReporter('Word PDF', diagnosticId);
     let manifest = { files: {} };
     let batchError = null;
+    const processStartedAt = performance.now();
+    logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-start timeout_ms=${timeoutMs}`);
     try {
       const { stdout } = await runProcess('powershell.exe', [
         '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
         '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
-      ], timeoutMs, { signal });
+      ], timeoutMs, { signal, onStderr: diagnostics.onStderr });
+      logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-done elapsed_ms=${elapsedOfficeDiagnosticMs(processStartedAt)}`);
+      const manifestStartedAt = performance.now();
       try {
         manifest = JSON.parse(stdout.trim());
+        logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=manifest-parse-done elapsed_ms=${elapsedOfficeDiagnosticMs(manifestStartedAt)}`);
       } catch {
         batchError = new Error('Microsoft Word не вернул отчёт о создании PDF.');
+        logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=manifest-parse-failed elapsed_ms=${elapsedOfficeDiagnosticMs(manifestStartedAt)}`);
       }
     } catch (error) {
       if (signal?.aborted) throw error;
-      batchError = error;
+      const lastStage = diagnostics.latest();
+      batchError = new Error(lastStage ? `${error.message} Последний этап Word: ${lastStage}.` : error.message);
+      logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-failed elapsed_ms=${elapsedOfficeDiagnosticMs(processStartedAt)} timeout_ms=${timeoutMs} last_stage="${lastStage || 'unknown'}"`);
     }
 
     const results = [];
+    const resultsStartedAt = performance.now();
     for (const input of inputs) {
       const record = manifest.files?.[input.id];
       const outputPath = path.join(outputDirectory, `${input.id}.pdf`);
+      const readStartedAt = performance.now();
       const pdf = await readFile(outputPath).catch(() => null);
-      results.push(pdf && pdf.length >= 100
+      const ok = Boolean(pdf && pdf.length >= 100);
+      logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=read-result file=${input.id} elapsed_ms=${elapsedOfficeDiagnosticMs(readStartedAt)} ok=${ok} pdf_bytes=${ok ? pdf.length : 0}`);
+      results.push(ok
         ? { id: input.id, pdf, error: null }
         : { id: input.id, pdf: null, error: record?.error || batchError?.message || 'Microsoft Word не создал PDF. Проверьте документ и установку Office.' });
     }
+    logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=results-read-done elapsed_ms=${elapsedOfficeDiagnosticMs(resultsStartedAt)} success_count=${results.filter((result) => result.pdf).length} failure_count=${results.filter((result) => !result.pdf).length}`);
     return results;
   } finally {
+    const cleanupStartedAt = performance.now();
     await rm(directory, { recursive: true, force: true }).catch(() => {});
+    logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=cleanup-done elapsed_ms=${elapsedOfficeDiagnosticMs(cleanupStartedAt)} total_ms=${elapsedOfficeDiagnosticMs(operationStartedAt)}`);
   }
 }
 
-async function convertBatchBuffersToWordPdfs(inputs, { signal } = {}) {
-  const results = await convertWordPdfBatchOnce(inputs, { signal });
+async function convertBatchBuffersToWordPdfs(inputs, { signal, diagnosticId = createOfficeDiagnosticId('word-pdf') } = {}) {
+  if (!inputs.length) return [];
+  const batchStartedAt = performance.now();
+  logOfficeDiagnostic(diagnosticId, `engine=Word PDF stage=batch-start file_count=${inputs.length} batch_timeout_ms=${OFFICE_CONVERSION_TIMEOUT_MS} retry_timeout_ms=${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MS}`);
+  const results = await convertWordPdfBatchOnce(inputs, { signal, diagnosticId, attempt: 'batch' });
   for (let index = 0; index < results.length; index += 1) {
     if (results[index].pdf) continue;
     if (signal?.aborted) throw signal.reason || new Error('Операция отменена.');
+    const retryStartedAt = performance.now();
+    logOfficeDiagnostic(diagnosticId, `engine=Word PDF stage=retry-start file=${inputs[index].id} timeout_ms=${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MS}`);
     const [retry] = await convertWordPdfBatchOnce([inputs[index]], {
       signal,
       timeoutMs: OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MS,
+      diagnosticId,
+      attempt: `retry-${inputs[index].id}`,
     });
     if (retry?.pdf) results[index] = retry;
     else results[index].error = retry?.error || results[index].error;
+    logOfficeDiagnostic(diagnosticId, `engine=Word PDF stage=retry-done file=${inputs[index].id} elapsed_ms=${elapsedOfficeDiagnosticMs(retryStartedAt)} ok=${Boolean(retry?.pdf)}`);
   }
+  logOfficeDiagnostic(diagnosticId, `engine=Word PDF stage=batch-results-done elapsed_ms=${elapsedOfficeDiagnosticMs(batchStartedAt)} success_count=${results.filter((result) => result.pdf).length} failure_count=${results.filter((result) => !result.pdf).length}`);
   return results;
 }
 
@@ -652,12 +800,12 @@ async function convertBufferToPowerPointPdf(buffer, filename, { signal } = {}) {
   return result.pdf;
 }
 
-async function convertBatchBuffersToPdfsWithEngine(inputs, { engine, libreOffice, powerPoint }, { signal } = {}) {
+async function convertBatchBuffersToPdfsWithEngine(inputs, { engine, libreOffice, powerPoint }, { signal, diagnosticId } = {}) {
   if (engine !== 'word') return convertBatchBuffersToPdfs(inputs, libreOffice.executable, { signal });
   const wordInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() === '.docx');
   const nonDocxInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() !== '.docx');
   const resultsById = new Map();
-  for (const result of await convertBatchBuffersToWordPdfs(wordInputs, { signal })) {
+  for (const result of await convertBatchBuffersToWordPdfs(wordInputs, { signal, diagnosticId })) {
     resultsById.set(result.id, result);
   }
 
@@ -672,7 +820,7 @@ async function convertBatchBuffersToPdfsWithEngine(inputs, { engine, libreOffice
 
     for (const input of odtInputs) {
       try {
-        const docx = await convertBufferToDocxWithWord(input.buffer, input.filename, { signal });
+        const docx = await convertBufferToDocxWithWord(input.buffer, input.filename, { signal, diagnosticId });
         const pdf = await convertBufferToWordPdf(docx, 'converted.docx', { signal });
         resultsById.set(input.id, { id: input.id, pdf, error: null });
       } catch (error) {
@@ -795,7 +943,10 @@ export function localOfficeApi() {
     }
 
     if (url.pathname === '/api/capabilities' && request.method === 'GET') {
+      const diagnosticId = createOfficeDiagnosticId('capabilities');
+      const capabilitiesStartedAt = performance.now();
       const refresh = url.searchParams.get('refresh') === '1';
+      logOfficeDiagnostic(diagnosticId, `route=capabilities stage=request-start refresh=${refresh}`);
       const [office, word, powerPoint] = await Promise.all([
         findLibreOffice(refresh), findMicrosoftWord(refresh), findMicrosoftPowerPoint(refresh),
       ]);
@@ -805,6 +956,7 @@ export function localOfficeApi() {
         wordSelected: word.available,
         powerPoint: powerPoint.available,
       });
+      logOfficeDiagnostic(diagnosticId, `route=capabilities stage=request-done elapsed_ms=${elapsedOfficeDiagnosticMs(capabilitiesStartedAt)} libreoffice=${office.available} word=${word.available} powerpoint=${powerPoint.available}`);
       sendJson(response, 200, {
         pdfExport: office.available,
         presentationPdf: Boolean(presentationPdfEngine),
@@ -873,21 +1025,29 @@ export function localOfficeApi() {
     }
 
     if (url.pathname === '/api/convert-to-docx' && request.method === 'POST') {
+      const diagnosticId = getOfficeDiagnosticId(request);
+      const requestStartedAt = performance.now();
       const filename = cleanFilename(url.searchParams.get('filename') || 'document.doc');
       const extension = path.extname(filename).toLowerCase().slice(1);
+      let diagnosticStage = 'engine-detection';
+      logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-start format=${extension || 'unknown'}`);
       if (!WORD_DOCX_CONVERSION_EXTENSIONS.includes(extension)) {
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
         sendJson(response, 400, { error: 'Для преобразования в DOCX поддерживаются форматы DOC и ODT.' });
         return;
       }
+      const engineDetectionStartedAt = performance.now();
       const office = await findLibreOffice();
       if (response.destroyed) return;
       const word = office.available ? { available: false } : await findMicrosoftWord();
       if (response.destroyed) return;
       const engine = resolveDocxConversionEngine({ libreOffice: office.available, word: word.available });
       if (!engine) {
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
         sendJson(response, 503, { error: 'Для преобразования DOC и ODT в DOCX нужен LibreOffice или Microsoft Word. Установите один из них на компьютере, где запущено приложение.' });
         return;
       }
+      logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${engine}`);
       const controller = new AbortController();
       const abortIfDisconnected = () => {
         if (!response.writableEnded && !controller.signal.aborted) {
@@ -897,22 +1057,34 @@ export function localOfficeApi() {
       response.on('close', abortIfDisconnected);
       request.on('aborted', abortIfDisconnected);
       let body;
+      diagnosticStage = 'request-body-read';
+      const bodyReadStartedAt = performance.now();
       try {
         body = await readRequestBody(request);
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-body-read-done elapsed_ms=${elapsedOfficeDiagnosticMs(bodyReadStartedAt)} request_bytes=${body.length}`);
       } catch (error) {
         if (response.destroyed) return;
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-body-read-failed elapsed_ms=${elapsedOfficeDiagnosticMs(bodyReadStartedAt)} error_name=${error.name || 'Error'}`);
         sendJson(response, 413, { error: error.message });
         return;
       }
       if (body.length === 0) {
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-body-empty elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
         sendJson(response, 400, { error: 'Получен пустой файл DOC/ODT.' });
         return;
       }
       try {
+        diagnosticStage = 'conversion';
+        const conversionStartedAt = performance.now();
         const docx = engine === 'word'
-          ? await convertBufferToDocxWithWord(body, filename, { signal: controller.signal })
+          ? await convertBufferToDocxWithWord(body, filename, { signal: controller.signal, diagnosticId })
           : await convertBufferToDocx(body, filename, office.executable, { signal: controller.signal });
-        if (controller.signal.aborted || response.destroyed) return;
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=conversion-done elapsed_ms=${elapsedOfficeDiagnosticMs(conversionStartedAt)} output_bytes=${docx.length}`);
+        if (controller.signal.aborted || response.destroyed) {
+          logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=client-disconnected failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
+          return;
+        }
+        diagnosticStage = 'response-write';
         response.writeHead(200, {
           'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           'content-length': docx.length,
@@ -921,20 +1093,31 @@ export function localOfficeApi() {
           'access-control-allow-origin': '*',
         });
         response.end(docx);
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-done elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=200 response_bytes=${docx.length}`);
       } catch (error) {
-        if (controller.signal.aborted || response.destroyed) return;
+        if (controller.signal.aborted || response.destroyed) {
+          logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=client-disconnected failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
+          return;
+        }
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-failed failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=422 error_name=${error.name || 'Error'}`);
         sendJson(response, 422, { error: error.message || 'Не удалось преобразовать DOC в DOCX.' });
       }
       return;
     }
 
     if (url.pathname === '/api/convert-to-pdf-batch' && request.method === 'POST') {
+      const diagnosticId = getOfficeDiagnosticId(request);
+      const requestStartedAt = performance.now();
       const engine = url.searchParams.get('engine') === 'word' ? 'word' : 'libreoffice';
+      let diagnosticStage = 'engine-detection';
+      logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-start engine=${engine}`);
       let office = null;
+      const engineDetectionStartedAt = performance.now();
       if (engine === 'libreoffice') {
         office = await findLibreOffice();
         if (response.destroyed) return;
         if (!office.available) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
           sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
           return;
         }
@@ -942,10 +1125,12 @@ export function localOfficeApi() {
         const word = await findMicrosoftWord();
         if (response.destroyed) return;
         if (!word.available) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
           sendJson(response, 503, { error: 'Microsoft Word не найден. Установите его на компьютере, где запущено приложение.' });
           return;
         }
       }
+      logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
       const controller = new AbortController();
       const abortIfDisconnected = () => {
         if (!response.writableEnded && !controller.signal.aborted) {
@@ -956,21 +1141,29 @@ export function localOfficeApi() {
       request.on('aborted', abortIfDisconnected);
 
       let body;
+      diagnosticStage = 'request-body-read';
+      const bodyReadStartedAt = performance.now();
       try {
         body = await readRequestBody(request);
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-body-read-done elapsed_ms=${elapsedOfficeDiagnosticMs(bodyReadStartedAt)} request_bytes=${body.length}`);
       } catch (error) {
         if (response.destroyed) return;
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-body-read-failed elapsed_ms=${elapsedOfficeDiagnosticMs(bodyReadStartedAt)} error_name=${error.name || 'Error'}`);
         sendJson(response, 413, { error: error.message });
         return;
       }
       if (body.length === 0) {
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-body-empty elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
         sendJson(response, 400, { error: 'Получен пустой PDF-пакет.' });
         return;
       }
 
       try {
+        diagnosticStage = 'zip-load';
+        const inputZipStartedAt = performance.now();
         const inputZip = await JSZip.loadAsync(body);
         const entries = Object.values(inputZip.files).filter((entry) => !entry.dir);
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=input-zip-load-done elapsed_ms=${elapsedOfficeDiagnosticMs(inputZipStartedAt)} file_count=${entries.length} zip_bytes=${body.length}`);
         if (entries.length < 1 || entries.length > MAX_PDF_BATCH_FILES) {
           throw Object.assign(new Error(`В одном PDF-пакете должно быть от 1 до ${MAX_PDF_BATCH_FILES} документов.`), { statusCode: 400 });
         }
@@ -993,6 +1186,8 @@ export function localOfficeApi() {
 
         const inputs = [];
         let extractedSize = 0;
+        diagnosticStage = 'zip-extract';
+        const extractStartedAt = performance.now();
         for (const { entry, id, extension } of parsedEntries) {
           const buffer = await entry.async('nodebuffer');
           extractedSize += buffer.length;
@@ -1001,20 +1196,30 @@ export function localOfficeApi() {
           }
           inputs.push({ id, filename: `${id}.${extension}`, buffer });
         }
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=input-zip-extract-done elapsed_ms=${elapsedOfficeDiagnosticMs(extractStartedAt)} file_count=${inputs.length} uncompressed_bytes=${extractedSize}`);
 
         let powerPoint = { available: false };
         if (engine === 'word' && inputs.some((input) => path.extname(input.filename).toLowerCase() !== '.docx')) {
+          diagnosticStage = 'secondary-engine-detection';
+          const secondaryDetectionStartedAt = performance.now();
           office = await findLibreOffice();
           if (!office.available && inputs.some((input) => PRESENTATION_EXTENSIONS.includes(path.extname(input.filename).toLowerCase().slice(1)))) {
             powerPoint = await findMicrosoftPowerPoint();
           }
+          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=secondary-engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(secondaryDetectionStartedAt)} libreoffice=${office.available} powerpoint=${powerPoint.available}`);
         }
+        diagnosticStage = 'conversion';
+        const conversionStartedAt = performance.now();
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=conversion-start file_count=${inputs.length} uncompressed_bytes=${extractedSize}`);
         const converted = await convertBatchBuffersToPdfsWithEngine(
           inputs,
           { engine, libreOffice: office || { available: false, executable: null }, powerPoint },
-          { signal: controller.signal },
+          { signal: controller.signal, diagnosticId },
         );
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=conversion-done elapsed_ms=${elapsedOfficeDiagnosticMs(conversionStartedAt)} success_count=${converted.filter((result) => result.pdf).length} failure_count=${converted.filter((result) => !result.pdf).length}`);
         if (controller.signal.aborted || response.destroyed) return;
+        diagnosticStage = 'output-zip';
+        const outputZipStartedAt = performance.now();
         const outputZip = new JSZip();
         const manifest = { files: {} };
         for (const result of converted) {
@@ -1027,6 +1232,7 @@ export function localOfficeApi() {
         }
         outputZip.file('manifest.json', JSON.stringify(manifest));
         const output = await outputZip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=output-zip-done elapsed_ms=${elapsedOfficeDiagnosticMs(outputZipStartedAt)} zip_bytes=${output.length}`);
         if (controller.signal.aborted || response.destroyed) return;
         const conversionEngines = new Set();
         if (engine === 'libreoffice') conversionEngines.add('LibreOffice');
@@ -1042,6 +1248,7 @@ export function localOfficeApi() {
             conversionEngines.add('Microsoft PowerPoint');
           }
         }
+        diagnosticStage = 'response-write';
         response.writeHead(200, {
           'content-type': 'application/zip',
           'content-length': output.length,
@@ -1050,28 +1257,40 @@ export function localOfficeApi() {
           'access-control-allow-origin': '*',
         });
         response.end(output);
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-done elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=200 response_bytes=${output.length}`);
       } catch (error) {
-        if (controller.signal.aborted || response.destroyed) return;
+        if (controller.signal.aborted || response.destroyed) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=client-disconnected failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
+          return;
+        }
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-failed failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=${error.statusCode || 422} error_name=${error.name || 'Error'}`);
         sendJson(response, error.statusCode || 422, { error: error.message || 'Не удалось создать PDF-пакет.' });
       }
       return;
     }
 
     if (url.pathname === '/api/convert-to-pdf' && request.method === 'POST') {
+      const diagnosticId = getOfficeDiagnosticId(request);
+      const requestStartedAt = performance.now();
       const engine = url.searchParams.get('engine') === 'word' ? 'word' : 'libreoffice';
       const filename = cleanFilename(url.searchParams.get('filename'));
       const extension = path.extname(filename).toLowerCase();
+      let diagnosticStage = 'engine-detection';
+      logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-start engine=${engine} format=${extension.slice(1) || 'unknown'}`);
+      const engineDetectionStartedAt = performance.now();
       let office = { available: false, executable: null };
       let powerPoint = { available: false };
       if (engine === 'word') {
         const supportedWordExtensions = new Set(['.docx', '.odt', ...PRESENTATION_EXTENSIONS.map((item) => `.${item}`)]);
         if (!supportedWordExtensions.has(extension)) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
           sendJson(response, 400, { error: 'Microsoft Office поддерживает PDF для DOCX, ODT, PPT, PPTX и ODP.' });
           return;
         }
         const word = await findMicrosoftWord();
         if (response.destroyed) return;
         if (!word.available) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
           sendJson(response, 503, { error: 'Microsoft Word не найден. Установите его на компьютере, где запущено приложение.' });
           return;
         }
@@ -1082,6 +1301,7 @@ export function localOfficeApi() {
             powerPoint = await findMicrosoftPowerPoint();
             if (response.destroyed) return;
             if (!powerPoint.available) {
+              logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
               sendJson(response, 503, { error: 'Для PDF презентаций при отсутствии LibreOffice нужен Microsoft PowerPoint.' });
               return;
             }
@@ -1089,16 +1309,19 @@ export function localOfficeApi() {
         }
       } else {
         if (!LIBREOFFICE_PDF_EXTENSIONS.includes(extension.slice(1))) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
           sendJson(response, 400, { error: 'Поддерживаются только DOCX, ODT, ODP, PPTX и PPT.' });
           return;
         }
         office = await findLibreOffice();
         if (response.destroyed) return;
         if (!office.available) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
           sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
           return;
         }
       }
+      logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
       const controller = new AbortController();
       const abortIfDisconnected = () => {
         if (!response.writableEnded && !controller.signal.aborted) {
@@ -1108,29 +1331,36 @@ export function localOfficeApi() {
       response.on('close', abortIfDisconnected);
       request.on('aborted', abortIfDisconnected);
       let body;
+      diagnosticStage = 'request-body-read';
+      const bodyReadStartedAt = performance.now();
       try {
         body = await readRequestBody(request);
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-body-read-done elapsed_ms=${elapsedOfficeDiagnosticMs(bodyReadStartedAt)} request_bytes=${body.length}`);
       } catch (error) {
         if (response.destroyed) return;
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-body-read-failed elapsed_ms=${elapsedOfficeDiagnosticMs(bodyReadStartedAt)} error_name=${error.name || 'Error'}`);
         sendJson(response, 413, { error: error.message });
         return;
       }
       if (body.length === 0) {
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-body-empty elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
         sendJson(response, 400, { error: 'Получен пустой файл.' });
         return;
       }
       try {
+        diagnosticStage = 'conversion';
+        const conversionStartedAt = performance.now();
         let pdf;
         let conversionEngine;
         if (engine === 'word' && extension === '.docx') {
-          pdf = await convertBufferToWordPdf(body, filename, { signal: controller.signal });
+          pdf = await convertBufferToWordPdf(body, filename, { signal: controller.signal, diagnosticId });
           conversionEngine = 'Microsoft Word';
         } else if (engine === 'word' && office.available) {
           pdf = await convertBufferToPdf(body, filename, office.executable, { signal: controller.signal });
           conversionEngine = 'LibreOffice';
         } else if (engine === 'word' && extension === '.odt') {
-          const docx = await convertBufferToDocxWithWord(body, filename, { signal: controller.signal });
-          pdf = await convertBufferToWordPdf(docx, 'converted.docx', { signal: controller.signal });
+          const docx = await convertBufferToDocxWithWord(body, filename, { signal: controller.signal, diagnosticId });
+          pdf = await convertBufferToWordPdf(docx, 'converted.docx', { signal: controller.signal, diagnosticId });
           conversionEngine = 'Microsoft Word';
         } else if (engine === 'word' && PRESENTATION_EXTENSIONS.includes(extension.slice(1))) {
           pdf = await convertBufferToPowerPointPdf(body, filename, { signal: controller.signal });
@@ -1139,7 +1369,12 @@ export function localOfficeApi() {
           pdf = await convertBufferToPdf(body, filename, office.executable, { signal: controller.signal });
           conversionEngine = 'LibreOffice';
         }
-        if (controller.signal.aborted || response.destroyed) return;
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=conversion-done elapsed_ms=${elapsedOfficeDiagnosticMs(conversionStartedAt)} conversion_engine=${conversionEngine} pdf_bytes=${pdf.length}`);
+        if (controller.signal.aborted || response.destroyed) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=client-disconnected failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
+          return;
+        }
+        diagnosticStage = 'response-write';
         response.writeHead(200, {
           'content-type': 'application/pdf',
           'content-length': pdf.length,
@@ -1148,8 +1383,13 @@ export function localOfficeApi() {
           'access-control-allow-origin': '*',
         });
         response.end(pdf);
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-done elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=200 response_bytes=${pdf.length}`);
       } catch (error) {
-        if (controller.signal.aborted || response.destroyed) return;
+        if (controller.signal.aborted || response.destroyed) {
+          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=client-disconnected failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
+          return;
+        }
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-failed failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)} status=422 error_name=${error.name || 'Error'}`);
         sendJson(response, 422, { error: error.message || 'Не удалось создать PDF.' });
       }
       return;
