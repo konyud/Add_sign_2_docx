@@ -70,14 +70,31 @@ function Write-OfficeDiagnostic([string]$Message) {
 }
 $word = $null
 $results = @{}
+$existingWordPids = @()
+$ownedWordPid = 0
+try { $existingWordPids = @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id }) } catch {}
 try {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class DocxSignWordNativeMethods
+{
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+}
+'@
   Write-OfficeDiagnostic 'engine=Word stage=launch-start'
   $word = New-Object -ComObject Word.Application
   $showWord = $env:DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE -eq '1'
   $word.Visible = $showWord
   $word.DisplayAlerts = if ($showWord) { -1 } else { 0 }
   try { $word.AutomationSecurity = 3 } catch {}
-  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds) visible=$showWord display_alerts=$($word.DisplayAlerts)"
+  $wordPidValue = [uint32]0
+  try {
+    [void][DocxSignWordNativeMethods]::GetWindowThreadProcessId([IntPtr]$word.Hwnd, [ref]$wordPidValue)
+    if ($wordPidValue -gt 0 -and $existingWordPids -notcontains [int]$wordPidValue) { $ownedWordPid = [int]$wordPidValue }
+  } catch {}
+  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds) visible=$showWord display_alerts=$($word.DisplayAlerts) word_pid=$wordPidValue owned_word_pid=$ownedWordPid"
   $enumerationClock = [System.Diagnostics.Stopwatch]::StartNew()
   Write-OfficeDiagnostic 'engine=Word stage=enumerate-start'
   $documents = @(Get-ChildItem -LiteralPath $InputDirectory -Filter '*.docx' -File | Sort-Object Name)
@@ -92,12 +109,12 @@ try {
       $document = $word.Documents.Open($inputFile.FullName, $false, $true, $false)
       Write-OfficeDiagnostic "engine=Word file=$fileId stage=open-done elapsed_ms=$($stageClock.ElapsedMilliseconds) total_ms=$($batchClock.ElapsedMilliseconds)"
       [void]$stageClock.Restart()
-      Write-OfficeDiagnostic "engine=Word file=$fileId stage=save-pdf-start total_ms=$($batchClock.ElapsedMilliseconds)"
-      [void]$document.SaveAs2($outputPath, 17)
+      Write-OfficeDiagnostic "engine=Word file=$fileId stage=export-pdf-start total_ms=$($batchClock.ElapsedMilliseconds)"
+      [void]$document.ExportAsFixedFormat($outputPath, 17)
       if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
         $pdfBytes = (Get-Item -LiteralPath $outputPath).Length
         $results[$fileId] = @{ ok = $true }
-        Write-OfficeDiagnostic "engine=Word file=$fileId stage=save-pdf-done elapsed_ms=$($stageClock.ElapsedMilliseconds) pdf_bytes=$pdfBytes total_ms=$($batchClock.ElapsedMilliseconds)"
+        Write-OfficeDiagnostic "engine=Word file=$fileId stage=export-pdf-done elapsed_ms=$($stageClock.ElapsedMilliseconds) pdf_bytes=$pdfBytes total_ms=$($batchClock.ElapsedMilliseconds)"
       } else {
         throw 'Microsoft Word did not create a PDF file.'
       }
@@ -241,6 +258,7 @@ function formatTimeoutDuration(timeoutMs) {
 function createOfficeDiagnosticReporter(engine, diagnosticId = createOfficeDiagnosticId()) {
   let buffered = '';
   let latest = '';
+  let ownedWordPid = 0;
   return {
     onStderr(chunk) {
       buffered += chunk.toString();
@@ -251,16 +269,35 @@ function createOfficeDiagnosticReporter(engine, diagnosticId = createOfficeDiagn
         const markerIndex = line.indexOf(marker);
         if (markerIndex < 0) continue;
         latest = line.slice(markerIndex + marker.length).trim();
+        const ownedWordPidMatch = latest.match(/\bowned_word_pid=(\d+)\b/);
+        if (ownedWordPidMatch) ownedWordPid = Number(ownedWordPidMatch[1]);
         if (latest) logOfficeDiagnostic(diagnosticId, `engine=${engine} ${latest}`);
       }
     },
     latest() {
       return latest;
     },
+    ownedWordPid() {
+      return ownedWordPid;
+    },
   };
 }
 
-function runProcess(command, args, timeoutMs = 10000, { signal, onStdout, onStderr } = {}) {
+function terminateOwnedWordProcess(pid, diagnosticId, operationLabel, reason) {
+  if (!isWindows || !Number.isSafeInteger(pid) || pid < 1) return;
+  const killer = spawn('taskkill.exe', ['/PID', String(pid), '/F'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  killer.on('error', (error) => {
+    logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=owned-word-terminate-failed pid=${pid} reason=${reason} error_name=${error.name || 'Error'}`);
+  });
+  killer.on('close', (code) => {
+    logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=owned-word-terminate-done pid=${pid} reason=${reason} exit_code=${code}`);
+  });
+}
+
+function runProcess(command, args, timeoutMs = 10000, { signal, onStdout, onStderr, onTerminate } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let settled = false;
@@ -282,17 +319,20 @@ function runProcess(command, args, timeoutMs = 10000, { signal, onStdout, onStde
         // It may have already exited.
       }
     };
-    const onAbort = () => {
+    const terminate = (error, reason) => {
       if (settled || terminationError) return;
-      terminationError = signal?.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error('Операция отменена.'), { name: 'AbortError' });
+      terminationError = error;
+      try { onTerminate?.({ error, reason }); } catch {}
       killChild();
     };
+    const onAbort = () => {
+      const error = signal?.reason instanceof Error
+        ? signal.reason
+        : Object.assign(new Error('Операция отменена.'), { name: 'AbortError' });
+      terminate(error, 'abort');
+    };
     const timer = setTimeout(() => {
-      if (settled || terminationError) return;
-      terminationError = new Error(`Превышено время ожидания приложения Office (${formatTimeoutDuration(timeoutMs)}).`);
-      killChild();
+      terminate(new Error(`Превышено время ожидания приложения Office (${formatTimeoutDuration(timeoutMs)}).`), 'timeout');
     }, timeoutMs);
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString();
@@ -658,12 +698,44 @@ async function convertWordPdfBatchOnce(inputs, {
     let manifest = { files: {} };
     let batchError = null;
     const processStartedAt = performance.now();
+    let outputWatchInFlight = false;
+    const outputWatchTimer = setInterval(() => {
+      if (outputWatchInFlight) return;
+      outputWatchInFlight = true;
+      void Promise.all(inputs.map(async (input) => {
+        try {
+          const outputStat = await stat(path.join(outputDirectory, `${input.id}.pdf`));
+          return `${input.id}:${outputStat.size}`;
+        } catch {
+          return `${input.id}:missing`;
+        }
+      })).then((files) => {
+        logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=output-watch elapsed_ms=${elapsedOfficeDiagnosticMs(processStartedAt)} files=${files.join(',')}`);
+      }).catch((error) => {
+        logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=output-watch-failed elapsed_ms=${elapsedOfficeDiagnosticMs(processStartedAt)} error_name=${error.name || 'Error'}`);
+      }).finally(() => {
+        outputWatchInFlight = false;
+      });
+    }, 3000);
+    outputWatchTimer.unref?.();
     logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-start timeout_ms=${timeoutMs}`);
     try {
       const { stdout } = await runProcess('powershell.exe', [
         '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptPath,
         '-InputDirectory', inputDirectory, '-OutputDirectory', outputDirectory,
-      ], timeoutMs, { signal, onStderr: diagnostics.onStderr });
+      ], timeoutMs, {
+        signal,
+        onStderr: diagnostics.onStderr,
+        onTerminate: ({ reason }) => {
+          const ownedWordPid = diagnostics.ownedWordPid();
+          if (ownedWordPid > 0) {
+            logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=owned-word-terminate-start pid=${ownedWordPid} reason=${reason}`);
+            terminateOwnedWordProcess(ownedWordPid, diagnosticId, operationLabel, reason);
+          } else {
+            logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=owned-word-terminate-skipped reason=no-owned-word-pid termination=${reason}`);
+          }
+        },
+      });
       logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-done elapsed_ms=${elapsedOfficeDiagnosticMs(processStartedAt)}`);
       const manifestStartedAt = performance.now();
       try {
@@ -678,6 +750,8 @@ async function convertWordPdfBatchOnce(inputs, {
       const lastStage = diagnostics.latest();
       batchError = new Error(lastStage ? `${error.message} Последний этап Word: ${lastStage}.` : error.message);
       logOfficeDiagnostic(diagnosticId, `${operationLabel} stage=process-failed elapsed_ms=${elapsedOfficeDiagnosticMs(processStartedAt)} timeout_ms=${timeoutMs} last_stage="${lastStage || 'unknown'}"`);
+    } finally {
+      clearInterval(outputWatchTimer);
     }
 
     const results = [];
