@@ -366,7 +366,7 @@ try {
   }
 }`;
 
-const powerPointPdfBatchScript = String.raw`param([string]$InputDirectory, [string]$OutputDirectory)
+export const powerPointPdfBatchScript = String.raw`param([string]$InputDirectory, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
@@ -374,7 +374,8 @@ $powerPoint = $null
 $results = @{}
 try {
   $powerPoint = New-Object -ComObject PowerPoint.Application
-  $powerPoint.Visible = 0
+  # PowerPoint can reject Application.Visible = False with "Hiding the application window is not allowed".
+  # Keep the app shell untouched; Open(..., WithWindow = 0) still avoids opening each slide deck in a window.
   $powerPoint.DisplayAlerts = 1
   try { $powerPoint.AutomationSecurity = 3 } catch {}
   $presentations = Get-ChildItem -LiteralPath $InputDirectory -File | Sort-Object Name
