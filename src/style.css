@@ -271,14 +271,9 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .small-empty-art { transform: scale(.78); margin-bottom: 0; }
 .compact-empty h1 { font-size: 17px; }
 
-.preview-loading { position: absolute; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; flex-direction: column; background: rgba(237, 241, 243, .86); backdrop-filter: blur(3px); }
-.loading-page { width: 105px; height: 132px; margin-bottom: 15px; padding: 25px 13px; display: flex; flex-direction: column; gap: 9px; position: relative; border: 1px solid #dbe4e5; border-radius: 5px; background: white; box-shadow: 0 10px 23px rgba(50,73,86,.09); animation: float .9s ease-in-out infinite alternate; }
-.loading-page span { height: 4px; border-radius: 3px; background: #e7edef; }
-.loading-page span:nth-child(2) { width: 82%; }.loading-page span:nth-child(3) { width: 91%; }.loading-page span:nth-child(4) { width: 61%; }
-.loading-page i { position: absolute; bottom: 25px; left: 15px; width: 52px; height: 18px; border-bottom: 2px solid #69a59e; border-radius: 50%; transform: rotate(-8deg); }
-@keyframes float { to { transform: translateY(-5px) rotate(-1deg); } }
-.preview-loading strong { color: #526a79; font-size: 11px; font-weight: 650; }
-.preview-loading small { margin-top: 5px; color: #8d9aa1; font-size: 9px; }
+.preview-loading { position: absolute; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; background: #edf1f3; }
+.preview-loading strong { color: #526a79; font-size: 12px; font-weight: 650; }
+.docx-preview-mount.preview-measurement { position: fixed !important; left: -100000px !important; top: 0 !important; width: max-content !important; min-width: 0 !important; height: max-content !important; visibility: hidden !important; pointer-events: none !important; z-index: -1 !important; }
 .preview-error { display: flex; align-items: center; flex-direction: column; justify-content: center; max-width: 390px; padding: 24px; text-align: center; }
 .error-icon { display: grid; place-items: center; width: 33px; height: 33px; margin-bottom: 9px; border-radius: 50%; background: #fff1ef; color: #bf716b; font-size: 17px; font-weight: 700; }
 .preview-error strong { color: #536a79; font-size: 12px; }
@@ -299,10 +294,10 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .pdf-cell-selection-page, .pdf-cell-selection-page * { color: transparent !important; background: transparent !important; border-color: transparent !important; box-shadow: none !important; text-shadow: none !important; pointer-events: none; }
 .pdf-cell-selection-page { margin: 0 !important; outline: 0 !important; }
 .pdf-cell-selection-page img, .pdf-cell-selection-page svg, .pdf-cell-selection-page canvas { visibility: hidden !important; }
-.pdf-cell-selection-overlay .cell-anchor-target { outline: 1px dashed rgba(43, 142, 131, .68) !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
+.pdf-cell-selection-overlay .cell-anchor-target { pointer-events: none; }
+.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target, .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { outline: 1px dashed rgba(43, 142, 131, .68) !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
 .pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { outline-color: rgba(43, 142, 131, .95) !important; background-color: rgba(77, 167, 155, .12) !important; }
 .pdf-cell-selection-overlay .cell-anchor-target.cell-anchor-selected { outline: 2px solid #318d83 !important; outline-offset: -2px; background-color: rgba(77, 167, 155, .13) !important; }
-.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { cursor: cell !important; }
 .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover, .pdf-cell-selection-overlay .condition-cell-selected { outline-color: rgba(198, 143, 75, .9) !important; background-color: rgba(230, 177, 103, .12) !important; }
 .pdf-preview-mount { width: max-content; height: max-content; max-width: 100%; display: flex; justify-content: center; }
 .pdf-paper { position: relative; display: block; background: #fff; box-shadow: 0 9px 26px rgba(31, 50, 64, .14), 0 1px 3px rgba(31,50,64,.1); overflow: visible; }
@@ -348,8 +343,6 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .condition-cell-mode .cell-anchor-target { cursor: cell !important; }
 .condition-cell-mode .cell-anchor-target:hover { outline: 1px dashed rgba(198, 143, 75, .78) !important; background-color: rgba(230, 177, 103, .12) !important; }
 .clear-table-anchor-button { padding: 0 7px; color: #89959a; }
-.restore-pdf-preview-button { min-height: 27px; padding: 0 8px; border: 1px solid #e0e6e9; border-radius: 7px; background: #fff; color: #71838d; cursor: pointer; font-size: 8px; white-space: nowrap; }
-.restore-pdf-preview-button:hover { border-color: #c3d3d9; color: #526d7a; }
 .table-anchor-status { max-width: 125px; overflow: hidden; color: #69847e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .table-anchor-status[data-error="true"] { color: #ad6661; }
 .placement-selected-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #4a968d; }

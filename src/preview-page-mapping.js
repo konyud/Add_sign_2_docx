@@ -30,3 +30,30 @@ export function resolveStructuralPageForPageIndex(pageIndex, pageSizes = []) {
     overflowPageOffset: pageCountForStructuralSection(pageSizes[sourcePageIndex]) + remaining,
   };
 }
+
+/**
+ * Return the primary structural page match, followed by earlier sections whose
+ * content may actually overflow onto this PDF page when structural pagination
+ * underestimates Word's layout. The renderer can discard candidates with no
+ * visible cell targets after it applies the page crop.
+ */
+export function resolveStructuralPageCandidatesForPageIndex(pageIndex, pageSizes = []) {
+  const primary = resolveStructuralPageForPageIndex(pageIndex, pageSizes);
+  if (!primary) return [];
+
+  const targetIndex = Math.max(0, Math.floor(Number(pageIndex) || 0));
+  const alternatives = [];
+  let sectionStartPageIndex = 0;
+
+  for (let sourcePageIndex = 0; sourcePageIndex < pageSizes.length; sourcePageIndex += 1) {
+    if (sourcePageIndex < primary.sourcePageIndex) {
+      const overflowPageOffset = targetIndex - sectionStartPageIndex;
+      if (overflowPageOffset >= 0) {
+        alternatives.push({ sourcePageIndex, overflowPageOffset });
+      }
+    }
+    sectionStartPageIndex += pageCountForStructuralSection(pageSizes[sourcePageIndex]);
+  }
+
+  return [primary, ...alternatives.reverse()];
+}

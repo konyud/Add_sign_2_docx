@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   pageCountForStructuralSection,
+  resolveStructuralPageCandidatesForPageIndex,
   resolveStructuralPageForPageIndex,
 } from '../src/preview-page-mapping.js';
 
@@ -26,6 +27,25 @@ test('maps each following physical page to the correct structural section and ov
 test('maps PDF pages beyond the measured structural content to the last page overflow', () => {
   const pages = [{ height: 1000, contentHeight: 1000 }];
   assert.deepEqual(resolveStructuralPageForPageIndex(3, pages), { sourcePageIndex: 0, overflowPageOffset: 3 });
+});
+
+test('offers earlier-section overflow candidates when structural pagination undercounts a PDF page', () => {
+  const pages = [
+    { height: 1000, contentHeight: 1000 },
+    { height: 1000, contentHeight: 1000 },
+  ];
+  assert.deepEqual(resolveStructuralPageCandidatesForPageIndex(1, pages), [
+    { sourcePageIndex: 1, overflowPageOffset: 0 },
+    { sourcePageIndex: 0, overflowPageOffset: 1 },
+  ]);
+  assert.deepEqual(resolveStructuralPageCandidatesForPageIndex(3, pages), [
+    { sourcePageIndex: 1, overflowPageOffset: 2 },
+    { sourcePageIndex: 0, overflowPageOffset: 3 },
+  ]);
+});
+
+test('returns no structural-page candidates when there is no measured structure', () => {
+  assert.deepEqual(resolveStructuralPageCandidatesForPageIndex(2, []), []);
 });
 
 test('handles missing page data without inventing a structural page', () => {
