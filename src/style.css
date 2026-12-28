@@ -295,6 +295,15 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .docx-preview-mount.cell-anchor-mode .cell-anchor-target { outline: 1px dashed rgba(43, 142, 131, .68) !important; outline-offset: -2px; cursor: cell !important; }
 .docx-preview-mount.cell-anchor-mode .cell-anchor-target:hover { background-color: rgba(77, 167, 155, .12) !important; }
 .docx-preview-mount .cell-anchor-target.cell-anchor-selected { outline: 2px solid #318d83 !important; outline-offset: -2px; background-color: rgba(77, 167, 155, .13) !important; }
+.pdf-cell-selection-overlay { position: absolute; z-index: 14; inset: 0; overflow: hidden; pointer-events: none; }
+.pdf-cell-selection-page, .pdf-cell-selection-page * { color: transparent !important; background: transparent !important; border-color: transparent !important; box-shadow: none !important; text-shadow: none !important; pointer-events: none; }
+.pdf-cell-selection-page { margin: 0 !important; outline: 0 !important; }
+.pdf-cell-selection-page img, .pdf-cell-selection-page svg, .pdf-cell-selection-page canvas { visibility: hidden !important; }
+.pdf-cell-selection-overlay .cell-anchor-target { outline: 1px dashed rgba(43, 142, 131, .68) !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
+.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { outline-color: rgba(43, 142, 131, .95) !important; background-color: rgba(77, 167, 155, .12) !important; }
+.pdf-cell-selection-overlay .cell-anchor-target.cell-anchor-selected { outline: 2px solid #318d83 !important; outline-offset: -2px; background-color: rgba(77, 167, 155, .13) !important; }
+.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { cursor: cell !important; }
+.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover, .pdf-cell-selection-overlay .condition-cell-selected { outline-color: rgba(198, 143, 75, .9) !important; background-color: rgba(230, 177, 103, .12) !important; }
 .pdf-preview-mount { width: max-content; height: max-content; max-width: 100%; display: flex; justify-content: center; }
 .pdf-paper { position: relative; display: block; background: #fff; box-shadow: 0 9px 26px rgba(31, 50, 64, .14), 0 1px 3px rgba(31,50,64,.1); overflow: visible; }
 .pdf-paper canvas { display: block; }

@@ -442,6 +442,7 @@ test('adds a floating page-relative image and the package relationships', async 
   assert.equal(imageRelations.length, 1);
   assert.equal(imageRelations[0].getAttribute('Target'), 'media/signflow-image-1.png');
   assert.ok(zip.file('word/media/signflow-image-1.png'));
+  assert.deepEqual(await zip.file('word/media/signflow-image-1.png').async('uint8array'), asset.bytes);
 
   const contentTypes = new DOMParser().parseFromString(await zip.file('[Content_Types].xml').async('string'), 'application/xml');
   const pngDefault = Array.from(contentTypes.getElementsByTagNameNS(CT_NS, 'Default')).find((node) => node.getAttribute('Extension') === 'png');

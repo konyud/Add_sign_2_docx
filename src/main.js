@@ -20,6 +20,7 @@ import {
   OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES,
 } from './pdf-batch.js';
 import { collectFailedSourceFiles } from './recovery.js';
+import { resolveStructuralPageForPageIndex } from './preview-page-mapping.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -43,20 +44,24 @@ const state = {
   sampleFile: null,
   wordAnalysis: null,
   docxPages: [],
+  docxPageSizes: [],
   pdfDocument: null,
   pdfPaper: null,
+  pdfPreviewDiagnosticId: null,
+  pdfCellSelectionOverlay: null,
   previewMode: null,
   previewPageCount: 1,
   pageIndex: 0,
   zoom: 0.85,
   capabilities: {
+    apiAvailable: false,
     pdfExport: false,
     presentationPdf: false,
     docxConversion: false,
     docxEngines: { libreoffice: false, word: false },
     pdfEngines: { libreoffice: false, word: false, powerpoint: false },
+    engineChoices: { libreoffice: false, office: false },
     markOfWebUnblock: false,
-    engine: null,
     hint: null,
   },
   markOfWebChecking: false,
@@ -65,7 +70,7 @@ const state = {
   conditionValuesScanRunning: false,
   conditionValuesScanStatus: '',
   conditionValuesScanError: false,
-  pdfEngine: 'libreoffice',
+  pdfEngine: null,
   capabilitiesLoading: false,
   processing: false,
   pauseRequested: false,
@@ -98,6 +103,20 @@ const state = {
 const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const PREVIEW_PDF_TIMEOUT_MS = 90_000;
+const pdfPreviewDiagnosticsEnabled = import.meta.env.VITE_PDF_PREVIEW_DIAGNOSTICS === '1';
+const PDF_IMAGE_OPERATOR_NAMES = [
+  'paintImageMaskXObject',
+  'paintImageMaskXObjectGroup',
+  'paintImageXObject',
+  'paintInlineImageXObject',
+  'paintInlineImageXObjectGroup',
+  'paintImageXObjectRepeat',
+  'paintImageMaskXObjectRepeat',
+];
+const pdfImageOperatorIds = new Map(PDF_IMAGE_OPERATOR_NAMES
+  .map((name) => [pdfjsLib.OPS[name], name])
+  .filter(([operator]) => Number.isInteger(operator)));
+const pdfImageOperatorSummaryCache = new WeakMap();
 let officeDiagnosticSequence = 0;
 
 function createOfficeDiagnosticId(scope) {
@@ -112,6 +131,29 @@ function logOfficeDiagnostic(diagnosticId, message) {
 
 function elapsedOfficeDiagnosticMs(startedAt) {
   return Math.max(0, Math.round(performance.now() - startedAt));
+}
+
+async function logPdfImageOperatorSummary(page, pageNumber, diagnosticId) {
+  const startedAt = performance.now();
+  let summaryPromise = pdfImageOperatorSummaryCache.get(page);
+  if (!summaryPromise) {
+    summaryPromise = page.getOperatorList().then(({ fnArray = [] }) => {
+      const counts = Object.fromEntries(PDF_IMAGE_OPERATOR_NAMES.map((name) => [name, 0]));
+      for (const operator of fnArray) {
+        const name = pdfImageOperatorIds.get(operator);
+        if (name) counts[name] += 1;
+      }
+      return counts;
+    });
+    pdfImageOperatorSummaryCache.set(page, summaryPromise);
+  }
+  const counts = await summaryPromise;
+  const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const detail = PDF_IMAGE_OPERATOR_NAMES
+    .filter((name) => counts[name] > 0)
+    .map((name) => `${name}:${counts[name]}`)
+    .join(',') || 'none';
+  logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-image-operators elapsed_ms=${elapsedOfficeDiagnosticMs(startedAt)} page=${pageNumber} image_ops=${total} operators=${detail}`);
 }
 
 const elements = {
@@ -263,8 +305,23 @@ function isLocalAppOrigin() {
   return ['localhost', '127.0.0.1', '::1'].includes(hostname) || hostname.endsWith('.localhost');
 }
 
-function pdfEngineLabel(engine = state.pdfEngine) {
-  return engine === 'word' ? 'Microsoft Word' : 'LibreOffice';
+function pdfEngineLabel(engine = state.pdfEngine, fileKind = 'word') {
+  if (engine === 'word') return fileKind === 'powerpoint' ? 'Microsoft PowerPoint' : 'Microsoft Word';
+  if (engine === 'libreoffice') return 'LibreOffice';
+  return 'движок не выбран';
+}
+
+function pdfEngineChoiceLabel(engine = state.pdfEngine) {
+  if (engine === 'word') return 'Microsoft Office';
+  if (engine === 'libreoffice') return 'LibreOffice';
+  return 'не выбран';
+}
+
+function requireSelectedConversionEngine(engine = state.pdfEngine) {
+  if (engine !== 'libreoffice' && engine !== 'word') {
+    throw new Error('Перед конвертацией явно выберите LibreOffice или Microsoft Office.');
+  }
+  return engine;
 }
 
 function isPdfEngineAvailable(engine) {
@@ -272,22 +329,30 @@ function isPdfEngineAvailable(engine) {
     ?? (engine === 'libreoffice' && state.capabilities.pdfExport));
 }
 
+function isPdfEngineChoiceAvailable(engine = state.pdfEngine) {
+  return engine === 'libreoffice'
+    ? Boolean(state.capabilities.engineChoices?.libreoffice ?? isPdfEngineAvailable('libreoffice'))
+    : engine === 'word'
+      ? Boolean(state.capabilities.engineChoices?.office ?? (isPdfEngineAvailable('word') || isPdfEngineAvailable('powerpoint')))
+      : false;
+}
+
 function hasWordPdfEngine() {
-  return isPdfEngineAvailable(state.pdfEngine);
+  if (state.pdfEngine === 'word') return isPdfEngineAvailable('word');
+  if (state.pdfEngine === 'libreoffice') return isPdfEngineAvailable('libreoffice');
+  return false;
 }
 
 function canCreatePresentationPdf() {
-  if (typeof state.capabilities.presentationPdf === 'boolean') return state.capabilities.presentationPdf;
-  const powerPointAvailable = isPdfEngineAvailable('powerpoint');
-  return isPdfEngineAvailable('libreoffice') || (state.pdfEngine === 'word' && powerPointAvailable);
+  if (state.pdfEngine === 'word') return isPdfEngineAvailable('powerpoint');
+  if (state.pdfEngine === 'libreoffice') return isPdfEngineAvailable('libreoffice');
+  return false;
 }
 
-function docxConversionEngineLabel() {
-  const engines = state.capabilities.docxEngines || {};
-  if (engines.libreoffice) {
-    return engines.word ? 'LibreOffice (или Microsoft Word, если LibreOffice отсутствует)' : 'LibreOffice';
-  }
-  return engines.word ? 'Microsoft Word' : null;
+function docxConversionEngineLabel(engine = state.pdfEngine) {
+  if (engine !== 'word' && engine !== 'libreoffice') return null;
+  if (!state.capabilities.docxEngines?.[engine]) return null;
+  return engine === 'word' ? 'Microsoft Word' : 'LibreOffice';
 }
 
 function updatePrivacyNotice() {
@@ -300,15 +365,15 @@ function updatePrivacyNotice() {
       ? 'Приложение запущено на localhost. DOCX обрабатываются в браузере, DOC/ODT локально преобразуются в DOCX; PDF-предпросмотр и экспорт используют API этого компьютера.'
       : 'DOCX обрабатываются и показываются в браузере. DOC и ODT не отправляются на удалённый сервер и требуют локального запуска. Остальные документы передаются серверу только при явно включённом PDF-экспорте.';
   const processingNote = desktopApp
-    ? 'В настольном приложении документы обрабатываются локально. DOC и ODT преобразуются в DOCX через LibreOffice или Microsoft Word; PDF-презентации используют LibreOffice либо PowerPoint при выборе Word.'
+    ? 'В настольном приложении документы обрабатываются локально. Выбранный движок применяется ко всем конвертациям: LibreOffice обрабатывает документы и презентации; Microsoft Office использует Word для документов и PowerPoint для презентаций. Междвижкового переключения нет.'
     : local
-      ? 'При запуске через Start.bat DOCX обрабатываются в браузере; DOC и ODT преобразуются локально через LibreOffice или Microsoft Word. PDF-презентации используют LibreOffice либо PowerPoint при выборе Word.'
-      : 'В удалённом превью DOCX остаются в браузере, а DOC и ODT требуют локального запуска через Start.bat. Для резервного размещения изображений включите экспорт Word; остальные документы передаются удалённому серверу только при явно включённом PDF-экспорте.';
+      ? 'При запуске через Start.bat исходники DOC/ODT преобразуются выбранным движком; PDF для документов и презентаций также создаются только выбранным движком: LibreOffice для всех типов или Word/PowerPoint в режиме Microsoft Office. Междвижкового переключения нет.'
+      : 'В удалённом превью DOCX остаются в браузере, а DOC/ODT требуют локального запуска через Start.bat. PDF-экспорт по явному включению использует только выбранный движок; при удалённом хостинге файлы передаются серверу приложения.';
   const saveNote = desktopApp
     ? 'ZIP сохраняется в системную папку «Загрузки»; для прямой записи выберите папку в приложении.'
     : 'В браузере ZIP скачивается согласно настройкам загрузки; прямая запись в папку доступна в актуальном Chrome/Edge по HTTPS или localhost.';
   const pdfTimeoutNote = `Пакетный запуск PDF ограничен ${OFFICE_CONVERSION_TIMEOUT_MINUTES} минутами; файлы без результата повторяются отдельно до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} минут на файл.`;
-  elements.helpDialogNote.textContent = `${saveNote} ${processingNote} ${pdfTimeoutNote} Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до ${MAX_PDF_BATCH_FILES} файлов за пакет; PDF документов Word использует выбранный движок, а PDF презентаций — LibreOffice или PowerPoint, если выбран Microsoft Word и LibreOffice недоступен.`;
+  elements.helpDialogNote.textContent = `${saveNote} ${processingNote} ${pdfTimeoutNote} Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до ${MAX_PDF_BATCH_FILES} файлов за пакет. Если выбранный движок или необходимый компонент отсутствует, соответствующий файл не будет обработан — запасной движок не запускается.`;
 }
 
 function supportsDirectFolderSave() {
@@ -372,9 +437,9 @@ function updateDirectSaveOption() {
       ? 'Результат будет собран в ZIP-архив и сохранён в системную папку «Загрузки».'
       : 'Результат будет собран в ZIP-архив и скачан браузером.';
   const legacyDocNote = state.wordFiles.some((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)))
-    ? state.capabilities.docxConversion
+    ? docxConversionEngineLabel()
       ? `Файлы DOC/ODT преобразуются в DOCX через ${docxConversionEngineLabel()}.`
-      : 'Для DOC/ODT → DOCX установите LibreOffice или Microsoft Word.'
+      : `Файлы DOC/ODT требуют установленный компонент выбранного движка «${pdfEngineChoiceLabel()}»; автоматического перехода нет.`
     : '';
   elements.outputNote.textContent = `${destination} ${wordOutput} ${legacyDocNote} Табличный CSV-журнал будет добавлен к результатам.`;
 }
@@ -422,7 +487,7 @@ function renderFolderSummary() {
   elements.folderName.title = state.rootName || '';
   if (count) {
     const officeConversionNote = state.wordFiles.some((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)))
-      ? ` · DOC/ODT → DOCX: ${docxConversionEngineLabel() || 'нужен LibreOffice или Microsoft Word'}`
+      ? ` · DOC/ODT → DOCX: ${docxConversionEngineLabel() || `нужен выбранный движок «${pdfEngineChoiceLabel()}»`}`
       : '';
     elements.folderHint.textContent = `${count} поддерживаемых файлов · все подпапки${officeConversionNote}`;
   } else if (state.folderSelected) {
@@ -501,65 +566,92 @@ function updatePdfOptions() {
   const libreOfficeAvailable = isPdfEngineAvailable('libreoffice');
   const wordAvailable = isPdfEngineAvailable('word');
   const powerPointAvailable = isPdfEngineAvailable('powerpoint');
-  const selectedAvailable = isPdfEngineAvailable(state.pdfEngine);
+  const officeAvailable = wordAvailable || powerPointAvailable;
+  const selectedWordPdfAvailable = hasWordPdfEngine();
+  const selectedDocxConverterAvailable = Boolean(docxConversionEngineLabel());
   const presentationPdfAvailable = canCreatePresentationPdf();
-  const presentationEngine = libreOfficeAvailable
-    ? 'LibreOffice'
-    : wordAvailable && powerPointAvailable ? 'Microsoft PowerPoint' : null;
+  const presentationEngine = state.pdfEngine === 'word'
+    ? 'Microsoft PowerPoint'
+    : state.pdfEngine === 'libreoffice' ? 'LibreOffice' : null;
   const local = isLocalAppOrigin();
   const libreOfficeChoice = elements.pdfEngineSelect.querySelector('option[value="libreoffice"]');
   const wordChoice = elements.pdfEngineSelect.querySelector('option[value="word"]');
   libreOfficeChoice.disabled = !libreOfficeAvailable;
   libreOfficeChoice.textContent = libreOfficeAvailable ? 'LibreOffice' : 'LibreOffice — не найден';
-  wordChoice.disabled = !wordAvailable;
-  wordChoice.textContent = wordAvailable ? 'Microsoft Word' : 'Microsoft Word — не найден';
-  elements.pdfEngineSelect.value = state.pdfEngine;
+  wordChoice.disabled = !officeAvailable;
+  wordChoice.textContent = !officeAvailable
+    ? 'Microsoft Office — не найден'
+    : wordAvailable && powerPointAvailable ? 'Microsoft Office' : 'Microsoft Office — частично доступен';
+  elements.pdfEngineSelect.value = state.pdfEngine || '';
   elements.pdfEngineSelect.disabled = state.processing || state.copyingFailedFiles || state.capabilitiesLoading
-    || Number(libreOfficeAvailable) + Number(wordAvailable) < 2;
-  elements.wordPdfOption.disabled = !selectedAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
+    || (!libreOfficeAvailable && !officeAvailable);
+  elements.wordPdfOption.disabled = !selectedWordPdfAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
   elements.powerPointPdfOption.disabled = !presentationPdfAvailable || state.processing || state.copyingFailedFiles || state.capabilitiesLoading;
   elements.keepDocxOption.disabled = state.processing || state.copyingFailedFiles;
   elements.cellFallbackOption.disabled = state.processing || state.copyingFailedFiles;
-  elements.libreOfficeNotice.hidden = !state.capabilitiesLoading && selectedAvailable && libreOfficeAvailable;
 
-  const docxEngineLabel = state.capabilities.docxEngines?.libreoffice
-    ? state.capabilities.docxEngines?.word ? 'LibreOffice (или Microsoft Word, если LibreOffice отсутствует)' : 'LibreOffice'
-    : state.capabilities.docxEngines?.word ? 'Microsoft Word' : 'не найден';
-  elements.pdfEngineNote.textContent = state.capabilitiesLoading
-    ? 'Проверяем Word, PowerPoint и LibreOffice на компьютере, где запущен сервер.'
-    : libreOfficeAvailable
-      ? wordAvailable
-        ? `PDF документов Word использует выбранный движок; PDF презентаций — LibreOffice. DOC/ODT → DOCX: ${docxEngineLabel}.`
-        : `LibreOffice создаёт PDF презентаций и преобразует DOC/ODT → DOCX; Microsoft Word можно выбрать для PDF документов после установки.`
-      : wordAvailable
-        ? powerPointAvailable
-          ? 'Microsoft Word создаёт PDF документов и преобразует DOC/ODT → DOCX; Microsoft PowerPoint создаёт PDF презентаций.'
-          : 'Microsoft Word создаёт PDF документов и преобразует DOC/ODT → DOCX. Для PDF презентаций установите PowerPoint или LibreOffice.'
-        : powerPointAvailable
-          ? 'Microsoft PowerPoint обнаружен, но для PDF-маршрутизации через него нужен Microsoft Word; установите Word или LibreOffice.'
-          : 'На компьютере, где запущено приложение, не найдены Microsoft Word и LibreOffice.';
-  elements.wordPdfNote.textContent = selectedAvailable
+  let engineNotice = '';
+  if (state.capabilitiesLoading) {
+    engineNotice = 'Проверяем наличие LibreOffice, Microsoft Word и Microsoft PowerPoint на компьютере, где запущено приложение…';
+  } else if (!state.capabilities.apiAvailable) {
+    engineNotice = state.capabilities.hint || 'Не удалось проверить локальный API конвертации.';
+  } else if (!state.pdfEngine && (libreOfficeAvailable || officeAvailable)) {
+    engineNotice = 'Выберите движок вручную. Автоматический выбор и переход на другой пакет программ не выполняются.';
+  } else if (!state.pdfEngine && !libreOfficeAvailable && !officeAvailable) {
+    engineNotice = state.capabilities.hint || 'Не найдены LibreOffice, Microsoft Word и Microsoft PowerPoint.';
+  } else if (state.pdfEngine === 'libreoffice' && !libreOfficeAvailable) {
+    engineNotice = 'Выбран LibreOffice, но он не найден. Автоматического перехода на Microsoft Office нет: установите LibreOffice или вручную выберите Office.';
+  } else if (state.pdfEngine === 'word' && !wordAvailable) {
+    engineNotice = 'Выбран Microsoft Office, но Microsoft Word не найден. DOC/ODT-конвертация и PDF документов недоступны; LibreOffice не будет использоваться.';
+    if (!powerPointAvailable) engineNotice += ' Microsoft PowerPoint также не найден.';
+  } else if (state.pdfEngine === 'word' && !powerPointAvailable) {
+    engineNotice = 'Выбран Microsoft Office. Word доступен, но для PDF презентаций нужен Microsoft PowerPoint; LibreOffice не будет использоваться.';
+  } else if (!local) {
+    engineNotice = 'Открыто удалённое превью: выбранный движок проверяется на сервере приложения. Для локальной обработки запустите Start.bat.';
+  }
+  elements.libreOfficeNotice.hidden = !engineNotice;
+  elements.libreOfficeNoticeText.textContent = engineNotice;
+
+  const selectedEngineName = pdfEngineChoiceLabel();
+  const selectedDocxEngineName = docxConversionEngineLabel();
+  elements.wordPdfNote.textContent = selectedWordPdfAvailable
     ? `${pdfEngineLabel()}; до ${MAX_PDF_BATCH_FILES} файлов за пакет`
-    : `${pdfEngineLabel()} недоступен`;
-  elements.cellFallbackNote.textContent = !selectedAvailable
-    ? 'По координатам страницы; для PDF нужен доступный выбранный движок'
-    : local
-      ? `Все изображения — по координатам страницы; PDF для такого файла создаётся через ${pdfEngineLabel()}`
-      : 'Все изображения — по координатам страницы; PDF — только при включённом экспорте Word';
+    : state.pdfEngine
+      ? `${pdfEngineLabel()} не найден — PDF документов недоступен`
+      : 'Выберите движок для PDF документов';
+  elements.cellFallbackNote.textContent = selectedWordPdfAvailable
+    ? local
+      ? `Все изображения — по координатам страницы; PDF создаётся через ${pdfEngineLabel()}`
+      : 'Все изображения — по координатам страницы; PDF создаётся только при явно включённом экспорте через выбранный движок'
+    : state.pdfEngine
+      ? `Все изображения — по координатам страницы; PDF через выбранный движок «${selectedEngineName}» недоступен`
+      : 'Все изображения — по координатам страницы; для PDF сначала выберите движок';
   elements.powerPointPdfNote.textContent = presentationPdfAvailable
     ? `PDF через ${presentationEngine}; до ${MAX_PDF_BATCH_FILES} файлов за пакет, лимит ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.`
-    : 'Нужен LibreOffice либо Microsoft PowerPoint при выбранном движке Microsoft Word';
-  elements.wordPdfOption.title = selectedAvailable
-    ? `Создать PDF-копию обработанного документа Word через ${pdfEngineLabel()}`
-    : `Выбранный движок «${pdfEngineLabel()}» не найден`;
+    : state.pdfEngine === 'word'
+      ? 'Для PDF презентаций в режиме Microsoft Office нужен PowerPoint; LibreOffice не используется'
+      : state.pdfEngine === 'libreoffice'
+        ? 'Для PDF презентаций в режиме LibreOffice нужен установленный LibreOffice'
+        : 'Выберите движок для PDF презентаций';
+  elements.wordPdfOption.title = selectedWordPdfAvailable
+    ? `Создать PDF-копию обработанного документа через ${pdfEngineLabel()}`
+    : state.pdfEngine
+      ? `Выбранный движок «${selectedEngineName}» недоступен для PDF документов`
+      : 'Перед PDF-конвертацией выберите LibreOffice или Microsoft Office';
   elements.powerPointPdfOption.title = presentationPdfAvailable
     ? `Создать PDF через ${presentationEngine}. Лимит пакета — ${OFFICE_CONVERSION_TIMEOUT_MINUTES} мин.; недостающие файлы после тайм-аута повторяются по одному до ${OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES} мин.`
-    : 'Установите LibreOffice или выберите Microsoft Word при установленном PowerPoint';
-  elements.libreOfficeNoticeText.textContent = state.capabilitiesLoading
-    ? 'Проверяем Microsoft Word, PowerPoint и LibreOffice на компьютере, где запущено приложение…'
-    : !local
-      ? 'Открыто удалённое превью: движки проверяются на сервере приложения. Для локальных Word/PowerPoint/LibreOffice запустите Start.bat.'
-      : state.capabilities.hint || 'Движки не обнаружены. Установите LibreOffice либо Microsoft Word; для PDF презентаций через Office также нужен PowerPoint.';
+    : state.pdfEngine === 'word'
+      ? 'Установите Microsoft PowerPoint или выберите другой движок вручную; автоматического переключения нет'
+      : state.pdfEngine === 'libreoffice'
+        ? 'Установите LibreOffice или выберите Microsoft Office вручную; автоматического переключения нет'
+        : 'Перед PDF-конвертацией выберите LibreOffice или Microsoft Office';
+  if (selectedDocxConverterAvailable && state.wordFiles.some((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)))) {
+    elements.pdfEngineSelect.title = `DOC/ODT → DOCX: ${selectedDocxEngineName}`;
+  } else {
+    elements.pdfEngineSelect.title = state.pdfEngine
+      ? `Выбранный движок для конвертации DOC/ODT: ${selectedEngineName}`
+      : 'Перед преобразованием DOC/ODT в DOCX выберите LibreOffice или Microsoft Office';
+  }
   elements.refreshPdfButton.disabled = state.capabilitiesLoading || state.processing || state.copyingFailedFiles;
   elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
   updateDirectSaveOption();
@@ -568,9 +660,8 @@ function updatePdfOptions() {
 
 async function loadCapabilities({ refresh = false } = {}) {
   if (state.capabilitiesLoading) return;
-  const previousPdfEngine = state.pdfEngine;
   const previousPdfSupport = hasWordPdfEngine();
-  const previousDocxConversion = state.capabilities.docxConversion;
+  const previousDocxConversion = Boolean(state.capabilities.docxEngines?.[state.pdfEngine]);
   state.capabilitiesLoading = true;
   updatePdfOptions();
   try {
@@ -587,51 +678,53 @@ async function loadCapabilities({ refresh = false } = {}) {
       libreoffice: Boolean(result.docxEngines?.libreoffice ?? (result.docxConversion && pdfEngines.libreoffice)),
       word: Boolean(result.docxEngines?.word ?? (result.docxConversion && pdfEngines.word)),
     };
+    const engineChoices = {
+      libreoffice: Boolean(result.engineChoices?.libreoffice ?? pdfEngines.libreoffice),
+      office: Boolean(result.engineChoices?.office ?? (pdfEngines.word || pdfEngines.powerpoint)),
+    };
     state.capabilities = {
+      apiAvailable: true,
       pdfExport: pdfEngines.libreoffice,
-      presentationPdf: Boolean(result.presentationPdf ?? (pdfEngines.libreoffice || (pdfEngines.word && pdfEngines.powerpoint))),
+      presentationPdf: Boolean(result.presentationPdf ?? (pdfEngines.libreoffice || pdfEngines.powerpoint)),
       docxConversion: Boolean(result.docxConversion),
       docxEngines,
       pdfEngines,
+      engineChoices,
       markOfWebUnblock: Boolean(result.markOfWebUnblock),
-      engine: result.engine || null,
       hint: result.hint || null,
     };
-    if (!pdfEngines[state.pdfEngine]) {
-      state.pdfEngine = pdfEngines.libreoffice ? 'libreoffice' : pdfEngines.word ? 'word' : 'libreoffice';
-    }
   } catch (error) {
     state.capabilities = {
+      apiAvailable: false,
       pdfExport: false,
       presentationPdf: false,
       docxConversion: false,
       docxEngines: { libreoffice: false, word: false },
       pdfEngines: { libreoffice: false, word: false, powerpoint: false },
+      engineChoices: { libreoffice: false, office: false },
       markOfWebUnblock: false,
-      engine: null,
       hint: `Не удалось проверить PDF API: ${error.message || 'сервер приложения недоступен.'}`,
     };
-    state.pdfEngine = 'libreoffice';
   } finally {
     state.capabilitiesLoading = false;
     updatePdfOptions();
     updateMarkOfWebControls();
   }
-  const pdfEngineChanged = previousPdfEngine !== state.pdfEngine;
   const pdfPreviewBecameAvailable = !previousPdfSupport && hasWordPdfEngine() && state.previewMode === 'docx';
   const legacyConversionBecameAvailable = !previousDocxConversion
-    && state.capabilities.docxConversion
+    && state.capabilities.docxEngines?.[state.pdfEngine]
     && state.sampleFile
     && WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(state.sampleFile));
-  if (isLocalAppOrigin() && state.sampleFile && (pdfEngineChanged || pdfPreviewBecameAvailable || legacyConversionBecameAvailable)) {
+  if (isLocalAppOrigin() && state.sampleFile && (pdfPreviewBecameAvailable || legacyConversionBecameAvailable)) {
     void loadPreview(state.sampleFile);
   }
 }
 
 function updateProcessButton() {
   const hasWordFiles = state.wordFiles.length > 0;
-  const libreOfficeConversionFiles = state.wordFiles.filter((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)));
-  const canConvertWordSources = isLocalAppOrigin() && state.capabilities.docxConversion;
+  const sourceConversionFiles = state.wordFiles.filter((file) => WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(file)));
+  const canConvertWordSources = isLocalAppOrigin() && Boolean(docxConversionEngineLabel());
+  const selectedSourceConverter = pdfEngineChoiceLabel();
   const canMakeWordPdf = elements.wordPdfOption.checked && hasWordPdfEngine();
   const canMakePowerPointPdf = state.powerPointFiles.length > 0 && elements.powerPointPdfOption.checked && canCreatePresentationPdf();
   const conditionalPlacements = state.placements.filter(isConditionalPlacement);
@@ -692,14 +785,18 @@ function updateProcessButton() {
     return;
   }
 
-  if (libreOfficeConversionFiles.length && !canConvertWordSources && libreOfficeConversionFiles.length === state.wordFiles.length) {
-    elements.runHint.textContent = isLocalAppOrigin()
-      ? 'Для предпросмотра и обработки DOC/ODT нужен LibreOffice или Microsoft Word. Установите один из них и нажмите «Проверить снова».'
-      : 'DOC и ODT преобразуются только локально. Запустите приложение через Start.bat на компьютере с LibreOffice или Microsoft Word.';
-  } else if (libreOfficeConversionFiles.length && !canConvertWordSources) {
-    elements.runHint.textContent = isLocalAppOrigin()
-      ? 'В пакете есть DOC/ODT: без LibreOffice или Microsoft Word они будут отмечены ошибкой, а DOCX обработаются.'
-      : 'В пакете есть DOC/ODT: для их обработки запустите приложение локально через Start.bat; DOCX можно обработать здесь.';
+  if (sourceConversionFiles.length && !canConvertWordSources && sourceConversionFiles.length === state.wordFiles.length) {
+    elements.runHint.textContent = !isLocalAppOrigin()
+      ? 'DOC и ODT преобразуются только локально выбранным движком. Запустите приложение через Start.bat на компьютере, где он установлен.'
+      : !state.pdfEngine
+        ? 'Для DOC/ODT → DOCX выберите движок LibreOffice или Microsoft Office. Автоматический выбор отсутствует.'
+        : `Для DOC/ODT выбран движок «${selectedSourceConverter}», но его компонент не найден. Установите его или вручную выберите доступный движок; автоматического перехода нет.`;
+  } else if (sourceConversionFiles.length && !canConvertWordSources) {
+    elements.runHint.textContent = !isLocalAppOrigin()
+      ? 'В пакете есть DOC/ODT: для их преобразования запустите приложение локально через Start.bat; DOCX можно обработать здесь.'
+      : !state.pdfEngine
+        ? 'В пакете есть DOC/ODT: выберите движок LibreOffice или Microsoft Office; DOCX можно обработать и без выбора конвертера.'
+        : `В пакете есть DOC/ODT, но выбранный конвертер «${selectedSourceConverter}» недоступен — эти файлы будут отмечены ошибкой; DOCX можно обработать.`;
   } else if (hasWordFiles && !state.assets.length) {
     elements.runHint.textContent = 'Добавьте PNG или JPG, затем перетащите изображение на образец.';
   } else if (hasWordFiles && !state.placements.length) {
@@ -715,9 +812,13 @@ function updateProcessButton() {
   } else if (hasWordFiles && needsConditionCell) {
     elements.runHint.textContent = 'У каждой позиции «По ФИО» должен быть источник фамилии: для ячейки вставки справа он подставляется автоматически; если источника нет или нужна другая ячейка, выберите её вручную.';
   } else if (hasWordFiles && !elements.keepDocxOption.checked && !canMakeWordPdf) {
-    elements.runHint.textContent = 'Чтобы получить только PDF, включите «PDF для документов Word» и выберите доступный движок: Microsoft Word или LibreOffice.';
+    elements.runHint.textContent = !state.pdfEngine
+      ? 'Чтобы получить только PDF, выберите движок LibreOffice или Microsoft Office и включите «PDF для документов Word».'
+      : 'Чтобы получить только PDF, включите «PDF для документов Word» и выберите доступный движок: LibreOffice или Microsoft Office.';
   } else if (hasWordFiles && elements.cellFallbackOption.checked && state.placements.some((placement) => placement.cellAnchor) && !hasWordPdfEngine()) {
-    elements.runHint.textContent = 'Для PDF при резервном размещении ячейки нужен выбранный PDF-движок; без него файл будет отмечен в журнале.';
+    elements.runHint.textContent = !state.pdfEngine
+      ? 'Для PDF при резервном размещении ячейки сначала выберите движок LibreOffice или Microsoft Office.'
+      : 'Для PDF при резервном размещении ячейки нужен выбранный PDF-движок; без него файл будет отмечен в журнале.';
   } else if (hasWordFiles && elements.cellFallbackOption.checked && state.placements.some((placement) => placement.cellAnchor) && !isLocalAppOrigin() && !elements.wordPdfOption.checked) {
     elements.runHint.textContent = 'В удалённом превью PDF создаётся только при явном включении «PDF для документов Word».';
   } else if (hasWordFiles && state.placements.some((placement) => !placement.cellAnchor && placement.pageIndex >= (state.wordAnalysis?.pageCount || 1))) {
@@ -735,7 +836,11 @@ function updateProcessButton() {
   } else if (canMakePowerPointPdf) {
     elements.runHint.textContent = `Будут созданы PDF-копии презентаций: ${state.powerPointFiles.length}.`;
   } else if (state.powerPointFiles.length && !canCreatePresentationPdf()) {
-    elements.runHint.textContent = 'Для PDF презентаций нужен LibreOffice либо Microsoft PowerPoint при выбранном движке Microsoft Word.';
+    elements.runHint.textContent = !state.pdfEngine
+      ? 'Для PDF презентаций сначала выберите LibreOffice или Microsoft Office.'
+      : state.pdfEngine === 'word'
+        ? 'Для PDF презентаций в режиме Microsoft Office нужен Microsoft PowerPoint; LibreOffice автоматически не запускается.'
+        : 'Для PDF презентаций в режиме LibreOffice нужен установленный LibreOffice.';
   } else if (state.folderSelected) {
     elements.runHint.textContent = 'В выбранной папке нет поддерживаемых документов Word/Writer или презентаций.';
   } else {
@@ -953,17 +1058,24 @@ function defaultConditionCellAnchorForTarget(targetAnchor) {
   return getRightCellConditionAnchor(targetAnchor, state.wordAnalysis?.tables, state.wordAnalysis?.wordNs);
 }
 
+function removePdfCellSelectionOverlay() {
+  state.pdfCellSelectionOverlay?.remove();
+  state.pdfCellSelectionOverlay = null;
+}
+
 function refreshCellAnchorClasses() {
-  const mount = elements.docxPreviewMount;
+  const mounts = [elements.docxPreviewMount, state.pdfCellSelectionOverlay].filter(Boolean);
   const conditionCellAnchor = getSelectedConditionCellAnchor();
-  mount.classList.toggle('cell-anchor-mode', state.cellSelectionMode);
-  mount.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
-  for (const cell of mount.querySelectorAll('.cell-anchor-target')) {
-    const key = cell.dataset.cellAnchorKey;
-    const matchesAnchor = state.selectedCellAnchor && key === cellAnchorKey(state.selectedCellAnchor);
-    const matchesCondition = conditionCellAnchor && key === cellAnchorKey(conditionCellAnchor);
-    cell.classList.toggle('cell-anchor-selected', Boolean(matchesAnchor));
-    cell.classList.toggle('condition-cell-selected', Boolean(matchesCondition));
+  for (const mount of mounts) {
+    mount.classList.toggle('cell-anchor-mode', state.cellSelectionMode);
+    mount.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
+    for (const cell of mount.querySelectorAll('.cell-anchor-target')) {
+      const key = cell.dataset.cellAnchorKey;
+      const matchesAnchor = state.selectedCellAnchor && key === cellAnchorKey(state.selectedCellAnchor);
+      const matchesCondition = conditionCellAnchor && key === cellAnchorKey(conditionCellAnchor);
+      cell.classList.toggle('cell-anchor-selected', Boolean(matchesAnchor));
+      cell.classList.toggle('condition-cell-selected', Boolean(matchesCondition));
+    }
   }
 }
 
@@ -982,7 +1094,7 @@ function updateTableAnchorControls() {
     ? 'Отменить выбор'
     : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
   elements.tableAnchorButton.title = state.previewMode === 'pdf'
-    ? 'Откроется структурный предпросмотр DOCX, в котором можно выбрать ячейку для вставки.'
+    ? 'Точная PDF-страница остаётся на экране; поверх неё включаются контуры ячеек DOCX для выбора цели.'
     : 'Выбрать ячейку, куда будут привязаны изображения.';
 
   const status = state.tableTargetMappingError
@@ -1088,11 +1200,74 @@ function mapPreviewTableCells() {
   updateTableAnchorControls();
 }
 
+function renderPdfCellSelectionOverlay() {
+  removePdfCellSelectionOverlay();
+  const paper = state.pdfPaper;
+  const pageMapping = resolveStructuralPageForPageIndex(state.pageIndex, state.docxPageSizes);
+  if (!pageMapping) return false;
+  const { sourcePageIndex, overflowPageOffset } = pageMapping;
+  const sourcePage = state.docxPages[sourcePageIndex];
+  const sourceSize = state.docxPageSizes[sourcePageIndex];
+  if (state.previewMode !== 'pdf' || !paper || !sourcePage || !sourceSize?.width || !sourceSize?.height) return false;
+
+  const paperWidth = paper.clientWidth;
+  const paperHeight = paper.clientHeight;
+  if (!paperWidth || !paperHeight) return false;
+
+  const overlay = document.createElement('div');
+  overlay.className = 'pdf-cell-selection-overlay';
+  overlay.setAttribute('aria-label', 'Контуры ячеек для выбора в точном PDF');
+  overlay.classList.toggle('cell-anchor-mode', state.cellSelectionMode);
+  overlay.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
+
+  const page = sourcePage.cloneNode(true);
+  page.hidden = false;
+  page.classList.add('pdf-cell-selection-page');
+  page.querySelector('.signature-layer')?.remove();
+  page.style.position = 'absolute';
+  page.style.left = '0';
+  page.style.top = '0';
+  page.style.margin = '0';
+  page.style.boxSizing = 'border-box';
+  page.style.width = `${sourceSize.width}px`;
+  const sourcePageHeight = Math.max(sourceSize.height, sourceSize.contentHeight || sourceSize.height, (overflowPageOffset + 1) * sourceSize.height);
+  page.style.height = `${sourcePageHeight}px`;
+  page.style.minHeight = `${sourceSize.height}px`;
+  page.style.maxHeight = 'none';
+  page.style.overflow = 'visible';
+  page.style.transformOrigin = 'top left';
+  page.style.transform = `scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
+  overlay.appendChild(page);
+
+  for (const cell of page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]')) {
+    cell.addEventListener('click', (event) => {
+      if ((!state.cellSelectionMode && !state.conditionCellSelectionMode) || state.processing || state.copyingFailedFiles) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const [tableIndex, rowIndex, cellIndex] = cell.dataset.cellAnchorKey.split(':').map(Number);
+      const sourceCell = state.wordAnalysis?.tables?.[tableIndex]?.rows?.[rowIndex]?.cells?.[cellIndex];
+      if (!sourceCell) {
+        showToast('Не удалось сопоставить ячейку с исходным DOCX. Повторно выберите документ.', 'error');
+        return;
+      }
+      const selection = { tableIndex, rowIndex, cellIndex, sourceCell };
+      if (state.conditionCellSelectionMode) chooseConditionCell(selection);
+      else chooseTableCell(selection, cell, paper);
+    });
+  }
+
+  paper.appendChild(overlay);
+  state.pdfCellSelectionOverlay = overlay;
+  refreshCellAnchorClasses();
+  return true;
+}
+
 function chooseConditionCell(target) {
   const placement = getSelectedPlacement();
   const anchor = makeConditionCellAnchor(target.tableIndex, target.rowIndex, target.cellIndex, 'explicit');
   if (!isConditionalPlacement(placement) || !anchor) {
     state.conditionCellSelectionMode = false;
+    removePdfCellSelectionOverlay();
     refreshCellAnchorClasses();
     updateTableAnchorControls();
     showToast('Сначала выберите условную позицию, затем ячейку с фамилией.', 'error');
@@ -1101,6 +1276,7 @@ function chooseConditionCell(target) {
   placement.conditionCellAnchor = anchor;
   state.conditionCellSelectionMode = false;
   state.cellSelectionMode = false;
+  removePdfCellSelectionOverlay();
   invalidateResults();
   refreshCellAnchorClasses();
   updateTableAnchorControls();
@@ -1122,7 +1298,7 @@ function chooseTableCell(target, cellElement, pageElement) {
   const paragraphIndex = sourceParagraph ? analysis.paragraphs.indexOf(sourceParagraph) : -1;
   const section = paragraphIndex >= 0 ? analysis.sectionPerParagraph[paragraphIndex] : null;
   const pageSizeNode = Array.from(section?.childNodes || []).find((node) => node.nodeType === 1 && node.namespaceURI === analysis.wordNs && node.localName === 'pgSz');
-  const fallbackPageSize = analysis.pages[state.docxPages.indexOf(pageElement)]?.size || analysis.pages[0]?.size || { width: 11906, height: 16838 };
+  const fallbackPageSize = analysis.pages[state.pageIndex]?.size || analysis.pages[0]?.size || { width: 11906, height: 16838 };
   const pageWidth = Number(pageSizeNode?.getAttributeNS(analysis.wordNs, 'w') || pageSizeNode?.getAttribute('w:w') || pageSizeNode?.getAttribute('w'));
   const pageHeight = Number(pageSizeNode?.getAttributeNS(analysis.wordNs, 'h') || pageSizeNode?.getAttribute('w:h') || pageSizeNode?.getAttribute('h'));
   const pageSize = {
@@ -1138,7 +1314,7 @@ function chooseTableCell(target, cellElement, pageElement) {
     tableIndex: target.tableIndex,
     rowIndex: target.rowIndex,
     cellIndex: target.cellIndex,
-    pageIndex: state.docxPages.indexOf(pageElement),
+    pageIndex: state.pageIndex,
     samplePageSize: { width: pageSize.width, height: pageSize.height },
     paragraphLeftX: (paragraphRect.left - pageRect.left) / pageRect.width,
     paragraphTopY: (paragraphRect.top - pageRect.top) / pageRect.height,
@@ -1148,6 +1324,7 @@ function chooseTableCell(target, cellElement, pageElement) {
   };
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
+  removePdfCellSelectionOverlay();
   state.selectedPlacementId = null;
   invalidateResults();
   refreshCellAnchorClasses();
@@ -1159,6 +1336,7 @@ function chooseTableCell(target, cellElement, pageElement) {
 function clearTableAnchor() {
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
+  removePdfCellSelectionOverlay();
   state.selectedCellAnchor = null;
   refreshCellAnchorClasses();
   updatePlacementTools();
@@ -1169,6 +1347,7 @@ function clearConditionCellAnchor() {
   if (!placement || !isConditionalPlacement(placement)) return;
   state.conditionCellSelectionMode = false;
   state.cellSelectionMode = false;
+  removePdfCellSelectionOverlay();
   placement.conditionCellAnchor = defaultConditionCellAnchorForTarget(placement.cellAnchor);
   invalidateResults();
   refreshCellAnchorClasses();
@@ -1550,8 +1729,8 @@ function attachPlacementInteractions(element, placement, pageElement) {
   });
 }
 
-function renderPlacementOverlays() {
-  const pageElement = pageElementForCurrentPage();
+function renderPlacementOverlays(pageElementOverride = null) {
+  const pageElement = pageElementOverride || pageElementForCurrentPage();
   if (!pageElement || elements.previewHost.hidden) return;
   pageElement.querySelector('.signature-layer')?.remove();
   const pageRect = getPageDimensions(pageElement);
@@ -1719,7 +1898,9 @@ function setSampleFile(file) {
   if (state.sampleFile && state.sampleFile !== file) convertedWordFilesCache.delete(state.sampleFile);
   state.sampleFile = file;
   state.pageIndex = 0;
+  removePdfCellSelectionOverlay();
   state.docxPages = [];
+  state.docxPageSizes = [];
   state.pdfDocument = null;
   state.pdfPaper = null;
   state.wordAnalysis = null;
@@ -1740,17 +1921,19 @@ function setSampleFile(file) {
   if (file) void loadPreview(file);
 }
 
-async function convertWordSourceToDocx(file, diagnosticId) {
+async function convertWordSourceToDocx(file, diagnosticId, engine = state.pdfEngine) {
   if (!isLocalAppOrigin()) {
-    throw new Error('Файлы DOC и ODT можно преобразовать только локально. Запустите приложение через Start.bat на компьютере с LibreOffice или Microsoft Word.');
+    throw new Error('Файлы DOC и ODT можно преобразовать только локально выбранным движком. Запустите приложение через Start.bat.');
   }
+  engine = requireSelectedConversionEngine(engine);
   const bodyStartedAt = performance.now();
   const body = await file.arrayBuffer();
-  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=source-docx-request-ready input_bytes=${body.byteLength} elapsed_ms=${elapsedOfficeDiagnosticMs(bodyStartedAt)}`);
+  if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=source-docx-request-ready engine=${engine} input_bytes=${body.byteLength} elapsed_ms=${elapsedOfficeDiagnosticMs(bodyStartedAt)}`);
   const requestStartedAt = performance.now();
   let response;
   try {
-    response = await fetch(`/api/convert-to-docx?filename=${encodeURIComponent(file.name)}`, {
+    const params = new URLSearchParams({ filename: file.name, engine });
+    response = await fetch(`/api/convert-to-docx?${params}`, {
       method: 'POST',
       headers: {
         'content-type': 'application/octet-stream',
@@ -1774,23 +1957,29 @@ async function convertWordSourceToDocx(file, diagnosticId) {
   return new File([bytes], wordDocxOutputPath(file.name), { type: DOCX_MIME_TYPE });
 }
 
-async function getEditableWordFile(file, { useCache = file === state.sampleFile, diagnosticId } = {}) {
+async function getEditableWordFile(file, { useCache = file === state.sampleFile, diagnosticId, engine = state.pdfEngine } = {}) {
   const extension = extensionOf(file);
   if (extension === 'docx') return file;
   if (!WORD_DOCX_CONVERSION_EXTENSIONS.includes(extension)) {
     throw new Error('Для обработки Word поддерживаются файлы DOC, DOCX и ODT.');
   }
-  if (!useCache) return convertWordSourceToDocx(file, diagnosticId);
+  if (!useCache) return convertWordSourceToDocx(file, diagnosticId, engine);
 
-  let conversion = convertedWordFilesCache.get(file);
+  let conversions = convertedWordFilesCache.get(file);
+  if (!conversions) {
+    conversions = new Map();
+    convertedWordFilesCache.set(file, conversions);
+  }
+  let conversion = conversions.get(engine);
   if (!conversion) {
-    conversion = convertWordSourceToDocx(file, diagnosticId);
-    convertedWordFilesCache.set(file, conversion);
+    conversion = convertWordSourceToDocx(file, diagnosticId, engine);
+    conversions.set(engine, conversion);
   }
   try {
     return await conversion;
   } catch (error) {
-    convertedWordFilesCache.delete(file);
+    conversions.delete(engine);
+    if (!conversions.size) convertedWordFilesCache.delete(file);
     throw error;
   }
 }
@@ -1822,6 +2011,7 @@ async function convertToPdf(blobOrFile, filename, {
   engine = state.pdfEngine,
   diagnosticId = createOfficeDiagnosticId('preview-pdf'),
 } = {}) {
+  engine = requireSelectedConversionEngine(engine);
   const bodyStartedAt = performance.now();
   const body = blobOrFile instanceof ArrayBuffer || blobOrFile instanceof Uint8Array
     ? blobOrFile
@@ -1868,23 +2058,20 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
   if (token !== state.renderToken) return false;
   state.pdfDocument = pdf;
 
-  if (state.cellSelectionMode || state.conditionCellSelectionMode) {
-    setPreviewStatus(`Структурный просмотр · PDF через ${pdfEngineLabel(engine)} готов`, true);
-    if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=structural page_count=${pdf.numPages}`);
-    return true;
-  }
-
   const hasStructuralPreview = state.docxPages.length > 0;
+  const selectionMode = state.cellSelectionMode || state.conditionCellSelectionMode;
   const structuralPageCount = state.previewPageCount;
   const structuralPageIndex = state.pageIndex;
   state.previewPageCount = pdf.numPages;
   state.pageIndex = Math.min(state.pageIndex, pdf.numPages - 1);
-  if (!hasStructuralPreview) {
+  if (!hasStructuralPreview || selectionMode) {
     state.previewMode = 'pdf';
     elements.docxPreviewMount.hidden = true;
     elements.pdfPreviewMount.hidden = false;
-    elements.docxPreviewMount.replaceChildren();
-    elements.docxStyles.replaceChildren();
+    if (!hasStructuralPreview) {
+      elements.docxPreviewMount.replaceChildren();
+      elements.docxStyles.replaceChildren();
+    }
   } else {
     elements.pdfPreviewMount.hidden = true;
   }
@@ -1906,15 +2093,13 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
     throw error;
   }
   if (token !== state.renderToken) return false;
-  if (hasStructuralPreview && (state.cellSelectionMode || state.conditionCellSelectionMode)) {
-    state.previewMode = 'docx';
-    state.previewPageCount = structuralPageCount;
-    state.pageIndex = structuralPageIndex;
-    elements.pdfPreviewMount.hidden = true;
-    elements.docxPreviewMount.hidden = false;
+  if (hasStructuralPreview && selectionMode) {
+    state.previewMode = 'pdf';
+    elements.docxPreviewMount.hidden = true;
+    elements.pdfPreviewMount.hidden = false;
     updatePreviewControls();
-    setPreviewStatus(`Структурный просмотр · PDF через ${pdfEngineLabel(engine)} готов`, true);
-    if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=structural page_count=${pdf.numPages}`);
+    setPreviewStatus(`Точный просмотр · ${pdfEngineLabel(engine)} · выбор ячейки`, false);
+    if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=pdf-cell-selection page_count=${pdf.numPages}`);
     return true;
   }
 
@@ -1922,9 +2107,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
     state.previewMode = 'pdf';
     elements.docxPreviewMount.hidden = true;
     elements.pdfPreviewMount.hidden = false;
-    elements.docxPreviewMount.replaceChildren();
-    elements.docxStyles.replaceChildren();
-    renderPlacementOverlays();
+    renderPlacementOverlays(state.pdfPaper);
   }
   setPreviewStatus(`Точный просмотр · ${pdfEngineLabel(engine)}`, false);
   if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=pdf page_count=${pdf.numPages}`);
@@ -1933,11 +2116,21 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
 
 async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosticId) {
   if (!state.pdfDocument || expectedToken !== state.renderToken) return;
+  removePdfCellSelectionOverlay();
   const pageNumber = Math.min(state.pageIndex + 1, state.pdfDocument.numPages);
   const pageLoadStartedAt = performance.now();
   const page = await state.pdfDocument.getPage(pageNumber);
   if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-page-load-done elapsed_ms=${elapsedOfficeDiagnosticMs(pageLoadStartedAt)} page=${pageNumber}`);
   if (expectedToken !== state.renderToken) return;
+  const pageDiagnosticId = pdfPreviewDiagnosticsEnabled ? (diagnosticId || state.pdfPreviewDiagnosticId) : null;
+  if (pageDiagnosticId) {
+    try {
+      await logPdfImageOperatorSummary(page, pageNumber, pageDiagnosticId);
+    } catch (error) {
+      logOfficeDiagnostic(pageDiagnosticId, `client=preview stage=pdf-image-operators-failed elapsed_ms=${elapsedOfficeDiagnosticMs(pageLoadStartedAt)} page=${pageNumber} error_name=${error?.name || 'Error'}`);
+    }
+  }
+  if (expectedToken !== state.renderToken || pageNumber !== state.pageIndex + 1) return;
   const baseViewport = page.getViewport({ scale: 1 });
   const availableWidth = Math.max(280, elements.canvasArea.clientWidth - 80);
   const fitScale = Math.min(1.35, availableWidth / baseViewport.width);
@@ -1965,8 +2158,13 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
   const canvasRenderStartedAt = performance.now();
   await page.render({ canvasContext: context, viewport }).promise;
   if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-canvas-render-done elapsed_ms=${elapsedOfficeDiagnosticMs(canvasRenderStartedAt)} page=${pageNumber} pixel_width=${canvas.width} pixel_height=${canvas.height}`);
-  if (expectedToken !== state.renderToken) return;
-  renderPlacementOverlays();
+  if (expectedToken !== state.renderToken || pageNumber !== state.pageIndex + 1) return;
+  if (!elements.pdfPreviewMount.hidden) {
+    renderPlacementOverlays(paper);
+    if ((state.cellSelectionMode || state.conditionCellSelectionMode) && !renderPdfCellSelectionOverlay()) {
+      showToast('Не удалось сопоставить ячейки DOCX с этой PDF-страницей. Выберите страницу структурного просмотра или повторно откройте документ.', 'error');
+    }
+  }
 }
 
 async function restorePdfPreview() {
@@ -1974,6 +2172,7 @@ async function restorePdfPreview() {
   const token = state.renderToken;
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
+  removePdfCellSelectionOverlay();
   state.previewMode = 'pdf';
   state.previewPageCount = state.pdfDocument.numPages;
   state.pageIndex = Math.min(state.pageIndex, state.previewPageCount - 1);
@@ -1989,6 +2188,7 @@ async function renderDocxFallback(file, token, diagnosticId) {
   const editableFile = await getEditableWordFile(file, { diagnosticId });
   const buffer = await editableFile.arrayBuffer();
   if (token !== state.renderToken) return false;
+  removePdfCellSelectionOverlay();
   elements.pdfPreviewMount.hidden = true;
   elements.docxPreviewMount.hidden = false;
   elements.docxPreviewMount.replaceChildren();
@@ -2010,11 +2210,25 @@ async function renderDocxFallback(file, token, diagnosticId) {
   state.docxPages = Array.from(elements.docxPreviewMount.querySelectorAll('section.docx'));
   state.previewPageCount = Math.max(1, state.docxPages.length);
   state.pageIndex = Math.min(state.pageIndex, state.previewPageCount - 1);
+  const previousZoom = elements.docxPreviewMount.style.zoom;
+  elements.docxPreviewMount.style.zoom = '1';
+  state.docxPageSizes = state.docxPages.map((page) => {
+    const wasHidden = page.hidden;
+    page.hidden = false;
+    const rect = page.getBoundingClientRect();
+    const nominalPageHeight = Number.parseFloat(getComputedStyle(page).minHeight);
+    page.hidden = wasHidden;
+    return {
+      width: rect.width,
+      height: Number.isFinite(nominalPageHeight) && nominalPageHeight > 0 ? nominalPageHeight : rect.height,
+      contentHeight: Math.max(rect.height, page.scrollHeight),
+    };
+  });
   state.docxPages.forEach((page, index) => {
     page.hidden = index !== state.pageIndex;
     attachDropHandlers(page, index);
   });
-  elements.docxPreviewMount.style.zoom = String(state.zoom);
+  elements.docxPreviewMount.style.zoom = String(state.zoom || Number(previousZoom) || 1);
   mapPreviewTableCells();
   setPreviewStatus('Структурный просмотр · вёрстка может отличаться', true);
   updatePreviewControls();
@@ -2066,6 +2280,7 @@ async function upgradePreviewToPdf(buffer, filename, token, controller, engine, 
 
 async function loadPreview(file) {
   const diagnosticId = createOfficeDiagnosticId('preview');
+  state.pdfPreviewDiagnosticId = diagnosticId;
   const previewStartedAt = performance.now();
   logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-start format=${extensionOf(file) || 'unknown'}`);
   state.previewController?.abort();
@@ -2078,9 +2293,11 @@ async function loadPreview(file) {
   state.conditionCellSelectionMode = false;
   state.tableTargetMappingError = null;
   state.previewMode = null;
+  removePdfCellSelectionOverlay();
   state.pdfDocument = null;
   state.pdfPaper = null;
   state.docxPages = [];
+  state.docxPageSizes = [];
   setPreviewStatus('', false);
   elements.previewError.hidden = true;
   elements.previewLoading.hidden = false;
@@ -2263,7 +2480,9 @@ function processSourceFolder(files) {
     state.wordAnalysis = null;
     state.previewMode = null;
     state.previewPageCount = 1;
+    removePdfCellSelectionOverlay();
     state.docxPages = [];
+    state.docxPageSizes = [];
     state.pdfDocument = null;
     elements.previewHost.hidden = true;
     elements.previewLoading.hidden = true;
@@ -2331,7 +2550,7 @@ function syncBusyControls() {
   elements.imageInput.disabled = busy;
   elements.sampleSelect.disabled = busy || state.wordFiles.length === 0;
   elements.pdfEngineSelect.disabled = busy || state.capabilitiesLoading
-    || !(isPdfEngineAvailable('libreoffice') && isPdfEngineAvailable('word'));
+    || (!isPdfEngineAvailable('libreoffice') && !isPdfEngineAvailable('word') && !isPdfEngineAvailable('powerpoint'));
   elements.wordPdfOption.disabled = busy || state.capabilitiesLoading || !hasWordPdfEngine();
   elements.powerPointPdfOption.disabled = busy || state.capabilitiesLoading || !canCreatePresentationPdf();
   elements.keepDocxOption.disabled = busy;
@@ -2606,6 +2825,7 @@ async function convertFileToPdfBytes(input, name, engine = state.pdfEngine) {
 }
 
 async function convertFilesToPdfBatch(jobs) {
+  requireSelectedConversionEngine();
   const controller = new AbortController();
   state.currentPdfController = controller;
   const requestZip = new JSZip();
@@ -2906,8 +3126,7 @@ async function processBatch() {
       let results;
       try {
         if (batch.length === 1 && batch[0].bytes.byteLength > MAX_PDF_BATCH_BYTES) {
-          const pdfEngine = batch[0].kind === 'word' ? state.pdfEngine : 'libreoffice';
-          const bytes = await convertFileToPdfBytes(batch[0].bytes, batch[0].file.name, pdfEngine);
+          const bytes = await convertFileToPdfBytes(batch[0].bytes, batch[0].file.name, state.pdfEngine);
           results = [{ job: batch[0], bytes, error: null }];
         } else {
           results = await convertFilesToPdfBatch(batch);
@@ -2918,7 +3137,8 @@ async function processBatch() {
           return false;
         }
         for (const job of batch) {
-          recordPdfFailure(job, error.message || `Не удалось связаться с ${job.kind === 'word' ? pdfEngineLabel() : 'LibreOffice'}.`);
+          const engineName = pdfEngineLabel(state.pdfEngine, job.kind === 'powerpoint' ? 'powerpoint' : 'word');
+          recordPdfFailure(job, error.message || `Не удалось связаться с ${engineName}.`);
           processedJobs += 1;
         }
         continue;
@@ -2931,7 +3151,8 @@ async function processBatch() {
         }
         const result = results[index];
         if (result.error || !result.bytes) {
-          recordPdfFailure(result.job, result.error || `Выбранный движок ${result.job.kind === 'word' ? pdfEngineLabel() : 'LibreOffice'} не создал PDF.`);
+          const engineName = pdfEngineLabel(state.pdfEngine, result.job.kind === 'powerpoint' ? 'powerpoint' : 'word');
+          recordPdfFailure(result.job, result.error || `Выбранный движок ${engineName} не создал PDF.`);
         } else {
           await recordPdfSuccess(result.job, result.bytes);
         }
@@ -3257,13 +3478,14 @@ async function activateTableCellSelectionMode(mode) {
   if (active) {
     state.cellSelectionMode = false;
     state.conditionCellSelectionMode = false;
+    removePdfCellSelectionOverlay();
     refreshCellAnchorClasses();
     updateTableAnchorControls();
     return;
   }
   if (!state.sampleFile || !state.wordAnalysis?.tables?.length) return;
 
-  if (state.previewMode !== 'docx') {
+  if (state.previewMode !== 'docx' && state.previewMode !== 'pdf') {
     const token = state.renderToken;
     state.previewLoading = true;
     elements.previewLoading.hidden = false;
@@ -3296,6 +3518,11 @@ async function activateTableCellSelectionMode(mode) {
   }
   state.cellSelectionMode = targetSelection;
   state.conditionCellSelectionMode = !targetSelection;
+  if (state.previewMode === 'pdf' && !renderPdfCellSelectionOverlay()) {
+    state.cellSelectionMode = false;
+    state.conditionCellSelectionMode = false;
+    showToast('На этой PDF-странице не удалось сопоставить видимые ячейки со структурой DOCX. Точный PDF оставлен без изменений.', 'error');
+  }
   refreshCellAnchorClasses();
   updateTableAnchorControls();
 }
@@ -3424,8 +3651,8 @@ function attachEvents() {
   };
   elements.pdfEngineSelect.addEventListener('change', () => {
     const selectedEngine = elements.pdfEngineSelect.value;
-    if (!isPdfEngineAvailable(selectedEngine) || selectedEngine === state.pdfEngine) {
-      elements.pdfEngineSelect.value = state.pdfEngine;
+    if (!isPdfEngineChoiceAvailable(selectedEngine) || selectedEngine === state.pdfEngine) {
+      elements.pdfEngineSelect.value = state.pdfEngine || '';
       return;
     }
     state.pdfEngine = selectedEngine;

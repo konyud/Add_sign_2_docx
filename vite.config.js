@@ -10,7 +10,14 @@ import {
   OFFICE_CONVERSION_TIMEOUT_MS,
   OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MS,
 } from './src/pdf-batch.js';
-import { resolveDocxConversionEngine, resolvePresentationPdfEngine } from './src/office-engines.js';
+import {
+  isOfficeEngineAvailable,
+  normalizePdfEngine,
+  resolveDocxConversionEngine,
+  resolvePdfConversionEngine,
+  resolvePresentationPdfEngine,
+} from './src/office-engines.js';
+import { buildWindowsOfficeExecutableCandidates, parseWindowsOfficeExecutablePath } from './src/office-discovery.js';
 import { defineConfig } from 'vite';
 
 const isWindows = process.platform === 'win32';
@@ -34,6 +41,12 @@ function logOfficeDiagnostic(diagnosticId, message) {
 
 function elapsedOfficeDiagnosticMs(startedAt) {
   return Math.max(0, Math.round(performance.now() - startedAt));
+}
+
+function engineSelectionError(value) {
+  return typeof value !== 'string' || value.trim() === ''
+    ? 'Перед конвертацией выберите LibreOffice или Microsoft Office.'
+    : 'Неизвестный движок. Выберите LibreOffice или Microsoft Office.';
 }
 
 const unpackedResourceRoot = process.env.DOCX_SIGN_UNPACKED_ROOT;
@@ -85,9 +98,8 @@ public static class DocxSignWordNativeMethods
 '@
   Write-OfficeDiagnostic 'engine=Word stage=launch-start'
   $word = New-Object -ComObject Word.Application
-  $showWord = $env:DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE -eq '1'
-  $word.Visible = $showWord
-  $word.DisplayAlerts = if ($showWord) { -1 } else { 0 }
+  $word.Visible = $false
+  $word.DisplayAlerts = 0
   try { $word.AutomationSecurity = 3 } catch {}
   $wordPidValue = [uint32]0
   try { [void][DocxSignWordNativeMethods]::GetWindowThreadProcessId([IntPtr]$word.Hwnd, [ref]$wordPidValue) } catch {}
@@ -98,7 +110,7 @@ public static class DocxSignWordNativeMethods
     } catch {}
   }
   if ($wordPidValue -gt 0 -and $existingWordPids -notcontains [int]$wordPidValue) { $ownedWordPid = [int]$wordPidValue }
-  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds) visible=$showWord display_alerts=$($word.DisplayAlerts) word_pid=$wordPidValue owned_word_pid=$ownedWordPid"
+  Write-OfficeDiagnostic "engine=Word stage=launch-done elapsed_ms=$($batchClock.ElapsedMilliseconds) visible=False display_alerts=$($word.DisplayAlerts) word_pid=$wordPidValue owned_word_pid=$ownedWordPid"
   $enumerationClock = [System.Diagnostics.Stopwatch]::StartNew()
   Write-OfficeDiagnostic 'engine=Word stage=enumerate-start'
   $documents = @(Get-ChildItem -LiteralPath $InputDirectory -Filter '*.docx' -File | Sort-Object Name)
@@ -157,7 +169,7 @@ const wordPdfVbsBatchScript = String.raw`Option Explicit
 On Error Resume Next
 Dim fso, shell, env, inputDirectory, outputDirectory, word, document
 Dim existingWordPids, currentWordPids, wordPid, ownedWordPid, processKey
-Dim showWord, batchStarted, stageStarted, fileId, inputPath, outputPath
+Dim batchStarted, stageStarted, fileId, inputPath, outputPath
 Dim resultJson, firstResult, fileIndex, fileCount, pdfBytes, errorCode
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
@@ -168,7 +180,6 @@ If CStr(env("DOCX_SIGN_WORD_HOST_SELF_TEST")) = "1" Then
 End If
 inputDirectory = WScript.Arguments(0)
 outputDirectory = WScript.Arguments(1)
-showWord = (CStr(env("DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE")) = "1")
 Set existingWordPids = GetWordPids()
 wordPid = 0
 ownedWordPid = 0
@@ -182,12 +193,8 @@ If Err.Number <> 0 Then
   WScript.Quit 1
 End If
 Err.Clear
-word.Visible = showWord
-If showWord Then
-  word.DisplayAlerts = -1
-Else
-  word.DisplayAlerts = 0
-End If
+word.Visible = False
+word.DisplayAlerts = 0
 word.AutomationSecurity = 3
 Err.Clear
 Set currentWordPids = GetWordPids()
@@ -202,7 +209,7 @@ For Each processKey In currentWordPids.Keys
   End If
 Next
 If wordPid > 0 Then ownedWordPid = wordPid
-Call WriteDiagnostic("engine=Word stage=launch-done elapsed_ms=" & ElapsedMs(batchStarted) & " visible=" & LCase(CStr(showWord)) & " word_pid=" & wordPid & " owned_word_pid=" & ownedWordPid)
+Call WriteDiagnostic("engine=Word stage=launch-done elapsed_ms=" & ElapsedMs(batchStarted) & " visible=false word_pid=" & wordPid & " owned_word_pid=" & ownedWordPid)
 fileCount = 0
 For fileIndex = 0 To 9999
   fileId = Right("0000" & CStr(fileIndex), 4)
@@ -515,24 +522,73 @@ function runProcess(command, args, timeoutMs = 10000, { signal, onStdout, onStde
   });
 }
 
-async function windowsRegistryCandidates() {
+async function windowsRegistryCandidates(executableName = 'soffice.exe') {
   if (!isWindows) return [];
   const registryKeys = [
-    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soffice.exe',
-    'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soffice.exe',
-    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\soffice.exe',
+    `HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${executableName}`,
+    `HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${executableName}`,
+    `HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${executableName}`,
   ];
   const candidates = [];
   for (const key of registryKeys) {
     try {
       const { stdout } = await runProcess('reg.exe', ['query', key, '/ve'], 3000);
-      const match = stdout.match(/REG_SZ\s+([^\r\n]+)/i);
+      const match = stdout.match(/REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/i);
       if (match?.[1]) candidates.push(match[1].trim().replace(/^['"]|['"]$/g, ''));
     } catch {
       // The key may not exist or may not be readable; try the remaining locations.
     }
   }
   return candidates;
+}
+
+async function windowsComServerCandidates(programId) {
+  if (!isWindows) return [];
+  try {
+    const { stdout: classOutput } = await runProcess('reg.exe', ['query', `HKCR\\${programId}\\CLSID`, '/ve'], 3000);
+    const classId = classOutput.match(/\{[0-9a-f-]{36}\}/i)?.[0];
+    if (!classId) return [];
+    const { stdout: serverOutput } = await runProcess('reg.exe', ['query', `HKCR\\CLSID\\${classId}\\LocalServer32`, '/ve'], 3000);
+    const value = serverOutput.match(/REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/i)?.[1]?.trim();
+    const executable = parseWindowsOfficeExecutablePath(value || '');
+    return executable ? [executable] : [];
+  } catch {
+    return [];
+  }
+}
+
+async function windowsPathCandidates(executableName) {
+  if (!isWindows) return [];
+  try {
+    const { stdout } = await runProcess('where.exe', [executableName], 3000);
+    return stdout.split(/\r?\n/).map((candidate) => candidate.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function findInstalledOfficeExecutable({ executableName, programId, explicitPaths = [] }) {
+  if (!isWindows) return { available: false, executable: null };
+  const [registryPaths, comServerPaths, pathPaths] = await Promise.all([
+    windowsRegistryCandidates(executableName),
+    windowsComServerCandidates(programId),
+    windowsPathCandidates(executableName),
+  ]);
+  const candidates = buildWindowsOfficeExecutableCandidates({
+    executableName,
+    explicitPaths,
+    registryPaths,
+    comServerPaths,
+    pathPaths,
+  });
+  for (const candidate of candidates) {
+    try {
+      if ((await stat(candidate)).isFile()) return { available: true, executable: candidate };
+    } catch {
+      // Keep checking the other registry views, COM registration, PATH, and standard Office folders.
+    }
+  }
+  return { available: false, executable: null };
 }
 
 let officeDetection;
@@ -566,26 +622,13 @@ async function findLibreOffice(refresh = false) {
 
 let wordDetection;
 async function findMicrosoftWord(refresh = false) {
-  if (!isWindows) return { available: false };
+  if (!isWindows) return { available: false, executable: null };
   if (refresh || !wordDetection) {
-    wordDetection = (async () => {
-      const diagnosticId = createOfficeDiagnosticId('word-probe');
-      const diagnostics = createOfficeDiagnosticReporter('Word capability probe', diagnosticId);
-      const startedAt = performance.now();
-      const script = "$ErrorActionPreference='Stop'; $word=$null; try { [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-launch-start'); $word=New-Object -ComObject Word.Application; $word.Visible=$false; $word.DisplayAlerts=0; [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-launch-done'); Write-Output 'WORD_AVAILABLE' } catch { [Console]::Error.WriteLine([string]$_.Exception.Message); exit 1 } finally { if($null -ne $word) { [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-quit-start'); try { [void]$word.Quit(0) } catch {}; try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) } catch {}; [Console]::Error.WriteLine('DOCX_SIGN_OFFICE_DIAG engine=Word stage=probe-quit-done') } }";
-      logOfficeDiagnostic(diagnosticId, 'stage=probe-start timeout_ms=30000');
-      try {
-        const { stdout } = await runProcess('powershell.exe', [
-          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-Command', script,
-        ], 30000, { onStderr: diagnostics.onStderr });
-        const available = stdout.includes('WORD_AVAILABLE');
-        logOfficeDiagnostic(diagnosticId, `stage=probe-done elapsed_ms=${elapsedOfficeDiagnosticMs(startedAt)} available=${available}`);
-        return { available };
-      } catch (error) {
-        logOfficeDiagnostic(diagnosticId, `stage=probe-failed elapsed_ms=${elapsedOfficeDiagnosticMs(startedAt)} error_name=${error.name || 'Error'} last_stage=${diagnostics.latest() || 'unknown'}`);
-        return { available: false };
-      }
-    })();
+    wordDetection = findInstalledOfficeExecutable({
+      executableName: 'WINWORD.EXE',
+      programId: 'Word.Application',
+      explicitPaths: [process.env.WORD_PATH, process.env.WINWORD_PATH],
+    });
   }
   const detection = wordDetection;
   const result = await detection;
@@ -595,19 +638,13 @@ async function findMicrosoftWord(refresh = false) {
 
 let powerPointDetection;
 async function findMicrosoftPowerPoint(refresh = false) {
-  if (!isWindows) return { available: false };
+  if (!isWindows) return { available: false, executable: null };
   if (refresh || !powerPointDetection) {
-    powerPointDetection = (async () => {
-      const script = "$ErrorActionPreference='Stop'; $app=$null; try { $app=New-Object -ComObject PowerPoint.Application; $app.Visible=0; $app.DisplayAlerts=1; Write-Output 'POWERPOINT_AVAILABLE' } catch { [Console]::Error.WriteLine([string]$_.Exception.Message); exit 1 } finally { if($null -ne $app) { try { $app.Quit() } catch {}; try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) } catch {}; [GC]::Collect(); [GC]::WaitForPendingFinalizers() } }";
-      try {
-        const { stdout } = await runProcess('powershell.exe', [
-          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-STA', '-Command', script,
-        ], 30000);
-        return { available: stdout.includes('POWERPOINT_AVAILABLE') };
-      } catch {
-        return { available: false };
-      }
-    })();
+    powerPointDetection = findInstalledOfficeExecutable({
+      executableName: 'POWERPNT.EXE',
+      programId: 'PowerPoint.Application',
+      explicitPaths: [process.env.POWERPOINT_PATH, process.env.POWERPNT_PATH],
+    });
   }
   const detection = powerPointDetection;
   const result = await detection;
@@ -1036,65 +1073,84 @@ async function convertBufferToPowerPointPdf(buffer, filename, { signal } = {}) {
   return result.pdf;
 }
 
-async function convertBatchBuffersToPdfsWithEngine(inputs, { engine, libreOffice, powerPoint }, { signal, diagnosticId } = {}) {
-  if (engine !== 'word') return convertBatchBuffersToPdfs(inputs, libreOffice.executable, { signal });
-  const wordInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() === '.docx');
-  const nonDocxInputs = inputs.filter((input) => path.extname(input.filename).toLowerCase() !== '.docx');
-  const resultsById = new Map();
-  for (const result of await convertBatchBuffersToWordPdfs(wordInputs, { signal, diagnosticId })) {
-    resultsById.set(result.id, result);
+async function convertBatchBuffersToPdfsWithEngine(inputs, {
+  engine,
+  libreOffice = { available: false, executable: null },
+  word = { available: false },
+  powerPoint = { available: false },
+}, { signal, diagnosticId } = {}) {
+  if (engine === 'libreoffice') {
+    if (!libreOffice.available) {
+      const error = 'LibreOffice выбран, но не найден. Другой движок для этого пакета использоваться не будет.';
+      return inputs.map((input) => ({ id: input.id, pdf: null, error }));
+    }
+    return convertBatchBuffersToPdfs(inputs, libreOffice.executable, { signal });
   }
 
-  if (nonDocxInputs.length && libreOffice.available) {
-    for (const result of await convertBatchBuffersToPdfs(nonDocxInputs, libreOffice.executable, { signal })) {
-      resultsById.set(result.id, result);
-    }
-  } else if (nonDocxInputs.length) {
-    const odtInputs = nonDocxInputs.filter((input) => path.extname(input.filename).toLowerCase() === '.odt');
-    const presentationInputs = nonDocxInputs.filter((input) => PRESENTATION_EXTENSIONS.includes(path.extname(input.filename).toLowerCase().slice(1)));
-    const unsupportedInputs = nonDocxInputs.filter((input) => !odtInputs.includes(input) && !presentationInputs.includes(input));
+  if (engine !== 'word') {
+    return inputs.map((input) => ({
+      id: input.id,
+      pdf: null,
+      error: 'Неизвестный движок PDF. Выберите LibreOffice или Microsoft Office.',
+    }));
+  }
 
-    for (const input of odtInputs) {
-      try {
-        const docx = await convertBufferToDocxWithWord(input.buffer, input.filename, { signal, diagnosticId });
-        const pdf = await convertBufferToWordPdf(docx, 'converted.docx', { signal });
-        resultsById.set(input.id, { id: input.id, pdf, error: null });
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        resultsById.set(input.id, { id: input.id, pdf: null, error: error.message || 'Microsoft Word не создал PDF из ODT.' });
-      }
-    }
-    const presentationPdfEngine = resolvePresentationPdfEngine({
-      libreOffice: libreOffice.available,
-      wordSelected: engine === 'word',
+  const resultsById = new Map();
+  const wordInputs = [];
+  const odtInputs = [];
+  const presentationInputs = [];
+  for (const input of inputs) {
+    const extension = path.extname(input.filename).toLowerCase().slice(1);
+    const selectedConverter = resolvePdfConversionEngine({
+      engine: 'office',
+      extension,
+      word: word.available,
       powerPoint: powerPoint.available,
     });
-    if (presentationInputs.length && presentationPdfEngine === 'powerpoint') {
-      for (const result of await convertBatchBuffersToPowerPointPdfs(presentationInputs, { signal })) {
-        resultsById.set(result.id, result);
-      }
-    } else {
-      for (const input of presentationInputs) {
-        resultsById.set(input.id, {
-          id: input.id,
-          pdf: null,
-          error: 'Для PDF презентаций при отсутствии LibreOffice установите Microsoft PowerPoint.',
-        });
-      }
+    if (selectedConverter === 'word' && extension === 'docx') wordInputs.push(input);
+    else if (selectedConverter === 'word' && extension === 'odt') odtInputs.push(input);
+    else if (selectedConverter === 'powerpoint') presentationInputs.push(input);
+    else {
+      const missingComponent = ['docx', 'odt'].includes(extension)
+        ? 'Microsoft Word не найден. Выбран Microsoft Office; LibreOffice использоваться не будет.'
+        : PRESENTATION_EXTENSIONS.includes(extension)
+          ? 'Microsoft PowerPoint не найден. Выбран Microsoft Office; LibreOffice использоваться не будет.'
+          : 'Для этого типа файла выбранный движок не поддерживается.';
+      resultsById.set(input.id, { id: input.id, pdf: null, error: missingComponent });
     }
-    for (const input of unsupportedInputs) {
+  }
+
+  if (wordInputs.length) {
+    for (const result of await convertBatchBuffersToWordPdfs(wordInputs, { signal, diagnosticId })) {
+      resultsById.set(result.id, result);
+    }
+  }
+
+  for (const input of odtInputs) {
+    try {
+      const docx = await convertBufferToDocxWithWord(input.buffer, input.filename, { signal, diagnosticId });
+      const pdf = await convertBufferToWordPdf(docx, 'converted.docx', { signal, diagnosticId });
+      resultsById.set(input.id, { id: input.id, pdf, error: null });
+    } catch (error) {
+      if (signal?.aborted) throw error;
       resultsById.set(input.id, {
         id: input.id,
         pdf: null,
-        error: 'Для этого типа файла выбранный PDF-движок не поддерживается.',
+        error: error.message || 'Microsoft Word не создал PDF из ODT.',
       });
+    }
+  }
+
+  if (presentationInputs.length) {
+    for (const result of await convertBatchBuffersToPowerPointPdfs(presentationInputs, { signal })) {
+      resultsById.set(result.id, result);
     }
   }
 
   return inputs.map((input) => resultsById.get(input.id) || {
     id: input.id,
     pdf: null,
-    error: 'Для этого типа файла выбранный PDF-движок не поддерживается.',
+    error: 'Для этого типа файла выбранный движок не поддерживается.',
   });
 }
 
@@ -1186,30 +1242,33 @@ export function localOfficeApi() {
       const [office, word, powerPoint] = await Promise.all([
         findLibreOffice(refresh), findMicrosoftWord(refresh), findMicrosoftPowerPoint(refresh),
       ]);
-      const docxEngine = resolveDocxConversionEngine({ libreOffice: office.available, word: word.available });
-      const presentationPdfEngine = resolvePresentationPdfEngine({
-        libreOffice: office.available,
-        wordSelected: word.available,
-        powerPoint: powerPoint.available,
-      });
+      const docxEngines = {
+        libreoffice: resolveDocxConversionEngine({ engine: 'libreoffice', libreOffice: office.available }) === 'libreoffice',
+        word: resolveDocxConversionEngine({ engine: 'office', word: word.available }) === 'word',
+      };
+      const presentationEngines = {
+        libreoffice: resolvePresentationPdfEngine({ engine: 'libreoffice', libreOffice: office.available }) === 'libreoffice',
+        powerpoint: resolvePresentationPdfEngine({ engine: 'office', powerPoint: powerPoint.available }) === 'powerpoint',
+      };
+      const missingComponents = [
+        !office.available ? 'LibreOffice не найден' : '',
+        !word.available ? 'Microsoft Word не найден (нужен для DOC/ODT и PDF документов)' : '',
+        !powerPoint.available ? 'Microsoft PowerPoint не найден (нужен для PDF презентаций в режиме Microsoft Office)' : '',
+      ].filter(Boolean);
       logOfficeDiagnostic(diagnosticId, `route=capabilities stage=request-done elapsed_ms=${elapsedOfficeDiagnosticMs(capabilitiesStartedAt)} libreoffice=${office.available} word=${word.available} powerpoint=${powerPoint.available}`);
       sendJson(response, 200, {
         pdfExport: office.available,
-        presentationPdf: Boolean(presentationPdfEngine),
-        docxConversion: Boolean(docxEngine),
-        docxEngines: { libreoffice: office.available, word: word.available },
+        presentationPdf: presentationEngines.libreoffice || presentationEngines.powerpoint,
+        docxConversion: docxEngines.libreoffice || docxEngines.word,
+        docxEngines,
         pdfEngines: { libreoffice: office.available, word: word.available, powerpoint: powerPoint.available },
+        presentationEngines,
+        engineChoices: {
+          libreoffice: isOfficeEngineAvailable({ libreOffice: office.available }, 'libreoffice'),
+          office: isOfficeEngineAvailable({ word: word.available, powerPoint: powerPoint.available }, 'office'),
+        },
         markOfWebUnblock: isWindows,
-        engine: office.available ? 'LibreOffice' : word.available ? 'Microsoft Word' : null,
-        hint: office.available
-          ? null
-          : word.available && powerPoint.available
-            ? 'LibreOffice не найден: Microsoft Word выполняет PDF документов и DOC/ODT → DOCX, а Microsoft PowerPoint — PDF презентаций.'
-            : word.available
-              ? 'LibreOffice не найден: Microsoft Word доступен для PDF документов и DOC/ODT → DOCX. Для PDF презентаций установите Microsoft PowerPoint.'
-              : powerPoint.available
-                ? 'LibreOffice и Microsoft Word не найдены. PowerPoint обнаружен, но для PDF-маршрутизации через него нужен выбранный Microsoft Word; установите Word или LibreOffice.'
-                : 'Microsoft Word и LibreOffice не найдены. Установите LibreOffice либо Microsoft Word; для PDF презентаций без LibreOffice понадобится Microsoft PowerPoint.',
+        hint: missingComponents.length ? missingComponents.join('. ') + '.' : null,
       });
       return;
     }
@@ -1263,27 +1322,40 @@ export function localOfficeApi() {
     if (url.pathname === '/api/convert-to-docx' && request.method === 'POST') {
       const diagnosticId = getOfficeDiagnosticId(request);
       const requestStartedAt = performance.now();
+      const requestedEngine = url.searchParams.get('engine');
+      const selectedEngine = normalizePdfEngine(requestedEngine);
+      const engine = selectedEngine === 'office' ? 'word' : selectedEngine;
       const filename = cleanFilename(url.searchParams.get('filename') || 'document.doc');
       const extension = path.extname(filename).toLowerCase().slice(1);
       let diagnosticStage = 'engine-detection';
-      logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-start format=${extension || 'unknown'}`);
+      logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=request-start engine=${engine || 'unknown'} format=${extension || 'unknown'}`);
+      if (!engine) {
+        sendJson(response, 400, { error: engineSelectionError(requestedEngine) });
+        return;
+      }
       if (!WORD_DOCX_CONVERSION_EXTENSIONS.includes(extension)) {
         logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
         sendJson(response, 400, { error: 'Для преобразования в DOCX поддерживаются форматы DOC и ODT.' });
         return;
       }
       const engineDetectionStartedAt = performance.now();
-      const office = await findLibreOffice();
+      let office = { available: false, executable: null };
+      let word = { available: false };
+      if (engine === 'libreoffice') office = await findLibreOffice();
+      else word = await findMicrosoftWord();
       if (response.destroyed) return;
-      const word = office.available ? { available: false } : await findMicrosoftWord();
-      if (response.destroyed) return;
-      const engine = resolveDocxConversionEngine({ libreOffice: office.available, word: word.available });
-      if (!engine) {
-        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
-        sendJson(response, 503, { error: 'Для преобразования DOC и ODT в DOCX нужен LibreOffice или Microsoft Word. Установите один из них на компьютере, где запущено приложение.' });
+      const conversionEngine = resolveDocxConversionEngine({
+        engine,
+        libreOffice: office.available,
+        word: word.available,
+      });
+      if (!conversionEngine) {
+        logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${engine}`);
+        const engineName = engine === 'word' ? 'Microsoft Word' : 'LibreOffice';
+        sendJson(response, 503, { error: `${engineName} выбран для DOC/ODT → DOCX, но не найден. Автоматического перехода на другой движок нет.` });
         return;
       }
-      logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${engine}`);
+      logOfficeDiagnostic(diagnosticId, `route=docx-conversion stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${conversionEngine}`);
       const controller = new AbortController();
       const abortIfDisconnected = () => {
         if (!response.writableEnded && !controller.signal.aborted) {
@@ -1325,7 +1397,7 @@ export function localOfficeApi() {
           'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           'content-length': docx.length,
           'cache-control': 'no-store',
-          'x-conversion-engine': engine === 'word' ? 'Microsoft Word' : 'LibreOffice',
+          'x-conversion-engine': conversionEngine === 'word' ? 'Microsoft Word' : 'LibreOffice',
           'access-control-allow-origin': '*',
         });
         response.end(docx);
@@ -1344,29 +1416,18 @@ export function localOfficeApi() {
     if (url.pathname === '/api/convert-to-pdf-batch' && request.method === 'POST') {
       const diagnosticId = getOfficeDiagnosticId(request);
       const requestStartedAt = performance.now();
-      const engine = url.searchParams.get('engine') === 'word' ? 'word' : 'libreoffice';
-      let diagnosticStage = 'engine-detection';
-      logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-start engine=${engine}`);
-      let office = null;
-      const engineDetectionStartedAt = performance.now();
-      if (engine === 'libreoffice') {
-        office = await findLibreOffice();
-        if (response.destroyed) return;
-        if (!office.available) {
-          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
-          sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
-          return;
-        }
-      } else {
-        const word = await findMicrosoftWord();
-        if (response.destroyed) return;
-        if (!word.available) {
-          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
-          sendJson(response, 503, { error: 'Microsoft Word не найден. Установите его на компьютере, где запущено приложение.' });
-          return;
-        }
+      const requestedEngine = url.searchParams.get('engine');
+      const selectedEngine = normalizePdfEngine(requestedEngine);
+      const engine = selectedEngine === 'office' ? 'word' : selectedEngine;
+      let diagnosticStage = 'request-validation';
+      logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=request-start engine=${engine || 'unknown'}`);
+      if (!engine) {
+        sendJson(response, 400, { error: engineSelectionError(requestedEngine) });
+        return;
       }
-      logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
+      let office = { available: false, executable: null };
+      let word = { available: false };
+      let powerPoint = { available: false };
       const controller = new AbortController();
       const abortIfDisconnected = () => {
         if (!response.writableEnded && !controller.signal.aborted) {
@@ -1434,22 +1495,29 @@ export function localOfficeApi() {
         }
         logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=input-zip-extract-done elapsed_ms=${elapsedOfficeDiagnosticMs(extractStartedAt)} file_count=${inputs.length} uncompressed_bytes=${extractedSize}`);
 
-        let powerPoint = { available: false };
-        if (engine === 'word' && inputs.some((input) => path.extname(input.filename).toLowerCase() !== '.docx')) {
-          diagnosticStage = 'secondary-engine-detection';
-          const secondaryDetectionStartedAt = performance.now();
+        diagnosticStage = 'engine-detection';
+        const engineDetectionStartedAt = performance.now();
+        if (engine === 'libreoffice') {
           office = await findLibreOffice();
-          if (!office.available && inputs.some((input) => PRESENTATION_EXTENSIONS.includes(path.extname(input.filename).toLowerCase().slice(1)))) {
-            powerPoint = await findMicrosoftPowerPoint();
+          if (!office.available) {
+            throw Object.assign(
+              new Error('LibreOffice выбран, но не найден. Автоматического перехода на Microsoft Office нет.'),
+              { statusCode: 503 },
+            );
           }
-          logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=secondary-engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(secondaryDetectionStartedAt)} libreoffice=${office.available} powerpoint=${powerPoint.available}`);
+        } else {
+          const extensions = inputs.map((input) => path.extname(input.filename).toLowerCase().slice(1));
+          if (extensions.some((extension) => ['docx', 'odt'].includes(extension))) word = await findMicrosoftWord();
+          if (extensions.some((extension) => PRESENTATION_EXTENSIONS.includes(extension))) powerPoint = await findMicrosoftPowerPoint();
         }
+        if (response.destroyed) return;
+        logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${engine} libreoffice=${office.available} word=${word.available} powerpoint=${powerPoint.available}`);
         diagnosticStage = 'conversion';
         const conversionStartedAt = performance.now();
         logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=conversion-start file_count=${inputs.length} uncompressed_bytes=${extractedSize}`);
         const converted = await convertBatchBuffersToPdfsWithEngine(
           inputs,
-          { engine, libreOffice: office || { available: false, executable: null }, powerPoint },
+          { engine, libreOffice: office, word, powerPoint },
           { signal: controller.signal, diagnosticId },
         );
         logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=conversion-done elapsed_ms=${elapsedOfficeDiagnosticMs(conversionStartedAt)} success_count=${converted.filter((result) => result.pdf).length} failure_count=${converted.filter((result) => !result.pdf).length}`);
@@ -1471,16 +1539,13 @@ export function localOfficeApi() {
         logOfficeDiagnostic(diagnosticId, `route=pdf-batch stage=output-zip-done elapsed_ms=${elapsedOfficeDiagnosticMs(outputZipStartedAt)} zip_bytes=${output.length}`);
         if (controller.signal.aborted || response.destroyed) return;
         const conversionEngines = new Set();
-        if (engine === 'libreoffice') conversionEngines.add('LibreOffice');
-        else {
-          const extensions = inputs.map((input) => path.extname(input.filename).toLowerCase().slice(1));
-          if (extensions.includes('docx') || (!office?.available && extensions.includes('odt'))) {
+        const extensions = inputs.map((input) => path.extname(input.filename).toLowerCase().slice(1));
+        if (engine === 'libreoffice' && office.available) conversionEngines.add('LibreOffice');
+        if (engine === 'word') {
+          if (word.available && extensions.some((extension) => ['docx', 'odt'].includes(extension))) {
             conversionEngines.add('Microsoft Word');
           }
-          if (office?.available && extensions.some((extension) => extension !== 'docx')) {
-            conversionEngines.add('LibreOffice');
-          }
-          if (!office?.available && powerPoint.available && extensions.some((extension) => PRESENTATION_EXTENSIONS.includes(extension))) {
+          if (powerPoint.available && extensions.some((extension) => PRESENTATION_EXTENSIONS.includes(extension))) {
             conversionEngines.add('Microsoft PowerPoint');
           }
         }
@@ -1508,56 +1573,48 @@ export function localOfficeApi() {
     if (url.pathname === '/api/convert-to-pdf' && request.method === 'POST') {
       const diagnosticId = getOfficeDiagnosticId(request);
       const requestStartedAt = performance.now();
-      const engine = url.searchParams.get('engine') === 'word' ? 'word' : 'libreoffice';
+      const requestedEngine = url.searchParams.get('engine');
+      const selectedEngine = normalizePdfEngine(requestedEngine);
+      const engine = selectedEngine === 'office' ? 'word' : selectedEngine;
       const filename = cleanFilename(url.searchParams.get('filename'));
       const extension = path.extname(filename).toLowerCase();
       let diagnosticStage = 'engine-detection';
-      logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-start engine=${engine} format=${extension.slice(1) || 'unknown'}`);
+      logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=request-start engine=${engine || 'unknown'} format=${extension.slice(1) || 'unknown'}`);
+      if (!engine) {
+        sendJson(response, 400, { error: engineSelectionError(requestedEngine) });
+        return;
+      }
+      if (!LIBREOFFICE_PDF_EXTENSIONS.includes(extension.slice(1))) {
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
+        sendJson(response, 400, { error: 'Поддерживаются только DOCX, ODT, ODP, PPTX и PPT.' });
+        return;
+      }
       const engineDetectionStartedAt = performance.now();
       let office = { available: false, executable: null };
+      let word = { available: false };
       let powerPoint = { available: false };
-      if (engine === 'word') {
-        const supportedWordExtensions = new Set(['.docx', '.odt', ...PRESENTATION_EXTENSIONS.map((item) => `.${item}`)]);
-        if (!supportedWordExtensions.has(extension)) {
-          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
-          sendJson(response, 400, { error: 'Microsoft Office поддерживает PDF для DOCX, ODT, PPT, PPTX и ODP.' });
-          return;
-        }
-        const word = await findMicrosoftWord();
-        if (response.destroyed) return;
-        if (!word.available) {
-          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
-          sendJson(response, 503, { error: 'Microsoft Word не найден. Установите его на компьютере, где запущено приложение.' });
-          return;
-        }
-        if (extension !== '.docx') {
-          office = await findLibreOffice();
-          if (response.destroyed) return;
-          if (!office.available && PRESENTATION_EXTENSIONS.includes(extension.slice(1))) {
-            powerPoint = await findMicrosoftPowerPoint();
-            if (response.destroyed) return;
-            if (!powerPoint.available) {
-              logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
-              sendJson(response, 503, { error: 'Для PDF презентаций при отсутствии LibreOffice нужен Microsoft PowerPoint.' });
-              return;
-            }
-          }
-        }
-      } else {
-        if (!LIBREOFFICE_PDF_EXTENSIONS.includes(extension.slice(1))) {
-          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=unsupported-format elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
-          sendJson(response, 400, { error: 'Поддерживаются только DOCX, ODT, ODP, PPTX и PPT.' });
-          return;
-        }
-        office = await findLibreOffice();
-        if (response.destroyed) return;
-        if (!office.available) {
-          logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
-          sendJson(response, 503, { error: 'LibreOffice не найден. Установите его на компьютер, где запущено приложение.' });
-          return;
-        }
+      if (engine === 'libreoffice') office = await findLibreOffice();
+      else if (['.docx', '.odt'].includes(extension)) word = await findMicrosoftWord();
+      else powerPoint = await findMicrosoftPowerPoint();
+      if (response.destroyed) return;
+      const conversionEngine = resolvePdfConversionEngine({
+        engine,
+        extension,
+        libreOffice: office.available,
+        word: word.available,
+        powerPoint: powerPoint.available,
+      });
+      if (!conversionEngine) {
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-unavailable elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${engine}`);
+        const message = engine === 'libreoffice'
+          ? 'LibreOffice выбран, но не найден. Автоматического перехода на Microsoft Office нет.'
+          : ['.docx', '.odt'].includes(extension)
+            ? 'Microsoft Word не найден. Выбран Microsoft Office; LibreOffice использоваться не будет.'
+            : 'Microsoft PowerPoint не найден. Выбран Microsoft Office; LibreOffice использоваться не будет.';
+        sendJson(response, 503, { error: message });
+        return;
       }
-      logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)}`);
+      logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=engine-detection-done elapsed_ms=${elapsedOfficeDiagnosticMs(engineDetectionStartedAt)} engine=${conversionEngine}`);
       const controller = new AbortController();
       const abortIfDisconnected = () => {
         if (!response.writableEnded && !controller.signal.aborted) {
@@ -1587,25 +1644,22 @@ export function localOfficeApi() {
         diagnosticStage = 'conversion';
         const conversionStartedAt = performance.now();
         let pdf;
-        let conversionEngine;
-        if (engine === 'word' && extension === '.docx') {
-          pdf = await convertBufferToWordPdf(body, filename, { signal: controller.signal, diagnosticId });
-          conversionEngine = 'Microsoft Word';
-        } else if (engine === 'word' && office.available) {
+        if (conversionEngine === 'libreoffice') {
           pdf = await convertBufferToPdf(body, filename, office.executable, { signal: controller.signal });
-          conversionEngine = 'LibreOffice';
-        } else if (engine === 'word' && extension === '.odt') {
+        } else if (conversionEngine === 'word' && extension === '.docx') {
+          pdf = await convertBufferToWordPdf(body, filename, { signal: controller.signal, diagnosticId });
+        } else if (conversionEngine === 'word' && extension === '.odt') {
           const docx = await convertBufferToDocxWithWord(body, filename, { signal: controller.signal, diagnosticId });
           pdf = await convertBufferToWordPdf(docx, 'converted.docx', { signal: controller.signal, diagnosticId });
-          conversionEngine = 'Microsoft Word';
-        } else if (engine === 'word' && PRESENTATION_EXTENSIONS.includes(extension.slice(1))) {
+        } else if (conversionEngine === 'powerpoint') {
           pdf = await convertBufferToPowerPointPdf(body, filename, { signal: controller.signal });
-          conversionEngine = 'Microsoft PowerPoint';
         } else {
-          pdf = await convertBufferToPdf(body, filename, office.executable, { signal: controller.signal });
-          conversionEngine = 'LibreOffice';
+          throw new Error('Для этого типа файла выбранный движок не поддерживается.');
         }
-        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=conversion-done elapsed_ms=${elapsedOfficeDiagnosticMs(conversionStartedAt)} conversion_engine=${conversionEngine} pdf_bytes=${pdf.length}`);
+        const conversionEngineLabel = conversionEngine === 'word'
+          ? 'Microsoft Word'
+          : conversionEngine === 'powerpoint' ? 'Microsoft PowerPoint' : 'LibreOffice';
+        logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=conversion-done elapsed_ms=${elapsedOfficeDiagnosticMs(conversionStartedAt)} conversion_engine=${conversionEngineLabel} pdf_bytes=${pdf.length}`);
         if (controller.signal.aborted || response.destroyed) {
           logOfficeDiagnostic(diagnosticId, `route=pdf-single stage=client-disconnected failed_stage=${diagnosticStage} elapsed_ms=${elapsedOfficeDiagnosticMs(requestStartedAt)}`);
           return;
@@ -1615,7 +1669,7 @@ export function localOfficeApi() {
           'content-type': 'application/pdf',
           'content-length': pdf.length,
           'cache-control': 'no-store',
-          'x-conversion-engine': conversionEngine,
+          'x-conversion-engine': conversionEngineLabel,
           'access-control-allow-origin': '*',
         });
         response.end(pdf);
