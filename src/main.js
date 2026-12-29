@@ -71,6 +71,8 @@ const state = {
   markOfWebStatus: '',
   markOfWebStatusError: false,
   conditionValuesScanRunning: false,
+  reopenPlacementRulesAfterConditionCell: false,
+  collectPlacementValuesAfterConditionCell: false,
   conditionValuesScanStatus: '',
   conditionValuesScanError: false,
   pdfEngine: null,
@@ -242,7 +244,10 @@ const elements = {
   placementRulesDialog: $('#placementRulesDialog'),
   closePlacementRulesDialog: $('#closePlacementRulesDialog'),
   donePlacementRulesButton: $('#donePlacementRulesButton'),
+  choosePlacementValuesCellButton: $('#choosePlacementValuesCellButton'),
+  placementValuesCellHint: $('#placementValuesCellHint'),
   collectPlacementValuesButton: $('#collectPlacementValuesButton'),
+  placementValuesScanHint: $('#placementValuesScanHint'),
   placementValuesScanStatus: $('#placementValuesScanStatus'),
   placementFallbackAsset: $('#placementFallbackAsset'),
   placementRuleList: $('#placementRuleList'),
@@ -1324,6 +1329,8 @@ function chooseConditionCell(target) {
   const anchor = makeConditionCellAnchor(target.tableIndex, target.rowIndex, target.cellIndex, 'explicit');
   if (!isConditionalPlacement(placement) || !anchor) {
     state.conditionCellSelectionMode = false;
+    state.reopenPlacementRulesAfterConditionCell = false;
+    state.collectPlacementValuesAfterConditionCell = false;
     removePdfCellSelectionOverlay();
     refreshCellAnchorClasses();
     updateTableAnchorControls();
@@ -1340,6 +1347,13 @@ function chooseConditionCell(target) {
   showToast(anchor.sampleText
     ? `Для этой позиции выбрана ячейка ФИО: «${anchor.sampleText.slice(0, 70)}».`
     : 'Ячейка ФИО для этой позиции выбрана, но в ней нет текста.');
+  if (state.reopenPlacementRulesAfterConditionCell) {
+    const shouldCollectValues = state.collectPlacementValuesAfterConditionCell;
+    state.reopenPlacementRulesAfterConditionCell = false;
+    state.collectPlacementValuesAfterConditionCell = false;
+    openPlacementRulesDialog();
+    if (shouldCollectValues) void collectUniquePlacementValues();
+  }
 }
 
 function chooseTableCell(target, cellElement, pageElement) {
@@ -1515,12 +1529,38 @@ function renderPlacementRulesDialog() {
   if (!placement || !isConditionalPlacement(placement)) return;
   const condition = ensurePlacementCondition(placement);
   const busy = state.processing || state.copyingFailedFiles || state.conditionValuesScanRunning;
+  const previewReadyForCellSelection = state.previewMode === 'pdf' && Boolean(state.pdfDocument)
+    && state.renderedPdfPageIndex === state.pageIndex && Boolean(state.wordAnalysis?.tables?.length)
+    && !state.tableTargetMappingError && !state.previewLoading && !state.pdfPageRendering;
   appendAssetOptions(elements.placementFallbackAsset, placement.assetId);
   elements.placementFallbackAsset.disabled = busy || state.assets.length === 0;
-  elements.collectPlacementValuesButton.disabled = busy || !state.wordFiles.length || !placement.conditionCellAnchor || !state.assets.length;
+  elements.choosePlacementValuesCellButton.disabled = busy || !previewReadyForCellSelection;
+  elements.choosePlacementValuesCellButton.textContent = placement.conditionCellAnchor
+    ? 'Выбрать другую ячейку ФИО'
+    : 'Выбрать ячейку ФИО';
+  elements.placementValuesCellHint.textContent = placement.conditionCellAnchor
+    ? `Источник выбран: таблица ${placement.conditionCellAnchor.tableIndex + 1}, строка ${placement.conditionCellAnchor.rowIndex + 1}, ячейка ${placement.conditionCellAnchor.cellIndex + 1}${placement.conditionCellAnchor.sampleText ? ` — «${placement.conditionCellAnchor.sampleText.slice(0, 80)}»` : ''}.`
+    : state.tableTargetMappingError
+      ? state.tableTargetMappingError
+      : previewReadyForCellSelection
+        ? 'Выберите ячейку с фамилией в точном PDF-предпросмотре.'
+        : 'Для выбора источника дождитесь готовности PDF-предпросмотра таблицы.';
+  elements.collectPlacementValuesButton.disabled = busy || !state.wordFiles.length || !state.assets.length;
+  elements.collectPlacementValuesButton.title = placement.conditionCellAnchor
+    ? 'Сканировать выбранную ячейку во всех Word-документах.'
+    : 'Сначала выберите ячейку ФИО; если нажать эту кнопку, сбор начнётся сразу после выбора.';
   elements.collectPlacementValuesButton.textContent = state.conditionValuesScanRunning
     ? 'Сканируем документы…'
-    : 'Собрать уникальные значения из ячейки';
+    : placement.conditionCellAnchor
+      ? 'Собрать уникальные значения из ячейки'
+      : 'Выбрать ячейку и собрать значения';
+  elements.placementValuesScanHint.textContent = !state.wordFiles.length
+    ? 'Сначала выберите папку с документами DOC/DOCX/ODT.'
+    : !state.assets.length
+      ? 'Добавьте изображение, которому будут назначены найденные значения.'
+      : placement.conditionCellAnchor
+        ? 'Сканирует выбранную ячейку во всех DOC/DOCX/ODT и добавляет непустые значения в список для назначения изображений.'
+        : 'При нажатии сначала откроется выбор ячейки ФИО; после выбора сканирование запустится автоматически.';
   elements.placementValuesScanStatus.hidden = !state.conditionValuesScanStatus;
   elements.placementValuesScanStatus.textContent = state.conditionValuesScanStatus;
   elements.placementValuesScanStatus.dataset.error = String(state.conditionValuesScanError);
@@ -1594,6 +1634,31 @@ function openPlacementRulesDialog() {
   if (!elements.placementRulesDialog.open) elements.placementRulesDialog.showModal();
 }
 
+async function choosePlacementValuesCellFromDialog(collectAfterSelection = false) {
+  const placement = getSelectedPlacement();
+  if (!placement || !isConditionalPlacement(placement)) return;
+  const canSelectConditionCell = state.previewMode === 'pdf' && Boolean(state.pdfDocument)
+    && state.renderedPdfPageIndex === state.pageIndex && Boolean(state.wordAnalysis?.tables?.length)
+    && !state.tableTargetMappingError && !state.previewLoading && !state.pdfPageRendering;
+  if (!canSelectConditionCell) {
+    setPlacementValuesScanStatus(state.tableTargetMappingError || 'Подготовьте точный PDF-предпросмотр и страницу с таблицей, затем повторите выбор.', true);
+    return;
+  }
+
+  state.reopenPlacementRulesAfterConditionCell = true;
+  state.collectPlacementValuesAfterConditionCell = collectAfterSelection;
+  elements.placementRulesDialog.close();
+  if (!state.conditionCellSelectionMode) {
+    const activated = await activateTableCellSelectionMode('condition');
+    if (!activated) {
+      state.reopenPlacementRulesAfterConditionCell = false;
+      state.collectPlacementValuesAfterConditionCell = false;
+      openPlacementRulesDialog();
+      setPlacementValuesScanStatus('Не удалось показать контуры ячеек на этой PDF-странице. Перейдите на страницу с таблицей и повторите выбор.', true);
+    }
+  }
+}
+
 function addPlacementRule() {
   const placement = getSelectedPlacement();
   if (!placement || !isConditionalPlacement(placement)) return;
@@ -1619,7 +1684,7 @@ async function collectUniquePlacementValues() {
   const placement = getSelectedPlacement();
   if (!placement || !isConditionalPlacement(placement)) return;
   if (!placement.conditionCellAnchor) {
-    setPlacementValuesScanStatus('Сначала выберите ячейку с ФИО внизу предпросмотра.', true);
+    await choosePlacementValuesCellFromDialog(true);
     return;
   }
   if (!state.wordFiles.length) {
@@ -1724,7 +1789,12 @@ function updatePlacementElement(element, placement, pageRect) {
 
 function removePlacement(placementId) {
   state.placements = state.placements.filter((placement) => placement.id !== placementId);
-  if (state.selectedPlacementId === placementId) state.selectedPlacementId = null;
+  if (state.selectedPlacementId === placementId) {
+    state.selectedPlacementId = null;
+    state.reopenPlacementRulesAfterConditionCell = false;
+    state.collectPlacementValuesAfterConditionCell = false;
+    state.conditionCellSelectionMode = false;
+  }
   invalidateResults();
   renderPlacementOverlays();
   updatePlacementTools();
@@ -1969,6 +2039,8 @@ function setSampleFile(file) {
   state.selectedPlacementId = null;
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
+  state.reopenPlacementRulesAfterConditionCell = false;
+  state.collectPlacementValuesAfterConditionCell = false;
   state.selectedCellAnchor = null;
   state.tableTargetMappingError = null;
   elements.docxStyles.replaceChildren();
@@ -3558,34 +3630,36 @@ async function processBatch() {
 }
 
 async function activateTableCellSelectionMode(mode) {
-  if (state.processing || state.copyingFailedFiles) return;
+  if (state.processing || state.copyingFailedFiles) return false;
   if (state.previewLoading || state.pdfPageRendering) {
     showToast('Дождитесь завершения точного предпросмотра текущей страницы.', 'info');
-    return;
+    return false;
   }
   const targetSelection = mode === 'target';
   if (!targetSelection && !isConditionalPlacement(getSelectedPlacement())) {
     showToast('Выберите условное размещение перед выбором ячейки ФИО.', 'error');
-    return;
+    return false;
   }
   const active = targetSelection ? state.cellSelectionMode : state.conditionCellSelectionMode;
   if (active) {
+    state.reopenPlacementRulesAfterConditionCell = false;
+    state.collectPlacementValuesAfterConditionCell = false;
     state.cellSelectionMode = false;
     state.conditionCellSelectionMode = false;
     refreshPdfCellSelectionOverlay();
     refreshCellAnchorClasses();
     updateTableAnchorControls();
-    return;
+    return false;
   }
-  if (!state.sampleFile || !state.wordAnalysis?.tables?.length) return;
+  if (!state.sampleFile || !state.wordAnalysis?.tables?.length) return false;
   if (state.previewMode !== 'pdf' || !state.pdfDocument || state.renderedPdfPageIndex !== state.pageIndex) {
     showToast('Выбор ячейки станет доступен после подготовки точного PDF-просмотра.', 'info');
-    return;
+    return false;
   }
   if (state.tableTargetMappingError) {
     showToast(state.tableTargetMappingError, 'error');
     updateTableAnchorControls();
-    return;
+    return false;
   }
 
   state.cellSelectionMode = targetSelection;
@@ -3595,9 +3669,11 @@ async function activateTableCellSelectionMode(mode) {
     state.conditionCellSelectionMode = false;
     refreshPdfCellSelectionOverlay();
     showToast('На этой PDF-странице не удалось сопоставить ячейки с таблицей DOCX.', 'error');
+    return false;
   }
   refreshCellAnchorClasses();
   updateTableAnchorControls();
+  return true;
 }
 
 async function toggleCellSelectionMode() {
@@ -3671,6 +3747,7 @@ function attachEvents() {
     if (placement.mode === 'condition') openPlacementRulesDialog();
   });
   elements.placementConditionSettingsButton.addEventListener('click', openPlacementRulesDialog);
+  elements.choosePlacementValuesCellButton.addEventListener('click', () => { void choosePlacementValuesCellFromDialog(false); });
   elements.placementFallbackAsset.addEventListener('change', () => {
     const placement = getSelectedPlacement();
     if (!placement || !isConditionalPlacement(placement)) return;
