@@ -25,9 +25,9 @@ import { getPlacementGeometryForAsset } from './placement-geometry.js';
 import {
   buildPdfTextAnchorIndex,
   findUniqueTextBounds,
-  fitAffineOverlayAlignment,
   normalizeOverlayAnchorText,
 } from './pdf-overlay-alignment.js';
+import { fitPdfTableOverlayAlignment } from './pdf-table-alignment.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -46,7 +46,6 @@ const state = {
   placementSourceFiles: new Map(),
   previewAssetByPlacement: new Map(),
   selectedPlacementId: null,
-  pdfOverlayAdjustments: new WeakMap(),
   cellSelectionMode: false,
   conditionCellSelectionMode: false,
   selectedCellAnchor: null,
@@ -120,7 +119,7 @@ const state = {
 const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const PREVIEW_PDF_TIMEOUT_MS = 90_000;
-const DEFAULT_PDF_OVERLAY_ADJUSTMENT = Object.freeze({ offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1 });
+const PDF_TABLE_ALIGNMENT_ERROR = 'Не удалось надёжно совместить таблицу DOCX с этой PDF-страницей по текстовым якорям. Проверьте, что PDF соответствует этому DOCX и содержит извлекаемый текст.';
 const pdfPreviewDiagnosticsEnabled = import.meta.env.VITE_PDF_PREVIEW_DIAGNOSTICS === '1';
 const PDF_IMAGE_OPERATOR_NAMES = [
   'paintImageMaskXObject',
@@ -272,16 +271,6 @@ const elements = {
   placementWidth: $('#placementWidth'),
   placementWidthLabel: $('#placementWidthLabel'),
   deletePlacementButton: $('#deletePlacementButton'),
-  pdfOverlayCalibrationControls: $('#pdfOverlayCalibrationControls'),
-  pdfOverlayOffsetX: $('#pdfOverlayOffsetX'),
-  pdfOverlayOffsetXLabel: $('#pdfOverlayOffsetXLabel'),
-  pdfOverlayOffsetY: $('#pdfOverlayOffsetY'),
-  pdfOverlayOffsetYLabel: $('#pdfOverlayOffsetYLabel'),
-  pdfOverlayScaleX: $('#pdfOverlayScaleX'),
-  pdfOverlayScaleXLabel: $('#pdfOverlayScaleXLabel'),
-  pdfOverlayScaleY: $('#pdfOverlayScaleY'),
-  pdfOverlayScaleYLabel: $('#pdfOverlayScaleYLabel'),
-  resetPdfOverlayCalibrationButton: $('#resetPdfOverlayCalibrationButton'),
   placementCount: $('#placementCount'),
   runHint: $('#runHint'),
   processButton: $('#processButton'),
@@ -1130,7 +1119,6 @@ function refreshCellAnchorClasses() {
 
 function updateTableAnchorControls() {
   const hasTables = Boolean(state.sampleFile && state.wordAnalysis?.tables?.length);
-  updatePdfOverlayCalibrationVisibility();
   const selectedPlacement = getSelectedPlacement();
   const hasSelectedConditionalPlacement = isConditionalPlacement(selectedPlacement);
   const conditionCellAnchor = selectedPlacement?.conditionCellAnchor || null;
@@ -1148,7 +1136,7 @@ function updateTableAnchorControls() {
     ? 'Отменить выбор'
     : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
   elements.tableAnchorButton.title = state.previewMode === 'pdf'
-    ? 'Точная PDF-страница остаётся на экране; поверх неё включаются контуры ячеек DOCX для выбора цели.'
+    ? 'Структура DOCX автоматически совмещается с координатами уникального текста PDF отдельно для каждой таблицы.'
     : 'Выбрать ячейку, куда будут привязаны изображения.';
 
   const status = state.tableTargetMappingError
@@ -1210,6 +1198,7 @@ function mapPreviewTableCells() {
   for (let tableIndex = 0; tableIndex < sourceTables.length; tableIndex += 1) {
     const sourceTable = sourceTables[tableIndex];
     const previewTable = previewTables[tableIndex];
+    previewTable.dataset.tableIndex = String(tableIndex);
     // docx-preview emits auto layout for fixed OOXML tables; keep the source grid widths in the overlay.
     if (sourceTable.layout === 'fixed') previewTable.style.tableLayout = 'fixed';
     const previewRows = Array.from(previewTable.rows);
@@ -1274,127 +1263,88 @@ function getTextRangeBounds(element) {
   };
 }
 
-function estimatePdfOverlayAlignment(page, overlayRect, paperWidth, paperHeight) {
-  // Use unique, long cell paragraphs only; reject an axis unless at least 80% of anchors agree.
+function rootTableForCell(cell) {
+  let table = cell.closest('table');
+  while (table?.parentElement?.closest('table')) table = table.parentElement.closest('table');
+  return table;
+}
+
+function estimatePdfTableOverlayAlignments(page, overlayRect, paperWidth, paperHeight) {
   const pdfTextIndex = state.pdfPageTextIndex;
   if (!pdfTextIndex || pdfTextIndex.pageIndex !== state.pageIndex
-    || !pdfTextIndex.pageSize?.width || !pdfTextIndex.pageSize?.height || !pdfTextIndex.characterBounds?.length) return null;
+    || !pdfTextIndex.pageSize?.width || !pdfTextIndex.pageSize?.height
+    || !pdfTextIndex.characterBounds?.length) return new Map();
 
   const displayScaleX = paperWidth / pdfTextIndex.pageSize.width;
   const displayScaleY = paperHeight / pdfTextIndex.pageSize.height;
   if (!Number.isFinite(displayScaleX) || displayScaleX <= 0
-    || !Number.isFinite(displayScaleY) || displayScaleY <= 0) return null;
-  const paragraphCandidates = [];
+    || !Number.isFinite(displayScaleY) || displayScaleY <= 0) return new Map();
+
+  const tables = Array.from(page.querySelectorAll('table[data-table-index]'))
+    .filter((table) => !table.parentElement?.closest('table'));
   const paragraphCounts = new Map();
-  for (const cell of page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]')) {
-    for (const paragraph of cell.querySelectorAll('p')) {
-      if (paragraph.closest('td, th') !== cell) continue;
-      const text = normalizeOverlayAnchorText(paragraph.textContent);
-      if (text.length < 12) continue;
-      paragraphCandidates.push({ paragraph, text });
-      paragraphCounts.set(text, (paragraphCounts.get(text) || 0) + 1);
+  const paragraphsByTable = new Map(tables.map((table) => [table, []]));
+  for (const table of tables) {
+    for (const cell of table.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]')) {
+      for (const paragraph of cell.querySelectorAll('p')) {
+        if (paragraph.closest('td, th') !== cell) continue;
+        const text = normalizeOverlayAnchorText(paragraph.textContent);
+        if (text.length < 8) continue;
+        paragraphsByTable.get(table).push({ paragraph, text });
+        paragraphCounts.set(text, (paragraphCounts.get(text) || 0) + 1);
+      }
     }
   }
 
-  const horizontalPoints = [];
-  const verticalPoints = [];
-  for (const { paragraph, text } of paragraphCandidates) {
-    if (paragraphCounts.get(text) !== 1) continue;
-    const pdfBounds = findUniqueTextBounds(
-      pdfTextIndex.text,
-      pdfTextIndex.characterBounds,
-      text,
-      12,
-    );
-    if (!pdfBounds) continue;
-    const previewBounds = getTextRangeBounds(paragraph);
-    if (!previewBounds) continue;
+  const alignments = new Map();
+  for (const table of tables) {
+    const anchors = [];
+    for (const { paragraph, text } of paragraphsByTable.get(table)) {
+      if (paragraphCounts.get(text) !== 1) continue;
+      const pdfBounds = findUniqueTextBounds(
+        pdfTextIndex.text,
+        pdfTextIndex.characterBounds,
+        text,
+        8,
+      );
+      if (!pdfBounds) continue;
+      const previewBounds = getTextRangeBounds(paragraph);
+      if (!previewBounds) continue;
 
-    const sourceX = (previewBounds.left - overlayRect.left) / displayScaleX;
-    const sourceY = ((previewBounds.top + previewBounds.bottom) / 2 - overlayRect.top) / displayScaleY;
-    const targetX = pdfBounds.left;
-    const targetY = (pdfBounds.top + pdfBounds.bottom) / 2;
-    if (sourceX >= -pdfTextIndex.pageSize.width * 0.05
-      && sourceX <= pdfTextIndex.pageSize.width * 1.05
-      && targetX >= 0 && targetX <= pdfTextIndex.pageSize.width) {
-      horizontalPoints.push({ source: sourceX, target: targetX });
+      const sourceX = (previewBounds.left - overlayRect.left) / displayScaleX;
+      const sourceY = ((previewBounds.top + previewBounds.bottom) / 2 - overlayRect.top) / displayScaleY;
+      const targetX = pdfBounds.left;
+      const targetY = (pdfBounds.top + pdfBounds.bottom) / 2;
+      if (sourceX < -pdfTextIndex.pageSize.width * 0.05
+        || sourceX > pdfTextIndex.pageSize.width * 1.05
+        || targetX < 0 || targetX > pdfTextIndex.pageSize.width
+        || sourceY < -pdfTextIndex.pageSize.height * 0.05
+        || sourceY > pdfTextIndex.pageSize.height * 1.05
+        || targetY < 0 || targetY > pdfTextIndex.pageSize.height) continue;
+      anchors.push({ sourceX, targetX, sourceY, targetY });
     }
-    if (sourceY >= -pdfTextIndex.pageSize.height * 0.05
-      && sourceY <= pdfTextIndex.pageSize.height * 1.05
-      && targetY >= 0 && targetY <= pdfTextIndex.pageSize.height) {
-      verticalPoints.push({ source: sourceY, target: targetY });
-    }
+
+    const alignment = fitPdfTableOverlayAlignment(anchors, pdfTextIndex.pageSize);
+    if (alignment.x || alignment.y) alignments.set(table, alignment);
   }
-
-  const fitAxis = (points, pageExtent) => fitAffineOverlayAlignment(points, {
-    minPointCount: 4,
-    minSourceRange: pageExtent * 0.25,
-    minSlope: 0.6,
-    maxSlope: 1.4,
-    maxRmse: Math.min(10, pageExtent * 0.015),
-    minInlierRatio: 0.8,
-  });
-  return {
-    x: fitAxis(horizontalPoints, pdfTextIndex.pageSize.width),
-    y: fitAxis(verticalPoints, pdfTextIndex.pageSize.height),
-  };
+  return alignments;
 }
 
-function getPdfOverlayAdjustment(file = state.sampleFile) {
-  if (!file) return { ...DEFAULT_PDF_OVERLAY_ADJUSTMENT };
-  return { ...DEFAULT_PDF_OVERLAY_ADJUSTMENT, ...(state.pdfOverlayAdjustments.get(file) || {}) };
-}
-
-function updatePdfOverlayCalibrationControlLabels() {
-  const adjustment = getPdfOverlayAdjustment();
-  const offsetX = Number(adjustment.offsetX) || 0;
-  const offsetY = Number(adjustment.offsetY) || 0;
-  const scaleX = Number(adjustment.scaleX) || 1;
-  const scaleY = Number(adjustment.scaleY) || 1;
-  elements.pdfOverlayOffsetX.value = String(offsetX);
-  elements.pdfOverlayOffsetXLabel.textContent = `${offsetX.toFixed(1)} pt`;
-  elements.pdfOverlayOffsetY.value = String(offsetY);
-  elements.pdfOverlayOffsetYLabel.textContent = `${offsetY.toFixed(1)} pt`;
-  elements.pdfOverlayScaleX.value = String(Math.round(scaleX * 100));
-  elements.pdfOverlayScaleXLabel.textContent = `${Math.round(scaleX * 100)}%`;
-  elements.pdfOverlayScaleY.value = String(Math.round(scaleY * 100));
-  elements.pdfOverlayScaleYLabel.textContent = `${Math.round(scaleY * 100)}%`;
-}
-
-function updatePdfOverlayCalibrationVisibility() {
-  elements.pdfOverlayCalibrationControls.hidden = state.previewMode !== 'pdf'
-    || !state.pdfDocument || !state.wordAnalysis?.tables?.length;
-  const disabled = state.processing || state.copyingFailedFiles || state.previewLoading || state.pdfPageRendering;
-  for (const control of [
-    elements.pdfOverlayOffsetX,
-    elements.pdfOverlayOffsetY,
-    elements.pdfOverlayScaleX,
-    elements.pdfOverlayScaleY,
-    elements.resetPdfOverlayCalibrationButton,
-  ]) control.disabled = disabled;
-  updatePdfOverlayCalibrationControlLabels();
-}
-
-function changePdfOverlayAdjustment(property, value) {
-  if (!state.sampleFile) return;
-  const adjustment = getPdfOverlayAdjustment();
-  adjustment[property] = value;
-  state.pdfOverlayAdjustments.set(state.sampleFile, adjustment);
-  updatePdfOverlayCalibrationControlLabels();
-  if (state.previewMode === 'pdf' && state.renderedPdfPageIndex === state.pageIndex) {
-    refreshPdfCellSelectionOverlay();
-    renderPlacementOverlays();
-  }
-}
-
-function resetPdfOverlayAdjustment() {
-  if (!state.sampleFile) return;
-  state.pdfOverlayAdjustments.delete(state.sampleFile);
-  updatePdfOverlayCalibrationControlLabels();
-  if (state.previewMode === 'pdf' && state.renderedPdfPageIndex === state.pageIndex) {
-    refreshPdfCellSelectionOverlay();
-    renderPlacementOverlays();
-  }
+function applyPdfTableOverlayAlignment(table, page, alignment, sourceSize, pdfPageSize, paperWidth, paperHeight) {
+  const pageRect = page.getBoundingClientRect();
+  const tableRect = table.getBoundingClientRect();
+  const baseScaleX = paperWidth / sourceSize.width;
+  const baseScaleY = paperHeight / sourceSize.height;
+  const tableLeft = (tableRect.left - pageRect.left) / baseScaleX;
+  const tableTop = (tableRect.top - pageRect.top) / baseScaleY;
+  const slopeX = alignment.x?.slope || 1;
+  const slopeY = alignment.y?.slope || 1;
+  const offsetX = alignment.x?.offset || 0;
+  const offsetY = alignment.y?.offset || 0;
+  const translateX = (slopeX - 1) * tableLeft + offsetX * sourceSize.width / pdfPageSize.width;
+  const translateY = (slopeY - 1) * tableTop + offsetY * sourceSize.height / pdfPageSize.height;
+  table.style.transformOrigin = 'top left';
+  table.style.transform = `translate(${translateX}px, ${translateY}px) scale(${slopeX}, ${slopeY})`;
 }
 
 function renderPdfCellSelectionOverlay() {
@@ -1416,7 +1366,8 @@ function renderPdfCellSelectionOverlay() {
   paper.appendChild(overlay);
   const overlayRect = overlay.getBoundingClientRect();
   let selectedMapping = null;
-  let selectedAlignment = null;
+  let selectedAlignmentCount = 0;
+  let selectedAnchorCount = 0;
   let targetCells = [];
 
   for (const pageMapping of pageCandidates) {
@@ -1445,44 +1396,38 @@ function renderPdfCellSelectionOverlay() {
     page.style.maxHeight = 'none';
     page.style.overflow = 'visible';
     page.style.transformOrigin = 'top left';
-    const pdfPageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
-    const displayScaleX = pdfPageSize?.width ? paperWidth / pdfPageSize.width : paperWidth / sourceSize.width;
-    const displayScaleY = pdfPageSize?.height ? paperHeight / pdfPageSize.height : paperHeight / sourceSize.height;
-    const manualAdjustment = getPdfOverlayAdjustment();
-    const buildTransform = (alignment = null, adjustment = DEFAULT_PDF_OVERLAY_ADJUSTMENT) => {
-      const x = alignment?.x;
-      const y = alignment?.y;
-      const offsetX = ((x?.offset || 0) + adjustment.offsetX) * displayScaleX;
-      const offsetY = ((y?.offset || 0) + adjustment.offsetY) * displayScaleY;
-      const scaleX = (paperWidth / sourceSize.width) * (x?.slope || 1) * adjustment.scaleX;
-      const scaleY = (paperHeight / sourceSize.height) * (y?.slope || 1) * adjustment.scaleY;
-      return `translate(${offsetX}px, ${offsetY}px) scale(${scaleX}, ${scaleY}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
-    };
-    const manualTransform = buildTransform(null, manualAdjustment);
-    page.style.transform = buildTransform();
+    page.style.transform = `scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
     overlay.appendChild(page);
 
-    const pageTargets = Array.from(page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]'));
+    const pdfPageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
+    if (!pdfPageSize?.width || !pdfPageSize?.height) {
+      page.remove();
+      continue;
+    }
+    const tableAlignments = estimatePdfTableOverlayAlignments(page, overlayRect, paperWidth, paperHeight);
+    const alignedTables = new Set();
+    let anchorCount = 0;
+    for (const [table, alignment] of tableAlignments) {
+      applyPdfTableOverlayAlignment(table, page, alignment, sourceSize, pdfPageSize, paperWidth, paperHeight);
+      alignedTables.add(table);
+      anchorCount += alignment.anchorCount;
+    }
+    const pageTargets = Array.from(page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]'))
+      .filter((cell) => alignedTables.has(rootTableForCell(cell)));
     const isVisibleOnPdfPage = () => pageTargets.some((cell) => {
       const rect = cell.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0
         && rect.right > overlayRect.left && rect.left < overlayRect.right
         && rect.bottom > overlayRect.top && rect.top < overlayRect.bottom;
     });
-    const alignment = estimatePdfOverlayAlignment(page, overlayRect, paperWidth, paperHeight);
-    const hasAutomaticAlignment = Boolean(alignment && (alignment.x || alignment.y));
-    page.style.transform = buildTransform(alignment, manualAdjustment);
     if (!isVisibleOnPdfPage()) {
-      page.style.transform = manualTransform;
-      if (!isVisibleOnPdfPage()) {
-        page.remove();
-        continue;
-      }
-    } else if (hasAutomaticAlignment) {
-      selectedAlignment = alignment;
+      page.remove();
+      continue;
     }
 
     selectedMapping = pageMapping;
+    selectedAlignmentCount = tableAlignments.size;
+    selectedAnchorCount = anchorCount;
     targetCells = pageTargets;
     break;
   }
@@ -1493,16 +1438,8 @@ function renderPdfCellSelectionOverlay() {
   }
   overlay.dataset.sourcePageIndex = String(selectedMapping.sourcePageIndex);
   overlay.dataset.overflowPageOffset = String(selectedMapping.overflowPageOffset);
-  if (selectedAlignment?.x) {
-    overlay.dataset.xAlignmentScale = selectedAlignment.x.slope.toFixed(5);
-    overlay.dataset.xAlignmentOffset = selectedAlignment.x.offset.toFixed(2);
-    overlay.dataset.xAlignmentAnchors = String(selectedAlignment.x.inlierCount);
-  }
-  if (selectedAlignment?.y) {
-    overlay.dataset.yAlignmentScale = selectedAlignment.y.slope.toFixed(5);
-    overlay.dataset.yAlignmentOffset = selectedAlignment.y.offset.toFixed(2);
-    overlay.dataset.yAlignmentAnchors = String(selectedAlignment.y.inlierCount);
-  }
+  overlay.dataset.alignedTableCount = String(selectedAlignmentCount);
+  overlay.dataset.alignmentAnchorCount = String(selectedAnchorCount);
   const placementTargetKeys = new Set(state.placements
     .filter((placement) => placement.cellAnchor && placement.pageIndex === state.pageIndex)
     .map((placement) => cellAnchorKey(placement.cellAnchor)));
@@ -1537,10 +1474,9 @@ function refreshPdfCellSelectionOverlay() {
   const hasPlacementTarget = state.placements.some((placement) => (
     placement.cellAnchor && placement.pageIndex === state.pageIndex
   ));
-  const calibrationOpen = Boolean(elements.pdfOverlayCalibrationControls?.open);
   if (state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex
     || (!state.cellSelectionMode && !state.conditionCellSelectionMode && !hasSelectedCell
-      && !hasPlacementTarget && !calibrationOpen)) {
+      && !hasPlacementTarget)) {
     removePdfCellSelectionOverlay();
     return false;
   }
@@ -2693,11 +2629,9 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
       const hasPlacementTarget = state.placements.some((placement) => (
         placement.cellAnchor && placement.pageIndex === state.pageIndex
       ));
-      const calibrationOpen = Boolean(elements.pdfOverlayCalibrationControls?.open);
-      if (state.cellSelectionMode || state.conditionCellSelectionMode || hasSelectedCell
-        || hasPlacementTarget || calibrationOpen) {
+      if (state.cellSelectionMode || state.conditionCellSelectionMode || hasSelectedCell || hasPlacementTarget) {
         if (!renderPdfCellSelectionOverlay() && (state.cellSelectionMode || state.conditionCellSelectionMode)) {
-          showToast('Не удалось сопоставить ячейки DOCX с этой PDF-страницей. Повторно откройте документ.', 'error');
+          showToast(PDF_TABLE_ALIGNMENT_ERROR, 'error');
         }
       } else {
         removePdfCellSelectionOverlay();
@@ -4150,16 +4084,6 @@ function attachEvents() {
     renderPlacementOverlays();
     updatePlacementTools();
   });
-  elements.pdfOverlayCalibrationControls.addEventListener('toggle', () => {
-    if (state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex) return;
-    refreshPdfCellSelectionOverlay();
-    renderPlacementOverlays();
-  });
-  elements.pdfOverlayOffsetX.addEventListener('input', () => changePdfOverlayAdjustment('offsetX', Number(elements.pdfOverlayOffsetX.value)));
-  elements.pdfOverlayOffsetY.addEventListener('input', () => changePdfOverlayAdjustment('offsetY', Number(elements.pdfOverlayOffsetY.value)));
-  elements.pdfOverlayScaleX.addEventListener('input', () => changePdfOverlayAdjustment('scaleX', Number(elements.pdfOverlayScaleX.value) / 100));
-  elements.pdfOverlayScaleY.addEventListener('input', () => changePdfOverlayAdjustment('scaleY', Number(elements.pdfOverlayScaleY.value) / 100));
-  elements.resetPdfOverlayCalibrationButton.addEventListener('click', resetPdfOverlayAdjustment);
   elements.placementModeSelect.addEventListener('change', () => {
     const placement = getSelectedPlacement();
     if (!placement) return;

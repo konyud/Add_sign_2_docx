@@ -389,7 +389,8 @@ try {
   $powerPoint = New-Object -ComObject PowerPoint.Application
   # Do not hide the PowerPoint application: some installations reject Visible = False.
   # Open(..., WithWindow = 0) keeps each source deck out of a separate window.
-  $powerPoint.DisplayAlerts = 0
+  # PpAlertLevel: 1 = ppAlertsNone, 2 = ppAlertsAll. Zero is not a valid enum value.
+  $powerPoint.DisplayAlerts = 1
   try { $powerPoint.AutomationSecurity = 3 } catch {}
   $presentations = Get-ChildItem -LiteralPath $InputDirectory -File | Sort-Object Name
   foreach ($inputFile in $presentations) {

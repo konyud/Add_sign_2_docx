@@ -359,17 +359,6 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .width-control input::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border: 2px solid #fff; border-radius: 50%; background: #37877e; box-shadow: 0 0 0 1px #8cbab4; cursor: pointer; }
 .width-control input::-moz-range-thumb { width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%; background: #37877e; box-shadow: 0 0 0 1px #8cbab4; cursor: pointer; }
 .width-control b { width: 27px; color: #627975; font-size: 8.5px; font-weight: 680; text-align: right; }
-.pdf-overlay-calibration-controls { position: relative; flex: 0 0 auto; }
-.pdf-overlay-calibration-controls[hidden] { display: none; }
-.pdf-overlay-calibration-controls > summary { min-height: 27px; display: flex; align-items: center; padding: 0 8px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; list-style: none; white-space: nowrap; }
-.pdf-overlay-calibration-controls > summary::-webkit-details-marker { display: none; }
-.pdf-overlay-calibration-controls[open] > summary { background: #e9f5f2; border-color: #8ebcb5; }
-.pdf-overlay-calibration-panel { position: absolute; z-index: 32; right: 0; bottom: calc(100% + 8px); width: min(410px, calc(100vw - 28px)); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; padding: 12px; border: 1px solid #dce9e6; border-radius: 10px; background: rgba(255,255,255,.98); box-shadow: 0 9px 26px rgba(31,50,64,.16); }
-.pdf-overlay-calibration-panel label { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 8px; color: #738780; font-size: 8px; }
-.pdf-overlay-calibration-panel input { grid-column: 1 / -1; width: 100%; accent-color: #37877e; }
-.pdf-overlay-calibration-panel b { color: #526d67; font-size: 8px; font-weight: 700; }
-.pdf-overlay-calibration-panel button { min-height: 25px; padding: 0 8px; border: 1px solid #d9e5e2; border-radius: 6px; background: #fff; color: #6f8380; font-size: 8px; cursor: pointer; }
-.pdf-overlay-calibration-panel small { grid-column: 1 / -1; color: #879691; font-size: 7.5px; line-height: 1.4; }
 .delete-placement-button { display: flex; align-items: center; gap: 4px; padding: 5px 6px; border: 0; border-radius: 6px; background: transparent; color: #a07b7c; cursor: pointer; font-size: 8.5px; white-space: nowrap; }
 .delete-placement-button:hover { background: #fff0ef; color: #b55e62; }
 .delete-placement-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
