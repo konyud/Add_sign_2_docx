@@ -88,7 +88,7 @@ function leastSquares(points) {
 }
 
 /**
- * Fit a conservative affine Y correction using a robust median-slope seed and
+ * Fit a conservative affine axis correction using a robust median-slope seed and
  * least-squares inliers. Coordinates use PDF points, independent of UI zoom.
  */
 export function fitAffineOverlayAlignment(points, {
@@ -97,6 +97,7 @@ export function fitAffineOverlayAlignment(points, {
   minSlope = 0.6,
   maxSlope = 1.4,
   maxRmse = 8,
+  minInlierRatio = 0,
 } = {}) {
   const usable = (Array.isArray(points) ? points : []).filter((point) => (
     Number.isFinite(point?.source) && Number.isFinite(point?.target)
@@ -126,7 +127,8 @@ export function fitAffineOverlayAlignment(points, {
   const inliers = usable.filter((point) => (
     Math.abs(point.target - (initialSlope * point.source + initialOffset)) <= inlierLimit
   ));
-  if (inliers.length < minPointCount) return null;
+  if (inliers.length < minPointCount
+    || inliers.length / usable.length < Math.max(0, Math.min(1, minInlierRatio))) return null;
 
   const sourceRange = Math.max(...inliers.map((point) => point.source))
     - Math.min(...inliers.map((point) => point.source));

@@ -21,6 +21,7 @@ import {
 } from './pdf-batch.js';
 import { collectFailedSourceFiles } from './recovery.js';
 import { resolveStructuralPageCandidatesForPageIndex } from './preview-page-mapping.js';
+import { getPlacementGeometryForAsset } from './placement-geometry.js';
 import {
   buildPdfTextAnchorIndex,
   findUniqueTextBounds,
@@ -42,7 +43,10 @@ const state = {
   assets: [],
   activeAssetId: null,
   placements: [],
+  placementSourceFiles: new Map(),
+  previewAssetByPlacement: new Map(),
   selectedPlacementId: null,
+  pdfOverlayAdjustments: new WeakMap(),
   cellSelectionMode: false,
   conditionCellSelectionMode: false,
   selectedCellAnchor: null,
@@ -53,6 +57,7 @@ const state = {
   docxPageSizes: [],
   pdfDocument: null,
   pdfPageTextIndex: null,
+  pdfPageSize: null,
   pdfPaper: null,
   pdfPreviewDiagnosticId: null,
   pdfCellSelectionOverlay: null,
@@ -115,6 +120,7 @@ const state = {
 const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const PREVIEW_PDF_TIMEOUT_MS = 90_000;
+const DEFAULT_PDF_OVERLAY_ADJUSTMENT = Object.freeze({ offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1 });
 const pdfPreviewDiagnosticsEnabled = import.meta.env.VITE_PDF_PREVIEW_DIAGNOSTICS === '1';
 const PDF_IMAGE_OPERATOR_NAMES = [
   'paintImageMaskXObject',
@@ -260,9 +266,22 @@ const elements = {
   placementRuleList: $('#placementRuleList'),
   placementRuleCount: $('#placementRuleCount'),
   addPlacementRuleButton: $('#addPlacementRuleButton'),
+  placementPreviewControl: $('#placementPreviewControl'),
+  placementPreviewAsset: $('#placementPreviewAsset'),
+  placementPreviewStatus: $('#placementPreviewStatus'),
   placementWidth: $('#placementWidth'),
   placementWidthLabel: $('#placementWidthLabel'),
   deletePlacementButton: $('#deletePlacementButton'),
+  pdfOverlayCalibrationControls: $('#pdfOverlayCalibrationControls'),
+  pdfOverlayOffsetX: $('#pdfOverlayOffsetX'),
+  pdfOverlayOffsetXLabel: $('#pdfOverlayOffsetXLabel'),
+  pdfOverlayOffsetY: $('#pdfOverlayOffsetY'),
+  pdfOverlayOffsetYLabel: $('#pdfOverlayOffsetYLabel'),
+  pdfOverlayScaleX: $('#pdfOverlayScaleX'),
+  pdfOverlayScaleXLabel: $('#pdfOverlayScaleXLabel'),
+  pdfOverlayScaleY: $('#pdfOverlayScaleY'),
+  pdfOverlayScaleYLabel: $('#pdfOverlayScaleYLabel'),
+  resetPdfOverlayCalibrationButton: $('#resetPdfOverlayCalibrationButton'),
   placementCount: $('#placementCount'),
   runHint: $('#runHint'),
   processButton: $('#processButton'),
@@ -941,10 +960,19 @@ function removeAsset(assetId) {
   const asset = state.assets.find((candidate) => candidate.id === assetId);
   if (asset) URL.revokeObjectURL(asset.url);
   state.assets = state.assets.filter((candidate) => candidate.id !== assetId);
+  const removedPlacements = state.placements.filter((placement) => placement.assetId === assetId);
+  for (const placement of removedPlacements) {
+    state.placementSourceFiles.delete(placement.id);
+    state.previewAssetByPlacement.delete(placement.id);
+  }
   state.placements = state.placements.filter((placement) => placement.assetId !== assetId);
   for (const placement of state.placements) {
     if (Array.isArray(placement.condition?.rules)) {
       placement.condition.rules = placement.condition.rules.filter((rule) => rule.assetId !== assetId);
+    }
+    if (placement.condition?.assetAdjustments) delete placement.condition.assetAdjustments[assetId];
+    if (state.previewAssetByPlacement.get(placement.id) === assetId) {
+      state.previewAssetByPlacement.set(placement.id, placement.assetId);
     }
   }
   if (state.activeAssetId === assetId) state.activeAssetId = state.assets[0]?.id || null;
@@ -1102,6 +1130,7 @@ function refreshCellAnchorClasses() {
 
 function updateTableAnchorControls() {
   const hasTables = Boolean(state.sampleFile && state.wordAnalysis?.tables?.length);
+  updatePdfOverlayCalibrationVisibility();
   const selectedPlacement = getSelectedPlacement();
   const hasSelectedConditionalPlacement = isConditionalPlacement(selectedPlacement);
   const conditionCellAnchor = selectedPlacement?.conditionCellAnchor || null;
@@ -1245,14 +1274,16 @@ function getTextRangeBounds(element) {
   };
 }
 
-function estimatePdfOverlayYAlignment(page, overlayRect, paperHeight) {
-  // Use unique, long cell paragraphs only; fitAffineOverlayAlignment rejects weak or inconsistent matches.
+function estimatePdfOverlayAlignment(page, overlayRect, paperWidth, paperHeight) {
+  // Use unique, long cell paragraphs only; reject an axis unless at least 80% of anchors agree.
   const pdfTextIndex = state.pdfPageTextIndex;
   if (!pdfTextIndex || pdfTextIndex.pageIndex !== state.pageIndex
-    || !pdfTextIndex.pageSize?.height || !pdfTextIndex.characterBounds?.length) return null;
+    || !pdfTextIndex.pageSize?.width || !pdfTextIndex.pageSize?.height || !pdfTextIndex.characterBounds?.length) return null;
 
-  const displayScale = paperHeight / pdfTextIndex.pageSize.height;
-  if (!Number.isFinite(displayScale) || displayScale <= 0) return null;
+  const displayScaleX = paperWidth / pdfTextIndex.pageSize.width;
+  const displayScaleY = paperHeight / pdfTextIndex.pageSize.height;
+  if (!Number.isFinite(displayScaleX) || displayScaleX <= 0
+    || !Number.isFinite(displayScaleY) || displayScaleY <= 0) return null;
   const paragraphCandidates = [];
   const paragraphCounts = new Map();
   for (const cell of page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]')) {
@@ -1265,7 +1296,8 @@ function estimatePdfOverlayYAlignment(page, overlayRect, paperHeight) {
     }
   }
 
-  const points = [];
+  const horizontalPoints = [];
+  const verticalPoints = [];
   for (const { paragraph, text } of paragraphCandidates) {
     if (paragraphCounts.get(text) !== 1) continue;
     const pdfBounds = findUniqueTextBounds(
@@ -1278,22 +1310,91 @@ function estimatePdfOverlayYAlignment(page, overlayRect, paperHeight) {
     const previewBounds = getTextRangeBounds(paragraph);
     if (!previewBounds) continue;
 
-    const sourceDisplayY = (previewBounds.top + previewBounds.bottom) / 2 - overlayRect.top;
-    const sourceY = sourceDisplayY / displayScale;
+    const sourceX = (previewBounds.left - overlayRect.left) / displayScaleX;
+    const sourceY = ((previewBounds.top + previewBounds.bottom) / 2 - overlayRect.top) / displayScaleY;
+    const targetX = pdfBounds.left;
     const targetY = (pdfBounds.top + pdfBounds.bottom) / 2;
-    if (sourceY < -pdfTextIndex.pageSize.height * 0.05
-      || sourceY > pdfTextIndex.pageSize.height * 1.05
-      || targetY < 0 || targetY > pdfTextIndex.pageSize.height) continue;
-    points.push({ source: sourceY, target: targetY });
+    if (sourceX >= -pdfTextIndex.pageSize.width * 0.05
+      && sourceX <= pdfTextIndex.pageSize.width * 1.05
+      && targetX >= 0 && targetX <= pdfTextIndex.pageSize.width) {
+      horizontalPoints.push({ source: sourceX, target: targetX });
+    }
+    if (sourceY >= -pdfTextIndex.pageSize.height * 0.05
+      && sourceY <= pdfTextIndex.pageSize.height * 1.05
+      && targetY >= 0 && targetY <= pdfTextIndex.pageSize.height) {
+      verticalPoints.push({ source: sourceY, target: targetY });
+    }
   }
 
-  return fitAffineOverlayAlignment(points, {
+  const fitAxis = (points, pageExtent) => fitAffineOverlayAlignment(points, {
     minPointCount: 4,
-    minSourceRange: pdfTextIndex.pageSize.height * 0.25,
+    minSourceRange: pageExtent * 0.25,
     minSlope: 0.6,
     maxSlope: 1.4,
-    maxRmse: Math.min(8, pdfTextIndex.pageSize.height * 0.012),
+    maxRmse: Math.min(10, pageExtent * 0.015),
+    minInlierRatio: 0.8,
   });
+  return {
+    x: fitAxis(horizontalPoints, pdfTextIndex.pageSize.width),
+    y: fitAxis(verticalPoints, pdfTextIndex.pageSize.height),
+  };
+}
+
+function getPdfOverlayAdjustment(file = state.sampleFile) {
+  if (!file) return { ...DEFAULT_PDF_OVERLAY_ADJUSTMENT };
+  return { ...DEFAULT_PDF_OVERLAY_ADJUSTMENT, ...(state.pdfOverlayAdjustments.get(file) || {}) };
+}
+
+function updatePdfOverlayCalibrationControlLabels() {
+  const adjustment = getPdfOverlayAdjustment();
+  const offsetX = Number(adjustment.offsetX) || 0;
+  const offsetY = Number(adjustment.offsetY) || 0;
+  const scaleX = Number(adjustment.scaleX) || 1;
+  const scaleY = Number(adjustment.scaleY) || 1;
+  elements.pdfOverlayOffsetX.value = String(offsetX);
+  elements.pdfOverlayOffsetXLabel.textContent = `${offsetX.toFixed(1)} pt`;
+  elements.pdfOverlayOffsetY.value = String(offsetY);
+  elements.pdfOverlayOffsetYLabel.textContent = `${offsetY.toFixed(1)} pt`;
+  elements.pdfOverlayScaleX.value = String(Math.round(scaleX * 100));
+  elements.pdfOverlayScaleXLabel.textContent = `${Math.round(scaleX * 100)}%`;
+  elements.pdfOverlayScaleY.value = String(Math.round(scaleY * 100));
+  elements.pdfOverlayScaleYLabel.textContent = `${Math.round(scaleY * 100)}%`;
+}
+
+function updatePdfOverlayCalibrationVisibility() {
+  elements.pdfOverlayCalibrationControls.hidden = state.previewMode !== 'pdf'
+    || !state.pdfDocument || !state.wordAnalysis?.tables?.length;
+  const disabled = state.processing || state.copyingFailedFiles || state.previewLoading || state.pdfPageRendering;
+  for (const control of [
+    elements.pdfOverlayOffsetX,
+    elements.pdfOverlayOffsetY,
+    elements.pdfOverlayScaleX,
+    elements.pdfOverlayScaleY,
+    elements.resetPdfOverlayCalibrationButton,
+  ]) control.disabled = disabled;
+  updatePdfOverlayCalibrationControlLabels();
+}
+
+function changePdfOverlayAdjustment(property, value) {
+  if (!state.sampleFile) return;
+  const adjustment = getPdfOverlayAdjustment();
+  adjustment[property] = value;
+  state.pdfOverlayAdjustments.set(state.sampleFile, adjustment);
+  updatePdfOverlayCalibrationControlLabels();
+  if (state.previewMode === 'pdf' && state.renderedPdfPageIndex === state.pageIndex) {
+    refreshPdfCellSelectionOverlay();
+    renderPlacementOverlays();
+  }
+}
+
+function resetPdfOverlayAdjustment() {
+  if (!state.sampleFile) return;
+  state.pdfOverlayAdjustments.delete(state.sampleFile);
+  updatePdfOverlayCalibrationControlLabels();
+  if (state.previewMode === 'pdf' && state.renderedPdfPageIndex === state.pageIndex) {
+    refreshPdfCellSelectionOverlay();
+    renderPlacementOverlays();
+  }
 }
 
 function renderPdfCellSelectionOverlay() {
@@ -1344,8 +1445,21 @@ function renderPdfCellSelectionOverlay() {
     page.style.maxHeight = 'none';
     page.style.overflow = 'visible';
     page.style.transformOrigin = 'top left';
-    const baseTransform = `scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
-    page.style.transform = baseTransform;
+    const pdfPageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
+    const displayScaleX = pdfPageSize?.width ? paperWidth / pdfPageSize.width : paperWidth / sourceSize.width;
+    const displayScaleY = pdfPageSize?.height ? paperHeight / pdfPageSize.height : paperHeight / sourceSize.height;
+    const manualAdjustment = getPdfOverlayAdjustment();
+    const buildTransform = (alignment = null, adjustment = DEFAULT_PDF_OVERLAY_ADJUSTMENT) => {
+      const x = alignment?.x;
+      const y = alignment?.y;
+      const offsetX = ((x?.offset || 0) + adjustment.offsetX) * displayScaleX;
+      const offsetY = ((y?.offset || 0) + adjustment.offsetY) * displayScaleY;
+      const scaleX = (paperWidth / sourceSize.width) * (x?.slope || 1) * adjustment.scaleX;
+      const scaleY = (paperHeight / sourceSize.height) * (y?.slope || 1) * adjustment.scaleY;
+      return `translate(${offsetX}px, ${offsetY}px) scale(${scaleX}, ${scaleY}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
+    };
+    const manualTransform = buildTransform(null, manualAdjustment);
+    page.style.transform = buildTransform();
     overlay.appendChild(page);
 
     const pageTargets = Array.from(page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]'));
@@ -1355,17 +1469,17 @@ function renderPdfCellSelectionOverlay() {
         && rect.right > overlayRect.left && rect.left < overlayRect.right
         && rect.bottom > overlayRect.top && rect.top < overlayRect.bottom;
     });
+    const alignment = estimatePdfOverlayAlignment(page, overlayRect, paperWidth, paperHeight);
+    const hasAutomaticAlignment = Boolean(alignment && (alignment.x || alignment.y));
+    page.style.transform = buildTransform(alignment, manualAdjustment);
     if (!isVisibleOnPdfPage()) {
-      page.remove();
-      continue;
-    }
-
-    const alignment = estimatePdfOverlayYAlignment(page, overlayRect, paperHeight);
-    if (alignment) {
-      const displayScale = paperHeight / state.pdfPageTextIndex.pageSize.height;
-      page.style.transform = `translateY(${alignment.offset * displayScale}px) scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height * alignment.slope}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
-      if (isVisibleOnPdfPage()) selectedAlignment = alignment;
-      else page.style.transform = baseTransform;
+      page.style.transform = manualTransform;
+      if (!isVisibleOnPdfPage()) {
+        page.remove();
+        continue;
+      }
+    } else if (hasAutomaticAlignment) {
+      selectedAlignment = alignment;
     }
 
     selectedMapping = pageMapping;
@@ -1379,10 +1493,21 @@ function renderPdfCellSelectionOverlay() {
   }
   overlay.dataset.sourcePageIndex = String(selectedMapping.sourcePageIndex);
   overlay.dataset.overflowPageOffset = String(selectedMapping.overflowPageOffset);
-  if (selectedAlignment) {
-    overlay.dataset.yAlignmentScale = selectedAlignment.slope.toFixed(5);
-    overlay.dataset.yAlignmentOffset = selectedAlignment.offset.toFixed(2);
-    overlay.dataset.yAlignmentAnchors = String(selectedAlignment.inlierCount);
+  if (selectedAlignment?.x) {
+    overlay.dataset.xAlignmentScale = selectedAlignment.x.slope.toFixed(5);
+    overlay.dataset.xAlignmentOffset = selectedAlignment.x.offset.toFixed(2);
+    overlay.dataset.xAlignmentAnchors = String(selectedAlignment.x.inlierCount);
+  }
+  if (selectedAlignment?.y) {
+    overlay.dataset.yAlignmentScale = selectedAlignment.y.slope.toFixed(5);
+    overlay.dataset.yAlignmentOffset = selectedAlignment.y.offset.toFixed(2);
+    overlay.dataset.yAlignmentAnchors = String(selectedAlignment.y.inlierCount);
+  }
+  const placementTargetKeys = new Set(state.placements
+    .filter((placement) => placement.cellAnchor && placement.pageIndex === state.pageIndex)
+    .map((placement) => cellAnchorKey(placement.cellAnchor)));
+  for (const cell of targetCells) {
+    if (placementTargetKeys.has(cell.dataset.cellAnchorKey)) cell.classList.add('cell-placement-target');
   }
 
   for (const cell of targetCells) {
@@ -1409,8 +1534,13 @@ function renderPdfCellSelectionOverlay() {
 
 function refreshPdfCellSelectionOverlay() {
   const hasSelectedCell = Boolean(state.selectedCellAnchor || getSelectedConditionCellAnchor());
+  const hasPlacementTarget = state.placements.some((placement) => (
+    placement.cellAnchor && placement.pageIndex === state.pageIndex
+  ));
+  const calibrationOpen = Boolean(elements.pdfOverlayCalibrationControls?.open);
   if (state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex
-    || (!state.cellSelectionMode && !state.conditionCellSelectionMode && !hasSelectedCell)) {
+    || (!state.cellSelectionMode && !state.conditionCellSelectionMode && !hasSelectedCell
+      && !hasPlacementTarget && !calibrationOpen)) {
     removePdfCellSelectionOverlay();
     return false;
   }
@@ -1550,11 +1680,34 @@ function updatePlacementTools() {
   const onCurrentPage = placement?.pageIndex === state.pageIndex;
   elements.placementTools.hidden = !onCurrentPage;
   elements.placementGuidance.hidden = Boolean(onCurrentPage);
+  elements.placementPreviewControl.hidden = !onCurrentPage;
   elements.placeImageButtonText.textContent = state.selectedCellAnchor ? 'Вставить в ячейку' : 'Вставить на страницу';
   if (onCurrentPage) {
-    const percent = Math.round(placement.width * 100);
+    const conditional = isConditionalPlacement(placement);
+    const previewOptions = conditional ? getConditionalPreviewAssetOptions(placement) : new Map();
+    let previewAssetId = conditional ? getPlacementPreviewAssetId(placement) : placement.assetId;
+    if (conditional && !previewOptions.has(previewAssetId)) {
+      previewAssetId = placement.assetId;
+      state.previewAssetByPlacement.set(placement.id, previewAssetId);
+    }
+    if (conditional && !state.previewAssetByPlacement.has(placement.id)) {
+      state.previewAssetByPlacement.set(placement.id, previewAssetId);
+    }
+    const geometry = getPlacementGeometryForAsset(placement, previewAssetId);
+    const percent = Math.round((geometry?.width ?? placement.width) * 100);
     elements.placementWidth.value = String(percent);
     elements.placementWidthLabel.textContent = `${percent}%`;
+    elements.placementPreviewControl.hidden = !conditional;
+    if (conditional) {
+      elements.placementPreviewAsset.replaceChildren(...Array.from(previewOptions, ([assetId, label]) => {
+        const option = document.createElement('option');
+        option.value = assetId;
+        option.textContent = label;
+        return option;
+      }));
+      elements.placementPreviewAsset.value = previewAssetId;
+      elements.placementPreviewAsset.disabled = state.processing || state.copyingFailedFiles || previewOptions.size < 2;
+    }
     elements.placementSelect.replaceChildren(...state.placements.map((item, index) => {
       const option = document.createElement('option');
       const asset = getAsset(item.assetId);
@@ -1568,8 +1721,12 @@ function updatePlacementTools() {
     elements.placementSelect.disabled = state.processing || state.copyingFailedFiles;
     elements.placementModeSelect.disabled = state.processing || state.copyingFailedFiles;
     elements.placementConditionSettingsButton.disabled = state.processing || state.copyingFailedFiles;
-    const asset = getAsset(placement.assetId);
-    elements.guidanceText.textContent = asset ? `Перетаскивайте изображение за центр; размер меняется за нижний правый угол.` : 'Выберите изображение и перетащите его на лист.';
+    const asset = getAsset(previewAssetId);
+    elements.guidanceText.textContent = !asset
+      ? 'Выберите изображение и перетащите его на лист.'
+      : conditional
+        ? 'Выберите файл для проверки; размер и положение сохраняются отдельно для него. Можно перемещать и менять размер прямо на странице.'
+        : 'Перетаскивайте изображение за центр; размер меняется за нижний правый угол.';
   } else if (!state.sampleFile) {
     elements.guidanceText.textContent = 'Изображение можно перетащить из списка слева прямо на страницу.';
   } else if (!state.assets.length) {
@@ -1684,6 +1841,7 @@ function renderPlacementRulesDialog() {
     surnameInput.addEventListener('input', () => {
       rule.matchText = surnameInput.value;
       invalidateResults();
+      updatePlacementTools();
     });
     surnameLabel.appendChild(surnameInput);
 
@@ -1695,6 +1853,7 @@ function renderPlacementRulesDialog() {
     assetSelect.addEventListener('change', () => {
       rule.assetId = assetSelect.value;
       invalidateResults();
+      updatePlacementTools();
     });
     assetLabel.appendChild(assetSelect);
 
@@ -1872,16 +2031,96 @@ async function collectUniquePlacementValues() {
   }
 }
 
-function updatePlacementElement(element, placement, pageRect) {
-  const asset = getAsset(placement.assetId);
-  clampPlacement(placement, asset, pageRect);
-  element.style.left = `${placement.x * 100}%`;
-  element.style.top = `${placement.y * 100}%`;
-  element.style.width = `${placement.width * 100}%`;
+function updatePlacementElement(element, geometry, pageRect, asset) {
+  const bounded = { ...geometry };
+  clampPlacement(bounded, asset, pageRect);
+  element.style.left = `${bounded.x * 100}%`;
+  element.style.top = `${bounded.y * 100}%`;
+  element.style.width = `${bounded.width * 100}%`;
+  return bounded;
+}
+
+function getConditionalPreviewAssetOptions(placement) {
+  const options = new Map();
+  const fallback = getAsset(placement.assetId);
+  if (fallback) options.set(fallback.id, `По умолчанию · ${fallback.name}`);
+  for (const rule of placement.condition?.rules || []) {
+    const asset = getAsset(rule.assetId);
+    if (!asset) continue;
+    const text = String(rule.matchText || '').trim() || 'условие';
+    const current = options.get(asset.id);
+    if (current) {
+      options.set(asset.id, `${current} · ${text}`);
+    } else {
+      options.set(asset.id, `Для «${text}» · ${asset.name}`);
+    }
+  }
+  return options;
+}
+
+function getPlacementPreviewAssetId(placement) {
+  if (!isConditionalPlacement(placement)) return placement.assetId;
+  const options = getConditionalPreviewAssetOptions(placement);
+  const selected = state.previewAssetByPlacement.get(placement.id);
+  return options.has(selected) ? selected : placement.assetId;
+}
+
+function getPlacementPreviewGeometry(placement, geometry) {
+  const sourceFile = state.placementSourceFiles.get(placement.id);
+  const differentSample = Boolean(sourceFile && state.sampleFile && sourceFile !== state.sampleFile);
+  const needsMapping = Boolean(differentSample && placement.cellAnchor);
+  const pageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
+  const fallback = {
+    geometry: needsMapping ? null : { ...geometry },
+    mapped: false,
+    differentSample,
+    mappingUnavailable: needsMapping,
+    missingCell: false,
+  };
+  if (!placement.cellAnchor) return fallback;
+  if (state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex
+    || !state.pdfCellSelectionOverlay || !state.pdfPaper || !pageSize
+    || placement.pageIndex !== state.pageIndex) return fallback;
+
+  const cell = state.pdfCellSelectionOverlay.querySelector(
+    `[data-cell-anchor-key="${CSS.escape(cellAnchorKey(placement.cellAnchor))}"]`,
+  );
+  if (!cell) return { ...fallback, mappingUnavailable: false, missingCell: differentSample };
+  const sampleSize = placement.cellAnchor.samplePageSize;
+  const paragraphLeftX = Number(placement.cellAnchor.paragraphLeftX);
+  const paragraphTopY = Number(placement.cellAnchor.paragraphTopY);
+  const paragraph = Array.from(cell.querySelectorAll('p'))
+    .find((candidate) => candidate.closest('td, th') === cell);
+  const paragraphBounds = getTextRangeBounds(paragraph || cell);
+  const overlayRect = state.pdfCellSelectionOverlay.getBoundingClientRect();
+  const displayScaleX = state.pdfPaper.clientWidth / pageSize.width;
+  const displayScaleY = state.pdfPaper.clientHeight / pageSize.height;
+  if (!paragraphBounds || !sampleSize?.width || !sampleSize?.height
+    || !Number.isFinite(paragraphLeftX) || !Number.isFinite(paragraphTopY)
+    || !Number.isFinite(displayScaleX) || displayScaleX <= 0
+    || !Number.isFinite(displayScaleY) || displayScaleY <= 0) {
+    return { ...fallback, mappingUnavailable: needsMapping };
+  }
+
+  const paragraphX = (paragraphBounds.left - overlayRect.left) / displayScaleX;
+  const paragraphY = (paragraphBounds.top - overlayRect.top) / displayScaleY;
+  const offsetXPoints = (geometry.x - paragraphLeftX) * sampleSize.width / 20;
+  const offsetYPoints = (geometry.y - paragraphTopY) * sampleSize.height / 20;
+  return {
+    geometry: {
+      ...geometry,
+      x: (paragraphX + offsetXPoints) / pageSize.width,
+      y: (paragraphY + offsetYPoints) / pageSize.height,
+    },
+    mapped: true,
+    differentSample,
+  };
 }
 
 function removePlacement(placementId) {
   state.placements = state.placements.filter((placement) => placement.id !== placementId);
+  state.placementSourceFiles.delete(placementId);
+  state.previewAssetByPlacement.delete(placementId);
   if (state.selectedPlacementId === placementId) {
     state.selectedPlacementId = null;
     state.reopenPlacementRulesAfterConditionCell = false;
@@ -1893,21 +2132,26 @@ function removePlacement(placementId) {
   updatePlacementTools();
 }
 
-function attachPlacementInteractions(element, placement, pageElement) {
+function attachPlacementInteractions(element, placement, pageElement, assetId) {
   element.addEventListener('pointerdown', (event) => {
     if (event.target.closest('.placement-remove')) return;
     event.preventDefault();
     event.stopPropagation();
     const resize = Boolean(event.target.closest('.resize-handle'));
     state.selectedPlacementId = placement.id;
+    const geometry = getPlacementGeometryForAsset(placement, assetId, {
+      create: isConditionalPlacement(placement) && assetId !== placement.assetId,
+    });
     refreshSelectionClasses();
     updatePlacementTools();
     const rect = pageElement.getBoundingClientRect();
+    const asset = getAsset(assetId);
     const startX = event.clientX;
     const startY = event.clientY;
-    const startLeft = placement.x;
-    const startTop = placement.y;
-    const startWidth = placement.width;
+    const startXValue = geometry.x;
+    const startYValue = geometry.y;
+    const startWidth = geometry.width;
+    const followsCellPreview = getPlacementPreviewGeometry(placement, geometry).mapped;
     const mode = resize ? 'resize' : 'move';
     let invalidated = false;
     element.setPointerCapture?.(event.pointerId);
@@ -1918,13 +2162,42 @@ function attachPlacementInteractions(element, placement, pageElement) {
         invalidated = true;
       }
       if (mode === 'move') {
-        placement.x = startLeft + (moveEvent.clientX - startX) / rect.width;
-        placement.y = startTop + (moveEvent.clientY - startY) / rect.height;
+        const deltaX = (moveEvent.clientX - startX) / rect.width;
+        const deltaY = (moveEvent.clientY - startY) / rect.height;
+        if (followsCellPreview) {
+          const sampleSize = placement.cellAnchor.samplePageSize;
+          const pageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
+          if (sampleSize?.width && sampleSize?.height && pageSize?.width && pageSize?.height) {
+            geometry.x = startXValue + deltaX * pageSize.width * 20 / sampleSize.width;
+            geometry.y = startYValue + deltaY * pageSize.height * 20 / sampleSize.height;
+          } else {
+            geometry.x = startXValue + deltaX;
+            geometry.y = startYValue + deltaY;
+          }
+        } else {
+          geometry.x = startXValue + deltaX;
+          geometry.y = startYValue + deltaY;
+        }
       } else {
-        placement.width = startWidth + (moveEvent.clientX - startX) / rect.width;
+        geometry.width = startWidth + (moveEvent.clientX - startX) / rect.width;
       }
-      updatePlacementElement(element, placement, rect);
-      const percent = Math.round(placement.width * 100);
+      const preview = getPlacementPreviewGeometry(placement, geometry);
+      if (preview.geometry) {
+        const bounded = updatePlacementElement(element, preview.geometry, rect, asset);
+        geometry.width = bounded.width;
+        if (preview.mapped && (state.pdfPageTextIndex?.pageSize || state.pdfPageSize)) {
+          const sampleSize = placement.cellAnchor.samplePageSize;
+          const pdfPageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
+          if (sampleSize?.width && sampleSize?.height) {
+            geometry.x += (bounded.x - preview.geometry.x) * pdfPageSize.width * 20 / sampleSize.width;
+            geometry.y += (bounded.y - preview.geometry.y) * pdfPageSize.height * 20 / sampleSize.height;
+          }
+        } else if (!preview.mapped) {
+          geometry.x = bounded.x;
+          geometry.y = bounded.y;
+        }
+      }
+      const percent = Math.round(geometry.width * 100);
       elements.placementWidth.value = String(percent);
       elements.placementWidthLabel.textContent = `${percent}%`;
       updateProcessButton();
@@ -1959,17 +2232,37 @@ function renderPlacementOverlays(pageElementOverride = null) {
   layer.className = 'signature-layer';
   layer.setAttribute('aria-label', 'Слой размещённых изображений');
   const current = state.placements.filter((placement) => placement.pageIndex === state.pageIndex);
+  let selectedCellPreviewStatus = '';
 
   for (const placement of current) {
-    const asset = getAsset(placement.assetId);
+    const assetId = getPlacementPreviewAssetId(placement);
+    const asset = getAsset(assetId);
     if (!asset) continue;
+    const geometry = getPlacementGeometryForAsset(placement, assetId, {
+      create: isConditionalPlacement(placement) && assetId !== placement.assetId,
+    });
+    const preview = getPlacementPreviewGeometry(placement, geometry);
+    if (!preview.geometry) {
+      if (placement.id === state.selectedPlacementId && placement.cellAnchor) {
+        const label = `Ячейка Т${placement.cellAnchor.tableIndex + 1} · строка ${placement.cellAnchor.rowIndex + 1} · ячейка ${placement.cellAnchor.cellIndex + 1}`;
+        selectedCellPreviewStatus = preview.missingCell
+          ? `${label} не найдена на этой странице образца.`
+          : `${label} не удалось сопоставить с текущим образцом PDF.`;
+      }
+      continue;
+    }
+    if (placement.id === state.selectedPlacementId && preview.mapped && preview.differentSample) {
+      selectedCellPreviewStatus = `Ячейка Т${placement.cellAnchor.tableIndex + 1} · строка ${placement.cellAnchor.rowIndex + 1} · ячейка ${placement.cellAnchor.cellIndex + 1} найдена; предпросмотр пересчитан для этого образца.`;
+    }
+    if (!preview.mapped) clampPlacement(geometry, asset, pageRect);
     const item = document.createElement('div');
     item.className = `signature-placement${placement.id === state.selectedPlacementId ? ' is-selected' : ''}`;
     item.dataset.placementId = placement.id;
+    item.dataset.previewAssetId = assetId;
     item.tabIndex = 0;
     item.setAttribute('role', 'button');
-    item.setAttribute('aria-label', `${asset.name}, размещение ${Math.round(placement.x * 100)} процентов слева и ${Math.round(placement.y * 100)} процентов сверху`);
-    updatePlacementElement(item, placement, pageRect);
+    item.setAttribute('aria-label', `${asset.name}, размещение ${Math.round(preview.geometry.x * 100)} процентов слева и ${Math.round(preview.geometry.y * 100)} процентов сверху`);
+    updatePlacementElement(item, preview.geometry, pageRect, asset);
 
     const image = document.createElement('img');
     image.src = asset.url;
@@ -1993,10 +2286,12 @@ function renderPlacementOverlays(pageElementOverride = null) {
     resize.className = 'resize-handle';
     resize.setAttribute('aria-label', 'Изменить размер');
     item.appendChild(resize);
-    attachPlacementInteractions(item, placement, pageElement);
+    attachPlacementInteractions(item, placement, pageElement, assetId);
     layer.appendChild(item);
   }
 
+  elements.placementPreviewStatus.hidden = !selectedCellPreviewStatus;
+  elements.placementPreviewStatus.textContent = selectedCellPreviewStatus;
   pageElement.appendChild(layer);
   pageElement.onclick = (event) => {
     if (!event.target.closest?.('.signature-placement')) {
@@ -2049,6 +2344,7 @@ function addPlacement(assetId, coordinates = null) {
   clampPlacement(placement, asset, pageDimensions);
   invalidateResults();
   state.placements.push(placement);
+  state.placementSourceFiles.set(placement.id, state.sampleFile);
   state.selectedPlacementId = placement.id;
   renderPlacementOverlays();
   updatePlacementTools();
@@ -2120,23 +2416,25 @@ function setPreviewStatus(text, approximate = false, detail = '') {
 function setSampleFile(file) {
   if (state.sampleFile && state.sampleFile !== file) convertedWordFilesCache.delete(state.sampleFile);
   state.sampleFile = file;
-  state.pageIndex = 0;
+  state.pageIndex = Math.max(0, state.pageIndex);
   removePdfCellSelectionOverlay();
   state.docxPages = [];
   state.docxPageSizes = [];
   state.pdfDocument = null;
   state.pdfPageTextIndex = null;
+  state.pdfPageSize = null;
   state.pdfPaper = null;
   state.wordAnalysis = null;
   state.previewMode = null;
   state.previewPageCount = 1;
-  state.selectedPlacementId = null;
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
   state.reopenPlacementRulesAfterConditionCell = false;
   state.collectPlacementValuesAfterConditionCell = false;
   state.selectedCellAnchor = null;
   state.tableTargetMappingError = null;
+  elements.placementPreviewStatus.hidden = true;
+  elements.placementPreviewStatus.textContent = '';
   elements.docxStyles.replaceChildren();
   elements.docxPreviewMount.replaceChildren();
   elements.pdfPreviewMount.replaceChildren();
@@ -2285,6 +2583,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
 
   state.pdfDocument = pdf;
   state.pdfPageTextIndex = null;
+  state.pdfPageSize = null;
   state.previewPageCount = pdf.numPages;
   state.pageIndex = Math.min(state.pageIndex, pdf.numPages - 1);
   state.previewMode = 'pdf';
@@ -2302,6 +2601,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
     if (token === state.renderToken) {
       state.pdfDocument = null;
       state.pdfPageTextIndex = null;
+      state.pdfPageSize = null;
       state.pdfPaper = null;
       state.renderedPdfPageIndex = -1;
       state.previewMode = null;
@@ -2347,6 +2647,7 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
     }
     if (!isCurrentRequest()) return false;
     const baseViewport = page.getViewport({ scale: 1 });
+    state.pdfPageSize = { width: baseViewport.width, height: baseViewport.height };
     const textContentPromise = page.getTextContent().catch(() => null);
     const availableWidth = Math.max(280, elements.canvasArea.clientWidth - 80);
     const fitScale = Math.min(1.35, availableWidth / baseViewport.width);
@@ -2388,13 +2689,20 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
 
     state.renderedPdfPageIndex = requestedPageIndex;
     if (!elements.pdfPreviewMount.hidden) {
-      renderPlacementOverlays(paper);
       const hasSelectedCell = Boolean(state.selectedCellAnchor || getSelectedConditionCellAnchor());
-      if (state.cellSelectionMode || state.conditionCellSelectionMode || hasSelectedCell) {
+      const hasPlacementTarget = state.placements.some((placement) => (
+        placement.cellAnchor && placement.pageIndex === state.pageIndex
+      ));
+      const calibrationOpen = Boolean(elements.pdfOverlayCalibrationControls?.open);
+      if (state.cellSelectionMode || state.conditionCellSelectionMode || hasSelectedCell
+        || hasPlacementTarget || calibrationOpen) {
         if (!renderPdfCellSelectionOverlay() && (state.cellSelectionMode || state.conditionCellSelectionMode)) {
           showToast('Не удалось сопоставить ячейки DOCX с этой PDF-страницей. Повторно откройте документ.', 'error');
         }
+      } else {
+        removePdfCellSelectionOverlay();
       }
+      renderPlacementOverlays(paper);
     }
     return true;
   } finally {
@@ -2512,6 +2820,7 @@ async function loadPreview(file) {
   removePdfCellSelectionOverlay();
   state.pdfDocument = null;
   state.pdfPageTextIndex = null;
+  state.pdfPageSize = null;
   state.pdfPaper = null;
   state.docxPages = [];
   state.docxPageSizes = [];
@@ -2596,6 +2905,7 @@ async function loadPreview(file) {
     state.previewMode = null;
     state.pdfDocument = null;
     state.pdfPageTextIndex = null;
+    state.pdfPageSize = null;
     state.pdfPaper = null;
     elements.previewLoading.hidden = true;
     elements.previewHost.hidden = true;
@@ -2727,6 +3037,8 @@ function processSourceFolder(files) {
   state.markOfWebStatus = '';
   state.markOfWebStatusError = false;
   state.placements = [];
+  state.placementSourceFiles.clear();
+  state.previewAssetByPlacement.clear();
   state.selectedPlacementId = null;
   state.cellSelectionMode = false;
   state.conditionCellSelectionMode = false;
@@ -2755,6 +3067,7 @@ function processSourceFolder(files) {
     state.docxPageSizes = [];
     state.pdfDocument = null;
     state.pdfPageTextIndex = null;
+    state.pdfPageSize = null;
     elements.previewHost.hidden = true;
     elements.previewLoading.hidden = true;
     elements.previewError.hidden = true;
@@ -3793,15 +4106,6 @@ async function toggleConditionCellSelectionMode() {
   return activateTableCellSelectionMode('condition');
 }
 
-function maybeClearPlacementsForSampleChange() {
-  if (!state.placements.length) return true;
-  const accepted = window.confirm('Положение изображений задано по образцу. При смене образца размещения будут удалены. Продолжить?');
-  if (!accepted) return false;
-  state.placements = [];
-  state.selectedPlacementId = null;
-  return true;
-}
-
 function attachEvents() {
   const openFolderPicker = () => elements.folderInput.click();
   elements.chooseFolderButton.addEventListener('click', openFolderPicker);
@@ -3826,10 +4130,6 @@ function attachEvents() {
     const index = Number(elements.sampleSelect.value);
     const file = state.wordFiles[index];
     if (!file || file === state.sampleFile) return;
-    if (!maybeClearPlacementsForSampleChange()) {
-      renderSampleSelect();
-      return;
-    }
     invalidateResults();
     setSampleFile(file);
   });
@@ -3840,6 +4140,26 @@ function attachEvents() {
   elements.tableAnchorButton.addEventListener('click', () => { void toggleCellSelectionMode(); });
   elements.clearTableAnchorButton.addEventListener('click', clearTableAnchor);
   elements.placementSelect.addEventListener('change', () => selectPlacement(elements.placementSelect.value));
+  elements.placementPreviewAsset.addEventListener('change', () => {
+    const placement = getSelectedPlacement();
+    const assetId = elements.placementPreviewAsset.value;
+    if (!placement || !isConditionalPlacement(placement)
+      || !getConditionalPreviewAssetOptions(placement).has(assetId)) return;
+    state.previewAssetByPlacement.set(placement.id, assetId);
+    getPlacementGeometryForAsset(placement, assetId, { create: assetId !== placement.assetId });
+    renderPlacementOverlays();
+    updatePlacementTools();
+  });
+  elements.pdfOverlayCalibrationControls.addEventListener('toggle', () => {
+    if (state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex) return;
+    refreshPdfCellSelectionOverlay();
+    renderPlacementOverlays();
+  });
+  elements.pdfOverlayOffsetX.addEventListener('input', () => changePdfOverlayAdjustment('offsetX', Number(elements.pdfOverlayOffsetX.value)));
+  elements.pdfOverlayOffsetY.addEventListener('input', () => changePdfOverlayAdjustment('offsetY', Number(elements.pdfOverlayOffsetY.value)));
+  elements.pdfOverlayScaleX.addEventListener('input', () => changePdfOverlayAdjustment('scaleX', Number(elements.pdfOverlayScaleX.value) / 100));
+  elements.pdfOverlayScaleY.addEventListener('input', () => changePdfOverlayAdjustment('scaleY', Number(elements.pdfOverlayScaleY.value) / 100));
+  elements.resetPdfOverlayCalibrationButton.addEventListener('click', resetPdfOverlayAdjustment);
   elements.placementModeSelect.addEventListener('change', () => {
     const placement = getSelectedPlacement();
     if (!placement) return;
@@ -3861,6 +4181,7 @@ function attachEvents() {
     const placement = getSelectedPlacement();
     if (!placement || !isConditionalPlacement(placement)) return;
     placement.assetId = elements.placementFallbackAsset.value;
+    state.previewAssetByPlacement.set(placement.id, placement.assetId);
     invalidateResults();
     renderPlacementOverlays();
   });
@@ -3881,12 +4202,33 @@ function attachEvents() {
     const placement = getSelectedPlacement();
     if (!placement || placement.pageIndex !== state.pageIndex) return;
     const page = pageElementForCurrentPage();
+    const assetId = getPlacementPreviewAssetId(placement);
+    const asset = getAsset(assetId);
+    if (!page || !asset) return;
+    const geometry = getPlacementGeometryForAsset(placement, assetId, {
+      create: isConditionalPlacement(placement) && assetId !== placement.assetId,
+    });
     invalidateResults();
-    placement.width = Number(elements.placementWidth.value) / 100;
+    geometry.width = Number(elements.placementWidth.value) / 100;
     const pageRect = getPageDimensions(page);
-    const element = page?.querySelector(`[data-placement-id="${CSS.escape(placement.id)}"]`);
-    if (element) updatePlacementElement(element, placement, pageRect);
-    elements.placementWidthLabel.textContent = `${Math.round(placement.width * 100)}%`;
+    const element = page.querySelector(`[data-placement-id="${CSS.escape(placement.id)}"]`);
+    const preview = getPlacementPreviewGeometry(placement, geometry);
+    if (element && preview.geometry) {
+      const bounded = updatePlacementElement(element, preview.geometry, pageRect, asset);
+      geometry.width = bounded.width;
+      if (preview.mapped && (state.pdfPageTextIndex?.pageSize || state.pdfPageSize)) {
+        const sampleSize = placement.cellAnchor.samplePageSize;
+        const pdfPageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
+        if (sampleSize?.width && sampleSize?.height) {
+          geometry.x += (bounded.x - preview.geometry.x) * pdfPageSize.width * 20 / sampleSize.width;
+          geometry.y += (bounded.y - preview.geometry.y) * pdfPageSize.height * 20 / sampleSize.height;
+        }
+      } else if (!preview.mapped) {
+        geometry.x = bounded.x;
+        geometry.y = bounded.y;
+      }
+    }
+    elements.placementWidthLabel.textContent = `${Math.round(geometry.width * 100)}%`;
     updateProcessButton();
   });
   elements.deletePlacementButton.addEventListener('click', () => {

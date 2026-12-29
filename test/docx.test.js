@@ -188,6 +188,50 @@ test('prioritizes exact harvested values before broader surname rules', async ()
   }
 });
 
+test('uses per-file conditional placement adjustments in the generated DOCX', async () => {
+  const assets = [
+    imageAssetWithId('fallback', 'Запасная.png'),
+    imageAssetWithId('ivanov', 'Иванов.png'),
+  ];
+  const placement = {
+    id: 'conditional-asset-geometry',
+    assetId: 'fallback',
+    mode: 'condition',
+    pageIndex: 0,
+    x: 0.3,
+    y: 0.4,
+    width: 0.1,
+    cellAnchor: {
+      tableIndex: 0,
+      rowIndex: 0,
+      cellIndex: 0,
+      paragraphLeftX: 0.1,
+      paragraphTopY: 0.2,
+      samplePageSize: { width: 1000, height: 2000 },
+    },
+    conditionCellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 0 },
+    condition: {
+      rules: [{ matchText: 'Иванов', assetId: 'ivanov' }],
+      assetAdjustments: { ivanov: { x: 0.45, y: 0.55, width: 0.18 } },
+    },
+  };
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedTableDocumentXml('Иванов')),
+    [placement],
+    assets,
+  );
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const anchor = xml.getElementsByTagNameNS(WP_NS, 'anchor')[0];
+  const horizontal = anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0];
+  const vertical = anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0];
+  const extent = anchor.getElementsByTagNameNS(WP_NS, 'extent')[0];
+  assert.equal(horizontal.getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent, String(Math.round((0.45 - 0.1) * 1000 * 635)));
+  assert.equal(vertical.getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent, String(Math.round((0.55 - 0.2) * 2000 * 635)));
+  assert.equal(extent.getAttribute('cx'), String(Math.round(0.18 * 12240 * 635)));
+  assert.deepEqual(await embeddedAssetIds(zip), ['ivanov']);
+});
+
 test('selects one surname-matched file per independent position and preserves its coordinates', async () => {
   const assets = [
     imageAssetWithId('always', 'Всегда.png'),

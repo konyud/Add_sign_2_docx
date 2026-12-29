@@ -372,23 +372,39 @@ $ErrorActionPreference = 'Stop'
 $OutputEncoding = [Console]::OutputEncoding
 $powerPoint = $null
 $results = @{}
+function Test-ValidPowerPointPdf([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  $stream = $null
+  try {
+    $stream = [System.IO.File]::OpenRead($Path)
+    if ($stream.Length -lt 100) { return $false }
+    $header = New-Object byte[] 5
+    if ($stream.Read($header, 0, $header.Length) -ne $header.Length) { return $false }
+    return [System.Text.Encoding]::ASCII.GetString($header) -eq '%PDF-'
+  } finally {
+    if ($null -ne $stream) { $stream.Dispose() }
+  }
+}
 try {
   $powerPoint = New-Object -ComObject PowerPoint.Application
-  # PowerPoint can reject Application.Visible = False with "Hiding the application window is not allowed".
-  # Keep the app shell untouched; Open(..., WithWindow = 0) still avoids opening each slide deck in a window.
-  $powerPoint.DisplayAlerts = 1
+  # Do not hide the PowerPoint application: some installations reject Visible = False.
+  # Open(..., WithWindow = 0) keeps each source deck out of a separate window.
+  $powerPoint.DisplayAlerts = 0
   try { $powerPoint.AutomationSecurity = 3 } catch {}
   $presentations = Get-ChildItem -LiteralPath $InputDirectory -File | Sort-Object Name
   foreach ($inputFile in $presentations) {
     $presentation = $null
     $outputPath = Join-Path $OutputDirectory ($inputFile.BaseName + '.pdf')
     try {
+      if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Force }
       $presentation = $powerPoint.Presentations.Open($inputFile.FullName, -1, 0, 0)
-      $presentation.ExportAsFixedFormat($outputPath, 2)
-      if (Test-Path -LiteralPath $outputPath) {
+      # SaveAs with ppSaveAsPDF (32) avoids PowerShell's late-bound ExportAsFixedFormat
+      # conversion failure on some Office versions when the enum is passed as an Int32.
+      [void]$presentation.SaveAs($outputPath, [int]32)
+      if (Test-ValidPowerPointPdf $outputPath) {
         $results[$inputFile.BaseName] = @{ ok = $true }
       } else {
-        throw 'Microsoft PowerPoint did not create a PDF file.'
+        throw 'Microsoft PowerPoint did not create a valid PDF file.'
       }
     } catch {
       $results[$inputFile.BaseName] = @{ ok = $false; error = [string]$_.Exception.Message }

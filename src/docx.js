@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { resolvePlacementForAsset } from './placement-geometry.js';
 
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -600,7 +601,7 @@ export async function addImagesToDocx(input, placements, assetList, { conditionC
         ? null
         : rules.find((rule) => rule?.assetId && matchesFioCondition(conditionCellText, rule.matchText, { exact: rule.exactMatch === true })) || null;
       const assetId = matchedRule?.assetId || placement.assetId;
-      const selectedPlacement = { ...placement, assetId };
+      const selectedPlacement = resolvePlacementForAsset(placement, assetId);
       selections.push({ placement, assetId, matchedRule, usedFallback: !matchedRule, issue });
       selectedPlacementById.set(placement.id, selectedPlacement);
     }

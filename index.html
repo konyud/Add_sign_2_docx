@@ -215,9 +215,10 @@
               <div class="toolbar-kicker">ПРЕДПРОСМОТР ОБРАЗЦА</div>
               <div class="sample-select-row">
                 <svg class="word-file-icon" viewBox="0 0 20 22" aria-hidden="true"><path d="M4 1.5h8l4.5 4.6v14.4H4a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 4 1.5Z"/><path d="M11.8 1.7v4.7h4.5M5.7 10.3h8.1M5.7 13.2h8.1M5.7 16.1h5.4"/></svg>
-                <select id="sampleSelect" aria-label="Выберите документ для предпросмотра" disabled><option>Сначала выберите папку</option></select>
+                <select id="sampleSelect" aria-label="Выберите документ для предпросмотра; размещения сохраняются при переключении" disabled><option>Сначала выберите папку</option></select>
                 <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
               </div>
+              <small class="sample-preview-hint">Переключайте образцы, чтобы проверить размещения на других документах</small>
             </div>
             <div class="document-controls">
               <div id="previewStatus" class="preview-status" hidden><span class="status-dot"></span><span id="previewStatusText"></span></div>
@@ -295,7 +296,12 @@
                 </select>
               </label>
               <button id="placementConditionSettingsButton" class="placement-condition-settings-button" type="button" hidden>Фамилии и файлы…</button>
+              <label id="placementPreviewControl" class="placement-preview-control" for="placementPreviewAsset" hidden>
+                <span>Проверить подпись</span>
+                <select id="placementPreviewAsset" aria-label="Выбрать условное изображение для предпросмотра"></select>
+              </label>
               <label class="width-control" for="placementWidth"><span>Размер</span><input id="placementWidth" type="range" min="8" max="48" step="1" value="22" /><b id="placementWidthLabel">22%</b></label>
+              <span id="placementPreviewStatus" class="placement-preview-status" hidden></span>
               <button id="deletePlacementButton" class="delete-placement-button" type="button"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3.5 5h11M7 5V3.5h4V5m-6.5 0 .6 9.4c0 .7.6 1.1 1.2 1.1h5.4c.7 0 1.2-.4 1.2-1.1l.6-9.4M7.5 8v4.4m3-4.4v4.4"/></svg>Удалить</button>
             </div>
             <div class="table-anchor-controls" id="tableAnchorControls" hidden>
@@ -309,6 +315,17 @@
                 <button id="clearConditionCellButton" class="clear-table-anchor-button" type="button" hidden>Сбросить</button>
               </div>
             </div>
+            <details id="pdfOverlayCalibrationControls" class="pdf-overlay-calibration-controls" hidden>
+              <summary>Подстроить контуры ячеек</summary>
+              <div class="pdf-overlay-calibration-panel">
+                <label>Сдвиг по X <input id="pdfOverlayOffsetX" type="range" min="-100" max="100" step="0.5" value="0" /><b id="pdfOverlayOffsetXLabel">0.0 pt</b></label>
+                <label>Сдвиг по Y <input id="pdfOverlayOffsetY" type="range" min="-100" max="100" step="0.5" value="0" /><b id="pdfOverlayOffsetYLabel">0.0 pt</b></label>
+                <label>Масштаб X <input id="pdfOverlayScaleX" type="range" min="60" max="140" step="1" value="100" /><b id="pdfOverlayScaleXLabel">100%</b></label>
+                <label>Масштаб Y <input id="pdfOverlayScaleY" type="range" min="60" max="140" step="1" value="100" /><b id="pdfOverlayScaleYLabel">100%</b></label>
+                <button id="resetPdfOverlayCalibrationButton" type="button">Сбросить</button>
+                <small>Настройка относится только к этому образцу и помогает точно выбрать ячейку. Она не меняет содержимое DOCX/PDF.</small>
+              </div>
+            </details>
             <div class="placement-count" id="placementCount"><strong>0</strong> размещений</div>
           </div>
         </main>
@@ -322,7 +339,7 @@
         <h2>Как добавить подпись</h2>
         <ol>
           <li><b>Выберите папку.</b> Приложение найдёт DOC/DOCX/ODT и PowerPoint/Impress-презентации PPT/PPTX/ODP во всех подпапках. Для конвертации DOC/ODT → DOCX и создания PDF сначала явно выберите движок в разделе «Результат»; исходники не меняются.</li>
-          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Для каждой позиции выберите «Всегда» или «По ФИО». В режиме «По ФИО» настройте пары «фамилия → файл» и файл по умолчанию. Если вставка привязана к ячейке таблицы, фамилия берётся из соседней ячейки справа; для позиции на странице источник укажите вручную в диалоге правил. Кнопка «Собрать уникальные значения из ячейки» сама предложит выбрать источник и начнёт сканирование после выбора; отдельная кнопка «Выбрать ячейку ФИО» позволяет указать или сменить источник без сканирования. Если целевой ячейки для вставки нет в файле, включённый резерв размещает изображения по координатам страницы и создаёт PDF при доступном экспорте.</li>
+          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Для каждой позиции выберите «Всегда» или «По ФИО». В режиме «По ФИО» настройте пары «фамилия → файл» и файл по умолчанию. Если вставка привязана к ячейке таблицы, фамилия берётся из соседней ячейки справа; для позиции на странице источник укажите вручную в диалоге правил. Кнопка «Собрать уникальные значения из ячейки» сама предложит выбрать источник и начнёт сканирование после выбора; отдельная кнопка «Выбрать ячейку ФИО» позволяет указать или сменить источник без сканирования. Для условной позиции выберите файл в нижнем предпросмотре и отдельно отрегулируйте его положение перетаскиванием и размер ползунком; размещения сохраняются при переключении образца. При необходимости контуры ячеек точного PDF можно подстроить по X/Y и масштабу отдельно для этого образца. Если целевой ячейки для вставки нет в файле, включённый резерв размещает изображения по координатам страницы и создаёт PDF при доступном экспорте.</li>
           <li><b>Выберите формат и движок.</b> Выберите LibreOffice или Microsoft Office — без выбора приложение не назначает конвертер автоматически. LibreOffice обрабатывает DOC/ODT → DOCX и все PDF. В режиме Microsoft Office DOC/ODT → DOCX и PDF документов выполняет Word, а PDF презентаций — PowerPoint; нужен соответствующий установленный компонент, междвижкового переключения нет. Копии DOC и ODT с изображениями сохраняются как DOCX; каждая презентация получает отдельный PDF с пометкой «(PowerPoint)». Отключите «Копия Word с изображениями» и включите PDF, чтобы оставить только PDF; CSV-журнал будет в папке результатов или ZIP.</li>
           <li><b>Выберите место сохранения и соберите результат.</b> По умолчанию создаётся ZIP-архив. Чтобы записать результаты прямо на диск, выберите папку кнопкой «Выбрать диск и папку…», включите «Сохранять сразу в папку» и запустите обработку; подпапки документов сохранятся. Исходники не перезаписываются. Если не удалась вставка изображений, сохранение DOCX или запрошенного PDF, после обработки появится кнопка копирования проблемных исходников в выбранную вами папку с сохранением подпапок.</li>
         </ol>
@@ -336,7 +353,7 @@
         <button id="closePlacementRulesDialog" class="dialog-close" type="button" aria-label="Закрыть">×</button>
         <div class="dialog-kicker">УСЛОВНАЯ ВСТАВКА</div>
         <h2 id="placementRulesTitle">Фамилии и значения для позиции</h2>
-        <p class="placement-rules-intro">В эту позицию вставляется один файл: по первой совпавшей фамилии или значению ячейки; если совпадения нет — файл по умолчанию. Источник ФИО можно выбрать здесь. Если нажать сбор до выбора источника, приложение сначала попросит указать ячейку, затем автоматически просканирует документы.</p>
+        <p class="placement-rules-intro">В эту позицию вставляется один файл: по первой совпавшей фамилии или значению ячейки; если совпадения нет — файл по умолчанию. Источник ФИО можно выбрать здесь. Если нажать сбор до выбора источника, приложение сначала попросит указать ячейку, затем автоматически просканирует документы. В нижней панели предпросмотра выберите файл для проверки: его размер и сдвиг можно настроить отдельно перетаскиванием и ползунком. Для проверки другой DOCX выберите его в списке образца сверху — размещения сохраняются.</p>
         <div class="placement-values-scan">
           <button id="choosePlacementValuesCellButton" class="collect-placement-values-button" type="button">Выбрать ячейку ФИО</button>
           <small id="placementValuesCellHint">Выберите ячейку с фамилией в предпросмотре; после выбора окно откроется снова.</small>
