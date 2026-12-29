@@ -21,6 +21,12 @@ import {
 } from './pdf-batch.js';
 import { collectFailedSourceFiles } from './recovery.js';
 import { resolveStructuralPageCandidatesForPageIndex } from './preview-page-mapping.js';
+import {
+  buildPdfTextAnchorIndex,
+  findUniqueTextBounds,
+  fitAffineOverlayAlignment,
+  normalizeOverlayAnchorText,
+} from './pdf-overlay-alignment.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -46,6 +52,7 @@ const state = {
   docxPages: [],
   docxPageSizes: [],
   pdfDocument: null,
+  pdfPageTextIndex: null,
   pdfPaper: null,
   pdfPreviewDiagnosticId: null,
   pdfCellSelectionOverlay: null,
@@ -1174,6 +1181,8 @@ function mapPreviewTableCells() {
   for (let tableIndex = 0; tableIndex < sourceTables.length; tableIndex += 1) {
     const sourceTable = sourceTables[tableIndex];
     const previewTable = previewTables[tableIndex];
+    // docx-preview emits auto layout for fixed OOXML tables; keep the source grid widths in the overlay.
+    if (sourceTable.layout === 'fixed') previewTable.style.tableLayout = 'fixed';
     const previewRows = Array.from(previewTable.rows);
     if (previewRows.length !== sourceTable.rows.length) {
       state.tableTargetMappingError = 'Не удалось точно сопоставить строки таблицы с DOCX.';
@@ -1218,6 +1227,75 @@ function mapPreviewTableCells() {
   updateTableAnchorControls();
 }
 
+function getTextRangeBounds(element) {
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  const rectangles = Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
+  if (rectangles.length === 0) {
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0
+      ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+      : null;
+  }
+  return {
+    left: Math.min(...rectangles.map((rect) => rect.left)),
+    top: Math.min(...rectangles.map((rect) => rect.top)),
+    right: Math.max(...rectangles.map((rect) => rect.right)),
+    bottom: Math.max(...rectangles.map((rect) => rect.bottom)),
+  };
+}
+
+function estimatePdfOverlayYAlignment(page, overlayRect, paperHeight) {
+  // Use unique, long cell paragraphs only; fitAffineOverlayAlignment rejects weak or inconsistent matches.
+  const pdfTextIndex = state.pdfPageTextIndex;
+  if (!pdfTextIndex || pdfTextIndex.pageIndex !== state.pageIndex
+    || !pdfTextIndex.pageSize?.height || !pdfTextIndex.characterBounds?.length) return null;
+
+  const displayScale = paperHeight / pdfTextIndex.pageSize.height;
+  if (!Number.isFinite(displayScale) || displayScale <= 0) return null;
+  const paragraphCandidates = [];
+  const paragraphCounts = new Map();
+  for (const cell of page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]')) {
+    for (const paragraph of cell.querySelectorAll('p')) {
+      if (paragraph.closest('td, th') !== cell) continue;
+      const text = normalizeOverlayAnchorText(paragraph.textContent);
+      if (text.length < 12) continue;
+      paragraphCandidates.push({ paragraph, text });
+      paragraphCounts.set(text, (paragraphCounts.get(text) || 0) + 1);
+    }
+  }
+
+  const points = [];
+  for (const { paragraph, text } of paragraphCandidates) {
+    if (paragraphCounts.get(text) !== 1) continue;
+    const pdfBounds = findUniqueTextBounds(
+      pdfTextIndex.text,
+      pdfTextIndex.characterBounds,
+      text,
+      12,
+    );
+    if (!pdfBounds) continue;
+    const previewBounds = getTextRangeBounds(paragraph);
+    if (!previewBounds) continue;
+
+    const sourceDisplayY = (previewBounds.top + previewBounds.bottom) / 2 - overlayRect.top;
+    const sourceY = sourceDisplayY / displayScale;
+    const targetY = (pdfBounds.top + pdfBounds.bottom) / 2;
+    if (sourceY < -pdfTextIndex.pageSize.height * 0.05
+      || sourceY > pdfTextIndex.pageSize.height * 1.05
+      || targetY < 0 || targetY > pdfTextIndex.pageSize.height) continue;
+    points.push({ source: sourceY, target: targetY });
+  }
+
+  return fitAffineOverlayAlignment(points, {
+    minPointCount: 4,
+    minSourceRange: pdfTextIndex.pageSize.height * 0.25,
+    minSlope: 0.6,
+    maxSlope: 1.4,
+    maxRmse: Math.min(8, pdfTextIndex.pageSize.height * 0.012),
+  });
+}
+
 function renderPdfCellSelectionOverlay() {
   removePdfCellSelectionOverlay();
   const paper = state.pdfPaper;
@@ -1237,6 +1315,7 @@ function renderPdfCellSelectionOverlay() {
   paper.appendChild(overlay);
   const overlayRect = overlay.getBoundingClientRect();
   let selectedMapping = null;
+  let selectedAlignment = null;
   let targetCells = [];
 
   for (const pageMapping of pageCandidates) {
@@ -1265,19 +1344,28 @@ function renderPdfCellSelectionOverlay() {
     page.style.maxHeight = 'none';
     page.style.overflow = 'visible';
     page.style.transformOrigin = 'top left';
-    page.style.transform = `scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
+    const baseTransform = `scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
+    page.style.transform = baseTransform;
     overlay.appendChild(page);
 
     const pageTargets = Array.from(page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]'));
-    const hasVisibleTarget = pageTargets.some((cell) => {
+    const isVisibleOnPdfPage = () => pageTargets.some((cell) => {
       const rect = cell.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0
         && rect.right > overlayRect.left && rect.left < overlayRect.right
         && rect.bottom > overlayRect.top && rect.top < overlayRect.bottom;
     });
-    if (!hasVisibleTarget) {
+    if (!isVisibleOnPdfPage()) {
       page.remove();
       continue;
+    }
+
+    const alignment = estimatePdfOverlayYAlignment(page, overlayRect, paperHeight);
+    if (alignment) {
+      const displayScale = paperHeight / state.pdfPageTextIndex.pageSize.height;
+      page.style.transform = `translateY(${alignment.offset * displayScale}px) scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height * alignment.slope}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
+      if (isVisibleOnPdfPage()) selectedAlignment = alignment;
+      else page.style.transform = baseTransform;
     }
 
     selectedMapping = pageMapping;
@@ -1291,6 +1379,11 @@ function renderPdfCellSelectionOverlay() {
   }
   overlay.dataset.sourcePageIndex = String(selectedMapping.sourcePageIndex);
   overlay.dataset.overflowPageOffset = String(selectedMapping.overflowPageOffset);
+  if (selectedAlignment) {
+    overlay.dataset.yAlignmentScale = selectedAlignment.slope.toFixed(5);
+    overlay.dataset.yAlignmentOffset = selectedAlignment.offset.toFixed(2);
+    overlay.dataset.yAlignmentAnchors = String(selectedAlignment.inlierCount);
+  }
 
   for (const cell of targetCells) {
     cell.addEventListener('click', (event) => {
@@ -2032,6 +2125,7 @@ function setSampleFile(file) {
   state.docxPages = [];
   state.docxPageSizes = [];
   state.pdfDocument = null;
+  state.pdfPageTextIndex = null;
   state.pdfPaper = null;
   state.wordAnalysis = null;
   state.previewMode = null;
@@ -2190,6 +2284,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
   if (token !== state.renderToken) return false;
 
   state.pdfDocument = pdf;
+  state.pdfPageTextIndex = null;
   state.previewPageCount = pdf.numPages;
   state.pageIndex = Math.min(state.pageIndex, pdf.numPages - 1);
   state.previewMode = 'pdf';
@@ -2206,6 +2301,7 @@ async function renderPdfDocument(pdfBlob, token, engine = state.pdfEngine, diagn
   } catch (error) {
     if (token === state.renderToken) {
       state.pdfDocument = null;
+      state.pdfPageTextIndex = null;
       state.pdfPaper = null;
       state.renderedPdfPageIndex = -1;
       state.previewMode = null;
@@ -2251,6 +2347,7 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
     }
     if (!isCurrentRequest()) return false;
     const baseViewport = page.getViewport({ scale: 1 });
+    const textContentPromise = page.getTextContent().catch(() => null);
     const availableWidth = Math.max(280, elements.canvasArea.clientWidth - 80);
     const fitScale = Math.min(1.35, availableWidth / baseViewport.width);
     const displayScale = fitScale * state.zoom;
@@ -2279,6 +2376,15 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
     await page.render({ canvasContext: context, viewport }).promise;
     if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-canvas-render-done elapsed_ms=${elapsedOfficeDiagnosticMs(canvasRenderStartedAt)} page=${pageNumber} pixel_width=${canvas.width} pixel_height=${canvas.height}`);
     if (!isCurrentRequest()) return false;
+    const textContent = await textContentPromise;
+    if (!isCurrentRequest()) return false;
+    state.pdfPageTextIndex = textContent
+      ? {
+        pageIndex: requestedPageIndex,
+        pageSize: { width: baseViewport.width, height: baseViewport.height },
+        ...buildPdfTextAnchorIndex(textContent.items, baseViewport),
+      }
+      : null;
 
     state.renderedPdfPageIndex = requestedPageIndex;
     if (!elements.pdfPreviewMount.hidden) {
@@ -2330,6 +2436,7 @@ async function renderDocxStructure(file, token, diagnosticId) {
   state.docxPages = Array.from(elements.docxPreviewMount.querySelectorAll('section.docx'));
   const previousZoom = elements.docxPreviewMount.style.zoom;
   elements.docxPreviewMount.style.zoom = '1';
+  mapPreviewTableCells();
   state.docxPageSizes = state.docxPages.map((page) => {
     page.hidden = false;
     const rect = page.getBoundingClientRect();
@@ -2345,7 +2452,6 @@ async function renderDocxStructure(file, token, diagnosticId) {
       contentHeight,
     };
   });
-  mapPreviewTableCells();
   elements.docxPreviewMount.style.zoom = String(state.zoom || Number(previousZoom) || 1);
   elements.docxPreviewMount.hidden = true;
   elements.docxPreviewMount.classList.remove('preview-measurement');
@@ -2405,6 +2511,7 @@ async function loadPreview(file) {
   state.previewMode = null;
   removePdfCellSelectionOverlay();
   state.pdfDocument = null;
+  state.pdfPageTextIndex = null;
   state.pdfPaper = null;
   state.docxPages = [];
   state.docxPageSizes = [];
@@ -2488,6 +2595,7 @@ async function loadPreview(file) {
     state.renderedPdfPageIndex = -1;
     state.previewMode = null;
     state.pdfDocument = null;
+    state.pdfPageTextIndex = null;
     state.pdfPaper = null;
     elements.previewLoading.hidden = true;
     elements.previewHost.hidden = true;
@@ -2646,6 +2754,7 @@ function processSourceFolder(files) {
     state.docxPages = [];
     state.docxPageSizes = [];
     state.pdfDocument = null;
+    state.pdfPageTextIndex = null;
     elements.previewHost.hidden = true;
     elements.previewLoading.hidden = true;
     elements.previewError.hidden = true;

@@ -150,23 +150,28 @@ function tableDescendants(root, wordNs, localName, skipNestedTables = true) {
 }
 
 function tableStructures(body, wordNs) {
-  return Array.from(body.getElementsByTagNameNS(wordNs, 'tbl')).map((tableNode, tableIndex) => ({
-    tableIndex,
-    node: tableNode,
-    rows: tableDescendants(tableNode, wordNs, 'tr')
-      .map((rowNode, rowIndex) => {
-        const rowProperties = tableDescendants(rowNode, wordNs, 'trPr')[0] || directChild(rowNode, wordNs, 'trPr');
-        const gridBefore = Number(wordAttribute(directChild(rowProperties, wordNs, 'gridBefore'), wordNs, 'val') || 0);
-        const gridAfter = Number(wordAttribute(directChild(rowProperties, wordNs, 'gridAfter'), wordNs, 'val') || 0);
-        return {
-          rowIndex,
-          node: rowNode,
-          gridBefore: Number.isFinite(gridBefore) ? gridBefore : 0,
-          gridAfter: Number.isFinite(gridAfter) ? gridAfter : 0,
-          cells: tableDescendants(rowNode, wordNs, 'tc'),
-        };
-      }),
-  }));
+  return Array.from(body.getElementsByTagNameNS(wordNs, 'tbl')).map((tableNode, tableIndex) => {
+    const tableProperties = directChild(tableNode, wordNs, 'tblPr');
+    const layout = wordAttribute(directChild(tableProperties, wordNs, 'tblLayout'), wordNs, 'type');
+    return {
+      tableIndex,
+      node: tableNode,
+      layout: layout === 'fixed' ? 'fixed' : 'auto',
+      rows: tableDescendants(tableNode, wordNs, 'tr')
+        .map((rowNode, rowIndex) => {
+          const rowProperties = tableDescendants(rowNode, wordNs, 'trPr')[0] || directChild(rowNode, wordNs, 'trPr');
+          const gridBefore = Number(wordAttribute(directChild(rowProperties, wordNs, 'gridBefore'), wordNs, 'val') || 0);
+          const gridAfter = Number(wordAttribute(directChild(rowProperties, wordNs, 'gridAfter'), wordNs, 'val') || 0);
+          return {
+            rowIndex,
+            node: rowNode,
+            gridBefore: Number.isFinite(gridBefore) ? gridBefore : 0,
+            gridAfter: Number.isFinite(gridAfter) ? gridAfter : 0,
+            cells: tableDescendants(rowNode, wordNs, 'tc'),
+          };
+        }),
+    };
+  });
 }
 
 /** Drop cell-relative anchors so each placement uses its saved page coordinates. */

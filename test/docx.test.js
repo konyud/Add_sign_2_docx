@@ -101,6 +101,19 @@ async function embeddedAssetIds(zip) {
   return ids.sort();
 }
 
+test('keeps fixed table layout metadata for accurate PDF cell overlays', () => {
+  const xml = new DOMParser().parseFromString(
+    `<w:document xmlns:w="${W_NS}"><w:body>
+      <w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>
+      <w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>
+      <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+    </w:body></w:document>`,
+    'application/xml',
+  );
+  const analysis = analyzeWordXml(xml);
+  assert.deepEqual(analysis.tables.map((table) => table.layout), ['fixed', 'auto']);
+});
+
 test('reads a FIO cell and matches surnames across initials, order, spacing, and case', () => {
   const xml = new DOMParser().parseFromString(
     `<w:document xmlns:w="${W_NS}"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>И.</w:t><w:tab/><w:t>И. Иванов</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,
