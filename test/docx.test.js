@@ -188,6 +188,86 @@ test('prioritizes exact harvested values before broader surname rules', async ()
   }
 });
 
+test('uses an assigned collected image when the same surname has different initials or an expanded name', async () => {
+  const assets = [
+    imageAssetWithId('fallback', 'По умолчанию.png'),
+    imageAssetWithId('nosik', 'Носик.png'),
+    imageAssetWithId('ivanov', 'Иванов.png'),
+  ];
+  const conditionCellAnchor = { tableIndex: 0, rowIndex: 0, cellIndex: 0 };
+  const collectedRules = [];
+  for (const [harvestedName, assetId] of [['А.М. Носик', 'nosik'], ['И.И. Иванов', 'ivanov']]) {
+    const source = await makeInputDocx(namedTableDocumentXml(harvestedName));
+    collectedRules.push({
+      matchText: await getTableCellTextFromDocx(source, conditionCellAnchor),
+      assetId,
+      exactMatch: true,
+    });
+  }
+  const placement = {
+    id: 'collected-exact-values',
+    assetId: 'fallback',
+    mode: 'condition',
+    pageIndex: 0,
+    x: 0.4,
+    y: 0.5,
+    width: 0.1,
+    conditionCellAnchor,
+    condition: { rules: collectedRules },
+  };
+
+  for (const [value, expectedAssetId, expectedMatchType] of [
+    ['А. М. Носик', 'nosik', 'exact'],
+    ['Носик Александр Михайлович', 'nosik', 'surname'],
+    ['Иванов И.А.', 'ivanov', 'surname'],
+    ['Сидоров С.С.', 'fallback', ''],
+  ]) {
+    let result;
+    const output = await addImagesToDocx(
+      await makeInputDocx(namedTableDocumentXml(value)),
+      [placement],
+      assets,
+      { onConditionResult: (conditionResult) => { result = conditionResult; } },
+    );
+    assert.deepEqual(await embeddedAssetIds(await JSZip.loadAsync(output)), [expectedAssetId], value);
+    assert.equal(result.selections[0].assetId, expectedAssetId, value);
+    assert.equal(result.selections[0].usedFallback, expectedAssetId === 'fallback', value);
+    assert.equal(result.selections[0].matchType, expectedMatchType, value);
+  }
+});
+
+test('does not guess between collected values with the same surname assigned to different images', async () => {
+  const assets = [
+    imageAssetWithId('fallback', 'По умолчанию.png'),
+    imageAssetWithId('ivanov-initials-i', 'Иванов И.И..png'),
+    imageAssetWithId('ivanov-initials-p', 'Иванов П.П..png'),
+  ];
+  const placement = {
+    id: 'ambiguous-collected-surname',
+    assetId: 'fallback',
+    mode: 'condition',
+    pageIndex: 0,
+    x: 0.4,
+    y: 0.5,
+    width: 0.1,
+    conditionCellAnchor: { tableIndex: 0, rowIndex: 0, cellIndex: 0 },
+    condition: { rules: [
+      { matchText: 'Иванов И.И.', assetId: 'ivanov-initials-i', exactMatch: true },
+      { matchText: 'Иванов П.П.', assetId: 'ivanov-initials-p', exactMatch: true },
+    ] },
+  };
+  let result;
+  const output = await addImagesToDocx(
+    await makeInputDocx(namedTableDocumentXml('Иванов Иван Иванович')),
+    [placement],
+    assets,
+    { onConditionResult: (conditionResult) => { result = conditionResult; } },
+  );
+  assert.deepEqual(await embeddedAssetIds(await JSZip.loadAsync(output)), ['fallback']);
+  assert.equal(result.selections[0].usedFallback, true);
+  assert.equal(result.selections[0].matchType, '');
+});
+
 test('uses per-file conditional placement adjustments in the generated DOCX', async () => {
   const assets = [
     imageAssetWithId('fallback', 'Запасная.png'),

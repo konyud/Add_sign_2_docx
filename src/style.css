@@ -329,11 +329,12 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .placement-guidance { display: flex; align-items: center; gap: 7px; min-width: 0; color: #82929c; font-size: 9.5px; line-height: 1.35; }
 .guidance-icon { display: grid; place-items: center; flex: 0 0 17px; width: 17px; height: 17px; color: #779c98; }
 .guidance-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
-.placement-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 1; min-width: 0; }
+.placement-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 8px; flex: 1; min-width: 0; }
 .placement-picker-control, .placement-mode-control { display: grid; gap: 2px; min-width: 0; color: #87969e; font-size: 7px; line-height: 1.1; }
 .placement-mode-control { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
 .placement-picker-control select, .placement-mode-control select { min-height: 26px; max-width: 185px; padding: 3px 6px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 8px; }
-.placement-preview-control { display: grid; gap: 2px; min-width: 110px; max-width: 190px; color: #87969e; font-size: 7px; line-height: 1.1; }
+.placement-preview-control { position: relative; display: flex; align-items: center; flex: 0 1 160px; width: 160px; min-width: 110px; max-width: 190px; color: #87969e; font-size: 7px; line-height: 1.1; }
+.placement-preview-control > span { position: absolute; left: 0; bottom: calc(100% + 2px); white-space: nowrap; }
 .placement-preview-control select { width: 100%; min-height: 26px; max-width: 190px; padding: 3px 6px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 8px; }
 .placement-preview-control select:disabled { background: #f3f6f6; color: #98a5a9; }
 .placement-preview-status { max-width: 200px; color: #69847e; font-size: 8px; line-height: 1.35; }
@@ -478,7 +479,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
   .workspace-footer { gap: 7px; }
   .placement-guidance { font-size: 8px; }
   .guidance-icon { display: none; }
-  .placement-tools { gap: 5px; }
+  .placement-tools { gap: 14px 5px; }
   .selected-placement-label { display: none; }
   .width-control input { width: 61px; }
   .delete-placement-button { font-size: 8px; }

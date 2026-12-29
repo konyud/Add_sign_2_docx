@@ -3,6 +3,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import JSZip from 'jszip';
 import { addImagesToDocx, analyzeWordXml, getFioValueKey, getRightCellConditionAnchor, getSupportedImageExtension, getTableCellText, getTableCellTextFromDocx, pageCoordinateFallbackPlacements } from './docx.js';
+import { createArchiveStream } from './archive.js';
 import { buildProcessingLogCsv } from './log.js';
 import { copyFilesToDirectory, reserveUniqueFilePathInDirectory, writeFileToDirectory } from './output.js';
 import { presentationPdfOutputPath, reservePresentationPdfOutputPath, siblingPdfOutputPath, wordDocxOutputPath } from './file-paths.js';
@@ -3627,21 +3628,9 @@ function dateStamp() {
 }
 
 function generateArchiveWithProgress(zip, onProgress) {
-  const stream = zip.generateInternalStream({
-    type: 'uint8array',
-    mimeType: 'application/zip',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 5 },
-  });
+  const { stream, promise } = createArchiveStream(zip, onProgress);
   state.archiveStream = stream;
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    stream.on('data', (chunk) => chunks.push(chunk));
-    stream.on('progress', onProgress);
-    stream.on('error', reject);
-    stream.on('end', () => resolve(new Blob(chunks, { type: 'application/zip' })));
-    stream.resume();
-  }).finally(() => {
+  return promise.finally(() => {
     if (state.archiveStream === stream) state.archiveStream = null;
   });
 }

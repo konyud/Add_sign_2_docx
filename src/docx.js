@@ -479,6 +479,42 @@ export function matchesFioCondition(cellText, conditionText, { exact = false } =
   return true;
 }
 
+function uniqueSurnameToken(value) {
+  const nameTokens = fioTokens(value).filter((token) => token.length > 1);
+  return nameTokens.length === 1 ? nameTokens[0] : '';
+}
+
+function uniqueCollectedSurnameRule(cellText, rules) {
+  const cellTokens = new Set(fioTokens(cellText));
+  const candidates = rules
+    .filter((rule) => rule?.exactMatch === true && rule.assetId)
+    .map((rule) => ({ rule, surname: uniqueSurnameToken(rule.matchText) }))
+    .filter(({ surname }) => surname && cellTokens.has(surname));
+  if (!candidates.length) return null;
+
+  const assetIds = new Set(candidates.map(({ rule }) => rule.assetId));
+  return assetIds.size === 1 ? candidates[0].rule : null;
+}
+
+function findMatchingFioRule(cellText, rules) {
+  const exactRule = rules.find((rule) => (
+    rule?.assetId
+    && rule.exactMatch === true
+    && matchesFioCondition(cellText, rule.matchText, { exact: true })
+  ));
+  if (exactRule) return { rule: exactRule, matchType: 'exact' };
+
+  const conditionRule = rules.find((rule) => (
+    rule?.assetId
+    && rule.exactMatch !== true
+    && matchesFioCondition(cellText, rule.matchText)
+  ));
+  if (conditionRule) return { rule: conditionRule, matchType: 'condition' };
+
+  const surnameRule = uniqueCollectedSurnameRule(cellText, rules);
+  return surnameRule ? { rule: surnameRule, matchType: 'surname' } : { rule: null, matchType: '' };
+}
+
 export async function getTableCellTextFromDocx(input, cellAnchor) {
   const zip = await JSZip.loadAsync(input);
   const documentEntry = zip.file('word/document.xml');
@@ -597,12 +633,11 @@ export async function addImagesToDocx(input, placements, assetList, { conditionC
       }
 
       const rules = Array.isArray(placement.condition?.rules) ? placement.condition.rules : [];
-      const matchedRule = issue
-        ? null
-        : rules.find((rule) => rule?.assetId && matchesFioCondition(conditionCellText, rule.matchText, { exact: rule.exactMatch === true })) || null;
+      const match = issue ? { rule: null, matchType: '' } : findMatchingFioRule(conditionCellText, rules);
+      const matchedRule = match.rule;
       const assetId = matchedRule?.assetId || placement.assetId;
       const selectedPlacement = resolvePlacementForAsset(placement, assetId);
-      selections.push({ placement, assetId, matchedRule, usedFallback: !matchedRule, issue });
+      selections.push({ placement, assetId, matchedRule, matchType: match.matchType, usedFallback: !matchedRule, issue });
       selectedPlacementById.set(placement.id, selectedPlacement);
     }
     applicablePlacements = normalizedPlacements.map((placement) => (
