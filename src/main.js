@@ -23,6 +23,7 @@ import {
 import { collectFailedSourceFiles } from './recovery.js';
 import { resolveStructuralPageCandidatesForPageIndex } from './preview-page-mapping.js';
 import { getPlacementGeometryForAsset } from './placement-geometry.js';
+import { getWordPreviewUnavailableReason as getWordPreviewUnavailableReasonText, WORD_PREVIEW_ENGINE } from './word-preview.js';
 import {
   buildPdfTextAnchorIndex,
   findUniqueTextBounds,
@@ -221,9 +222,6 @@ const elements = {
   sampleSelect: $('#sampleSelect'),
   previewStatus: $('#previewStatus'),
   previewStatusText: $('#previewStatusText'),
-  previewModeControl: $('#previewModeControl'),
-  docxPreviewModeButton: $('#docxPreviewModeButton'),
-  pdfPreviewModeButton: $('#pdfPreviewModeButton'),
   pageControl: $('#pageControl'),
   previousPageButton: $('#previousPageButton'),
   nextPageButton: $('#nextPageButton'),
@@ -387,10 +385,10 @@ function updatePrivacyNotice() {
   elements.privacyBadge.dataset.mode = local ? 'local' : 'remote';
   elements.privacyMessage.textContent = desktopApp ? 'Локальная обработка' : local ? 'Обработка локальная' : 'Удалённый сервер';
   elements.privacyBadge.title = desktopApp
-    ? 'DOCX анализируются локально; при необходимости точный PDF-предпросмотр и экспорт используют явно выбранный движок на этом компьютере.'
+    ? 'Предпросмотр документа создаётся Microsoft Word на этом компьютере; обработка результатов использует выбранный движок.'
     : local
-      ? 'Приложение запущено на localhost. Структурный предпросмотр Word работает в браузере; точный PDF и экспорт используют выбранный движок через API этого компьютера.'
-      : 'DOCX анализируются в браузере и показываются в режиме Word. Точный PDF-предпросмотр доступен только при локальном запуске с явно выбранным движком.';
+      ? 'Предпросмотр документа создаётся Microsoft Word через локальную службу приложения; обработка результатов использует выбранный движок.'
+      : 'Для предпросмотра документа приложение должно работать локально на компьютере с установленным Microsoft Word.';
   const processingNote = desktopApp
     ? 'В настольном приложении документы обрабатываются локально. Выбранный движок применяется ко всем конвертациям: LibreOffice обрабатывает документы и презентации; Microsoft Office использует Word для документов и PowerPoint для презентаций. Междвижкового переключения нет.'
     : local
@@ -634,7 +632,7 @@ function updatePdfOptions() {
   } else if (state.pdfEngine === 'word' && !powerPointAvailable) {
     engineNotice = 'Выбран Microsoft Office. Word доступен, но для PDF презентаций нужен Microsoft PowerPoint; LibreOffice не будет использоваться.';
   } else if (!local) {
-    engineNotice = 'В удалённом предпросмотре Word показывается прямо в браузере; точный PDF доступен только при локальном запуске через Start.bat с выбранным движком. PDF-экспорт на удалённом хосте настраивается отдельно.';
+    engineNotice = 'Предпросмотр документа создаётся Microsoft Word и доступен при локальном запуске приложения на компьютере с установленным Word. PDF-экспорт на удалённом хосте настраивается отдельно.';
   }
   elements.libreOfficeNotice.hidden = !engineNotice;
   elements.libreOfficeNoticeText.textContent = engineNotice;
@@ -682,13 +680,12 @@ function updatePdfOptions() {
   elements.refreshPdfButton.disabled = state.capabilitiesLoading || state.processing || state.copyingFailedFiles;
   elements.refreshPdfButton.textContent = state.capabilitiesLoading ? 'Проверяем…' : 'Проверить снова';
   updateDirectSaveOption();
-  updatePreviewModeControls();
   updateProcessButton();
 }
 
 async function loadCapabilities({ refresh = false } = {}) {
   if (state.capabilitiesLoading) return;
-  const previousDocxConversion = Boolean(state.capabilities.docxEngines?.[state.pdfEngine]);
+  const previousWordPreviewAvailable = Boolean(state.capabilities.apiAvailable && isPdfEngineAvailable(WORD_PREVIEW_ENGINE));
   state.capabilitiesLoading = true;
   updatePdfOptions();
   try {
@@ -737,11 +734,11 @@ async function loadCapabilities({ refresh = false } = {}) {
     updatePdfOptions();
     updateMarkOfWebControls();
   }
-  const legacyConversionBecameAvailable = !previousDocxConversion
-    && state.capabilities.docxEngines?.[state.pdfEngine]
-    && state.sampleFile
-    && WORD_DOCX_CONVERSION_EXTENSIONS.includes(extensionOf(state.sampleFile));
-  if (isLocalAppOrigin() && legacyConversionBecameAvailable) void loadPreview(state.sampleFile);
+  const wordPreviewAvailabilityChanged = previousWordPreviewAvailable
+    !== Boolean(state.capabilities.apiAvailable && isPdfEngineAvailable(WORD_PREVIEW_ENGINE));
+  if (isLocalAppOrigin() && wordPreviewAvailabilityChanged && state.sampleFile && !state.previewLoading) {
+    void loadPreview(state.sampleFile);
+  }
 }
 
 function updateProcessButton() {
@@ -1030,10 +1027,7 @@ function selectPlacement(placementId) {
   state.selectedPlacementId = placement.id;
   if (placement.pageIndex !== state.pageIndex) {
     state.pageIndex = placement.pageIndex;
-    if (state.previewMode === 'docx') {
-      state.docxPages.forEach((page, index) => { page.hidden = index !== state.pageIndex; });
-      renderPlacementOverlays();
-    } else if (state.previewMode === 'pdf') {
+    if (state.previewMode === 'pdf') {
       void renderCurrentPdfPage(state.renderToken).catch((error) => showToast(error.message, 'error'));
     }
     updatePreviewControls();
@@ -1064,13 +1058,11 @@ function areConditionalRulesValid(placement) {
 }
 
 function pageElementForCurrentPage() {
-  if (state.previewMode === 'pdf') return state.pdfPaper;
-  return state.docxPages[state.pageIndex] || null;
+  return state.previewMode === 'pdf' ? state.pdfPaper : null;
 }
 
 function isCurrentPreviewPageReady() {
   if (state.previewLoading || state.pdfPreviewLoading || state.pdfPageRendering) return false;
-  if (state.previewMode === 'docx') return Boolean(state.docxPages[state.pageIndex]);
   return state.previewMode === 'pdf' && Boolean(state.pdfDocument)
     && state.renderedPdfPageIndex === state.pageIndex;
 }
@@ -1144,9 +1136,7 @@ function updateTableAnchorControls() {
   elements.tableAnchorButton.textContent = state.cellSelectionMode
     ? 'Отменить выбор'
     : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
-  elements.tableAnchorButton.title = state.previewMode === 'pdf'
-    ? 'Структура DOCX автоматически совмещается с координатами уникального текста PDF отдельно для каждой таблицы.'
-    : 'Щёлкните непосредственно по ячейке исходного DOCX.';
+  elements.tableAnchorButton.title = 'Структура DOCX автоматически совмещается с координатами текста на странице Microsoft Word отдельно для каждой таблицы.';
 
   const status = state.tableTargetMappingError
     ? state.tableTargetMappingError
@@ -1369,7 +1359,7 @@ function renderPdfCellSelectionOverlay() {
 
   const overlay = document.createElement('div');
   overlay.className = 'pdf-cell-selection-overlay';
-  overlay.setAttribute('aria-label', 'Контуры ячеек для выбора в точном PDF');
+  overlay.setAttribute('aria-label', 'Контуры таблиц для выбора ячеек на странице Microsoft Word');
   overlay.classList.toggle('cell-anchor-mode', state.cellSelectionMode);
   overlay.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
   paper.appendChild(overlay);
@@ -1669,11 +1659,9 @@ function updatePlacementTools() {
     const asset = getAsset(previewAssetId);
     elements.guidanceText.textContent = !asset
       ? 'Выберите изображение и перетащите его на лист.'
-      : !placement.cellAnchor && state.previewMode === 'docx'
-        ? 'Word-предпросмотр здесь приблизительный; для точных координат вне таблиц переключитесь на PDF.'
-        : conditional
-          ? 'Выберите файл для проверки; размер и положение сохраняются отдельно для него. Можно перемещать и менять размер прямо на странице.'
-          : 'Перетаскивайте изображение за центр; размер меняется за нижний правый угол.';
+      : conditional
+        ? 'Выберите файл для проверки; размер и положение сохраняются отдельно для него. Можно перемещать и менять размер прямо на странице.'
+        : 'Перетаскивайте изображение за центр; размер меняется за нижний правый угол.';
   } else if (!state.sampleFile) {
     elements.guidanceText.textContent = 'Изображение можно перетащить из списка слева прямо на страницу.';
   } else if (!state.assets.length) {
@@ -1739,9 +1727,7 @@ function renderPlacementRulesDialog() {
     : state.tableTargetMappingError
       ? state.tableTargetMappingError
       : previewReadyForCellSelection
-        ? state.previewMode === 'pdf'
-          ? 'Выберите ячейку с фамилией в точном PDF-предпросмотре.'
-          : 'Выберите ячейку с фамилией непосредственно в предпросмотре Word.'
+        ? 'Выберите ячейку с фамилией на странице Microsoft Word.'
         : 'Для выбора источника дождитесь готовности предпросмотра таблицы.';
   elements.collectPlacementValuesButton.disabled = busy || !state.wordFiles.length || !state.assets.length;
   elements.collectPlacementValuesButton.title = placement.conditionCellAnchor
@@ -2013,9 +1999,6 @@ function getPlacementPreviewAssetId(placement) {
 }
 
 function getCurrentPreviewPageSizeInTwips() {
-  if (state.previewMode === 'docx') {
-    return state.wordAnalysis?.pages?.[state.pageIndex]?.size || null;
-  }
   const pageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
   return pageSize?.width && pageSize?.height
     ? { width: pageSize.width * 20, height: pageSize.height * 20 }
@@ -2051,36 +2034,6 @@ function getPlacementPreviewGeometry(placement, geometry) {
   if (placement.pageIndex !== state.pageIndex) return fallback;
 
   const targetKey = `[data-cell-anchor-key="${CSS.escape(cellAnchorKey(placement.cellAnchor))}"]`;
-  if (state.previewMode === 'docx' && needsMapping) {
-    const page = state.docxPages[state.pageIndex];
-    const cell = page?.querySelector(targetKey);
-    if (!page || !cell) return { ...fallback, mappingUnavailable: false, missingCell: true };
-    const pageSize = state.wordAnalysis?.pages?.[state.pageIndex]?.size;
-    const sampleSize = placement.cellAnchor.samplePageSize;
-    const paragraphLeftX = Number(placement.cellAnchor.paragraphLeftX);
-    const paragraphTopY = Number(placement.cellAnchor.paragraphTopY);
-    const paragraph = Array.from(cell.querySelectorAll('p'))
-      .find((candidate) => candidate.closest('td, th') === cell);
-    const paragraphBounds = getTextRangeBounds(paragraph || cell);
-    const pageRect = page.getBoundingClientRect();
-    if (!paragraphBounds || !pageRect.width || !pageRect.height
-      || !pageSize?.width || !pageSize?.height || !sampleSize?.width || !sampleSize?.height
-      || !Number.isFinite(paragraphLeftX) || !Number.isFinite(paragraphTopY)) {
-      return { ...fallback, mappingUnavailable: true };
-    }
-    const paragraphX = (paragraphBounds.left - pageRect.left) / pageRect.width;
-    const paragraphY = (paragraphBounds.top - pageRect.top) / pageRect.height;
-    return {
-      geometry: {
-        ...geometry,
-        x: paragraphX + (geometry.x - paragraphLeftX) * sampleSize.width / pageSize.width,
-        y: paragraphY + (geometry.y - paragraphTopY) * sampleSize.height / pageSize.height,
-      },
-      mapped: true,
-      differentSample,
-    };
-  }
-
   const pageSize = state.pdfPageTextIndex?.pageSize || state.pdfPageSize;
   if (state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex
     || !state.pdfCellSelectionOverlay || !state.pdfPaper || !pageSize) return fallback;
@@ -2353,9 +2306,6 @@ function handleDrop(pageElement, event, pageIndex) {
   const width = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
   const height = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
   state.pageIndex = pageIndex;
-  if (state.previewMode === 'docx') {
-    state.docxPages.forEach((page, index) => { page.hidden = index !== pageIndex; });
-  }
   updatePreviewControls();
   renderPlacementOverlays();
   addPlacement(assetId, { x: width, y: height, center: true });
@@ -2382,14 +2332,13 @@ function attachDropHandlers(pageElement, pageIndex) {
 }
 
 function updatePreviewControls() {
-  const count = state.previewMode === 'docx'
-    ? Math.max(1, state.docxPages.length)
-    : Math.max(1, state.previewPageCount || 1);
+  const count = Math.max(1, state.previewPageCount || 1);
   const page = Math.min(state.pageIndex + 1, count);
   const previewReady = isCurrentPreviewPageReady();
   const controlsBusy = state.processing || state.copyingFailedFiles || state.previewLoading
     || state.pdfPreviewLoading || state.pdfPageRendering;
-  elements.pageControl.hidden = !state.sampleFile || !previewReady || count <= 1;
+  const wordPreviewReady = Boolean(state.sampleFile && isCurrentPreviewPageReady());
+  elements.pageControl.hidden = !wordPreviewReady || count <= 1;
   elements.currentPageNumber.textContent = String(page);
   elements.totalPageNumber.textContent = String(count);
   elements.previousPageButton.disabled = controlsBusy || !previewReady || state.pageIndex <= 0;
@@ -2398,78 +2347,41 @@ function updatePreviewControls() {
   elements.zoomInButton.disabled = controlsBusy || !previewReady || state.zoom >= 1.3;
   elements.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
   updatePlaceImageButton();
-  updatePreviewModeControls();
 }
 
-function setPreviewStatus(text, approximate = false, detail = '') {
+function setPreviewStatus(text, detail = '') {
   elements.previewStatus.hidden = !text;
-  elements.previewStatus.classList.toggle('approximate', approximate);
   elements.previewStatusText.textContent = text || '';
   elements.previewStatus.title = detail || '';
 }
 
-function getPdfPreviewUnavailableReason(engine = state.pdfEngine) {
-  if (!isLocalAppOrigin()) return 'Точный PDF-предпросмотр доступен только при локальном запуске приложения.';
-  if (engine !== 'libreoffice' && engine !== 'word') {
-    return 'Для точного PDF выберите LibreOffice или Microsoft Office в разделе «Результат».';
-  }
-  if (!isPdfEngineAvailable(engine)) {
-    return `Не найден компонент выбранного движка «${pdfEngineChoiceLabel(engine)}» для подготовки PDF.`;
-  }
-  if (import.meta.env.VITE_DISABLE_WORD_PDF_PREVIEW === '1' && engine === 'word') {
-    return 'Точный PDF-предпросмотр отключён параметром диагностического запуска.';
-  }
-  return '';
-}
-
-function updatePreviewModeControls() {
-  const ready = Boolean(state.sampleFile && state.docxPages.length && state.previewMode && !state.previewLoading);
-  elements.previewModeControl.hidden = !ready;
-  const busy = state.processing || state.copyingFailedFiles || state.previewLoading
-    || state.pdfPreviewLoading || state.pdfPageRendering;
-  const pdfUnavailable = state.pdfDocument ? '' : getPdfPreviewUnavailableReason();
-  elements.docxPreviewModeButton.disabled = busy;
-  elements.pdfPreviewModeButton.disabled = busy || Boolean(pdfUnavailable);
-  elements.docxPreviewModeButton.setAttribute('aria-pressed', String(state.previewMode === 'docx'));
-  elements.pdfPreviewModeButton.setAttribute('aria-pressed', String(state.previewMode === 'pdf'));
-  elements.docxPreviewModeButton.title = 'Показать структуру исходного Word и выбирать ячейки непосредственно в таблице.';
-  elements.pdfPreviewModeButton.title = pdfUnavailable || 'Показать точный PDF-предпросмотр.';
-}
-
-function activateDocxPreview() {
-  if (!state.docxPages.length) return false;
-  state.previewMode = 'docx';
-  state.previewPageCount = state.docxPages.length;
-  state.pageIndex = Math.max(0, Math.min(state.pageIndex, state.docxPages.length - 1));
-  state.docxPages.forEach((page, index) => {
-    page.hidden = index !== state.pageIndex;
+function getWordPreviewUnavailableReason() {
+  return getWordPreviewUnavailableReasonText({
+    local: isLocalAppOrigin(),
+    apiAvailable: state.capabilities.apiAvailable,
+    wordAvailable: isPdfEngineAvailable(WORD_PREVIEW_ENGINE),
   });
-  elements.previewHost.hidden = false;
-  elements.previewError.hidden = true;
-  elements.docxPreviewMount.hidden = false;
-  elements.pdfPreviewMount.hidden = true;
-  removePdfCellSelectionOverlay();
-  refreshCellAnchorClasses();
-  setPreviewStatus(
-    'Исходный Word · приближённо',
-    true,
-    'DOCX отображается в браузере по структуре документа. Табуляции, переносы и пагинация могут отличаться от Microsoft Word. Для точного размещения вне таблиц переключитесь на PDF до добавления подписи.',
-  );
-  updatePreviewControls();
-  updateTableAnchorControls();
-  renderPlacementOverlays();
-  updatePlacementTools();
-  updateProcessButton();
+}
+
+async function ensureWordPreviewAvailable(token) {
+  if (!isLocalAppOrigin()) throw new Error(getWordPreviewUnavailableReason());
+  if (!state.capabilitiesLoading && !state.capabilities.apiAvailable) {
+    await loadCapabilities({ refresh: true });
+  }
+  while (state.capabilitiesLoading) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (token !== state.renderToken) return false;
+  }
+  if (token !== state.renderToken) return false;
+  const unavailableReason = getWordPreviewUnavailableReason();
+  if (unavailableReason) throw new Error(unavailableReason);
   return true;
 }
 
 async function activatePdfPreview() {
   if (state.processing || state.copyingFailedFiles || state.pdfPreviewLoading) return false;
-  const unavailableReason = state.pdfDocument ? '' : getPdfPreviewUnavailableReason();
-  if (unavailableReason) {
-    showToast(unavailableReason, 'error');
-    return false;
-  }
+  const unavailableReason = getWordPreviewUnavailableReason();
+  if (unavailableReason) throw new Error(unavailableReason);
 
   if (state.pdfDocument) {
     state.previewMode = 'pdf';
@@ -2478,22 +2390,16 @@ async function activatePdfPreview() {
     elements.previewHost.hidden = false;
     elements.docxPreviewMount.hidden = true;
     elements.pdfPreviewMount.hidden = false;
-    setPreviewStatus(`Точный PDF · ${pdfEngineLabel()}`, false);
+    setPreviewStatus('Microsoft Word');
     updatePreviewControls();
     updateTableAnchorControls();
     if (state.renderedPdfPageIndex !== state.pageIndex) {
-      try {
-        await renderCurrentPdfPage(state.renderToken, state.pdfPreviewDiagnosticId);
-      } catch (error) {
-        activateDocxPreview();
-        showToast(`Не удалось отрисовать PDF: ${error.message || 'ошибка страницы.'}`, 'error');
-        return false;
-      }
+      await renderCurrentPdfPage(state.renderToken, state.pdfPreviewDiagnosticId);
     } else {
       refreshPdfCellSelectionOverlay();
       renderPlacementOverlays();
     }
-    setPreviewStatus(`Точный PDF · ${pdfEngineLabel()}`, false);
+    setPreviewStatus('Microsoft Word');
     updatePreviewControls();
     updateTableAnchorControls();
     updatePlacementTools();
@@ -2501,18 +2407,15 @@ async function activatePdfPreview() {
   }
 
   const editableFile = state.previewEditableFile;
-  if (!editableFile) {
-    showToast('Не найден подготовленный DOCX для PDF-предпросмотра.', 'error');
-    return false;
-  }
-  const engine = state.pdfEngine;
+  if (!editableFile) throw new Error('Не найден подготовленный DOCX для предпросмотра Microsoft Word.');
+  const engine = WORD_PREVIEW_ENGINE;
   const diagnosticId = state.pdfPreviewDiagnosticId || createOfficeDiagnosticId('preview-pdf');
   const token = state.renderToken;
   const controller = new AbortController();
   state.previewController?.abort();
   state.previewController = controller;
   state.pdfPreviewLoading = true;
-  setPreviewStatus('Готовим точный PDF…', false);
+  setPreviewStatus('Готовим предпросмотр Microsoft Word…');
   updatePreviewControls();
   updateTableAnchorControls();
   try {
@@ -2527,7 +2430,7 @@ async function activatePdfPreview() {
       diagnosticId,
     );
     if (!rendered || token !== state.renderToken) return false;
-    setPreviewStatus(`Точный PDF · ${pdfEngineLabel(engine)}`, false);
+    setPreviewStatus('Microsoft Word');
     updatePreviewControls();
     updateTableAnchorControls();
     updatePlacementTools();
@@ -2535,12 +2438,8 @@ async function activatePdfPreview() {
   } catch (error) {
     if (token !== state.renderToken) return false;
     state.pdfPreviewLoading = false;
-    activateDocxPreview();
-    setPreviewStatus('Исходный Word · приближённо', true, `Не удалось подготовить PDF: ${error.message || 'ошибка конвертации.'} Вёрстка браузера может отличаться от Microsoft Word.`);
-    showToast(`Не удалось подготовить точный PDF: ${error.message || 'ошибка конвертации.'}`, 'error');
-    updatePreviewControls();
-    updateTableAnchorControls();
-    return false;
+    setPreviewStatus('');
+    throw error;
   } finally {
     if (state.previewController === controller) state.previewController = null;
     if (token === state.renderToken) {
@@ -2648,9 +2547,9 @@ async function getEditableWordFile(file, { useCache = file === state.sampleFile,
   }
 }
 
-async function getWordAnalysis(file, diagnosticId) {
+async function getWordAnalysis(file, diagnosticId, engine = WORD_PREVIEW_ENGINE) {
   const editableStartedAt = performance.now();
-  const editableFile = await getEditableWordFile(file, { diagnosticId });
+  const editableFile = await getEditableWordFile(file, { diagnosticId, engine });
   logOfficeDiagnostic(diagnosticId, `client=preview stage=editable-docx-ready elapsed_ms=${elapsedOfficeDiagnosticMs(editableStartedAt)} format=${extensionOf(editableFile)} bytes=${editableFile.size}`);
   const buffer = await editableFile.arrayBuffer();
   const zipStartedAt = performance.now();
@@ -2906,7 +2805,8 @@ async function renderDocxStructure(file, token, diagnosticId) {
   elements.docxPreviewMount.style.zoom = String(state.zoom || Number(previousZoom) || 1);
   elements.docxPreviewMount.hidden = true;
   elements.docxPreviewMount.classList.remove('preview-measurement');
-  elements.docxPreviewMount.inert = false;
+  elements.docxPreviewMount.setAttribute('aria-hidden', 'true');
+  elements.docxPreviewMount.inert = true;
   if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=structure-model-ready elapsed_ms=${elapsedOfficeDiagnosticMs(renderStartedAt)} section_count=${state.docxPages.length} page_sizes=${state.docxPageSizes.map((page) => `${Math.round(page.height)}:${Math.round(page.contentHeight)}`).join(',')}`);
   return true;
 }
@@ -2968,7 +2868,7 @@ async function loadPreview(file) {
   state.pdfPaper = null;
   state.docxPages = [];
   state.docxPageSizes = [];
-  setPreviewStatus('', false);
+  setPreviewStatus('');
   elements.previewError.hidden = true;
   elements.previewLoading.hidden = false;
   elements.previewHost.hidden = true;
@@ -2985,7 +2885,9 @@ async function loadPreview(file) {
   elements.sampleSelect.title = relativePath(file);
   let analysisReady = false;
   try {
-    const { analysis, buffer, editableFile } = await getWordAnalysis(file, diagnosticId);
+    const wordPreviewReady = await ensureWordPreviewAvailable(token);
+    if (!wordPreviewReady || token !== state.renderToken) return;
+    const { analysis, buffer, editableFile } = await getWordAnalysis(file, diagnosticId, WORD_PREVIEW_ENGINE);
     if (token !== state.renderToken) return;
     analysisReady = true;
     logOfficeDiagnostic(diagnosticId, `client=preview stage=analysis-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} docx_bytes=${buffer.byteLength}`);
@@ -2994,20 +2896,35 @@ async function loadPreview(file) {
     state.pageIndex = 0;
     elements.previewHost.hidden = false;
 
-    const structureReady = await renderDocxStructure(editableFile, token, diagnosticId);
-    if (!structureReady || token !== state.renderToken) return;
-    if (!state.docxPages.length) throw new Error('В документе не найдены страницы для предпросмотра.');
-    state.docxPages.forEach((page, index) => attachDropHandlers(page, index));
+    try {
+      const structureReady = await renderDocxStructure(editableFile, token, diagnosticId);
+      if (token !== state.renderToken) return;
+      if (!structureReady || !state.docxPages.length) {
+        throw new Error('Не удалось подготовить структуру таблиц DOCX.');
+      }
+    } catch (structureError) {
+      if (token !== state.renderToken) return;
+      logOfficeDiagnostic(diagnosticId, `client=preview stage=table-overlay-model-unavailable error_name=${structureError?.name || 'Error'}`);
+      state.docxPages = [];
+      state.docxPageSizes = [];
+      elements.docxPreviewMount.replaceChildren();
+      elements.docxPreviewMount.hidden = true;
+      if (state.wordAnalysis.tables?.length) {
+        state.tableTargetMappingError = 'Не удалось подготовить слой выбора ячеек таблицы. Перезагрузите образец или выберите размещение на странице.';
+      }
+    }
+    if (token !== state.renderToken) return;
     state.previewLoading = false;
     elements.previewLoading.hidden = true;
     elements.previewHost.hidden = false;
     elements.previewError.hidden = true;
-    activateDocxPreview();
+    const rendered = await activatePdfPreview();
+    if (!rendered || token !== state.renderToken) return;
     updatePreviewControls();
     updateTableAnchorControls();
     updatePlacementTools();
     updateProcessButton();
-    logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=docx page_count=${state.previewPageCount}`);
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=pdf engine=${WORD_PREVIEW_ENGINE} page_count=${state.previewPageCount}`);
   } catch (error) {
     if (token !== state.renderToken) return;
     logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-failed elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} error_name=${error?.name || 'Error'}`);
@@ -3030,14 +2947,17 @@ async function loadPreview(file) {
     elements.docxPreviewMount.hidden = true;
     elements.docxPreviewMount.replaceChildren();
     elements.previewError.hidden = false;
-    elements.previewErrorTitle.textContent = analysisReady
-      ? 'Не удалось показать предпросмотр Word'
-      : 'Не удалось открыть документ';
+    const wordPreviewUnavailableReason = getWordPreviewUnavailableReason();
+    elements.previewErrorTitle.textContent = wordPreviewUnavailableReason
+      ? 'Предпросмотр Microsoft Word недоступен'
+      : analysisReady
+        ? 'Не удалось подготовить предпросмотр Microsoft Word'
+        : 'Не удалось открыть документ';
     elements.previewErrorText.textContent = analysisReady
-      ? error?.message || 'Не удалось отобразить структуру DOCX в браузере.'
+      ? error?.message || 'Не удалось подготовить предпросмотр Microsoft Word.'
       : `${relativePath(file)}: ${error?.message || 'Проверьте, что файл не повреждён и имеет формат DOC, DOCX или ODT.'}`;
-    console.error(`Не удалось открыть предпросмотр Word «${relativePath(file)}»:`, error);
-    setPreviewStatus('', false);
+    console.error(`Не удалось открыть предпросмотр Microsoft Word «${relativePath(file)}»:`, error);
+    setPreviewStatus('');
     updatePreviewControls();
     updateTableAnchorControls();
     updatePlacementTools();
@@ -3058,10 +2978,7 @@ function changePage(nextPage) {
   if (target === state.pageIndex) return;
   state.pageIndex = target;
   state.selectedPlacementId = null;
-  if (state.previewMode === 'docx') {
-    state.docxPages.forEach((page, index) => { page.hidden = index !== state.pageIndex; });
-    renderPlacementOverlays();
-  } else if (state.previewMode === 'pdf') {
+  if (state.previewMode === 'pdf') {
     renderCurrentPdfPage(state.renderToken).catch((error) => showToast(error.message, 'error'));
   }
   updatePreviewControls();
@@ -3071,9 +2988,7 @@ function changePage(nextPage) {
 function changeZoom(delta) {
   state.zoom = Math.max(0.55, Math.min(1.3, Math.round((state.zoom + delta) * 100) / 100));
   elements.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
-  if (state.previewMode === 'docx') {
-    elements.docxPreviewMount.style.zoom = String(state.zoom);
-  } else if (state.previewMode === 'pdf') {
+  if (state.previewMode === 'pdf') {
     renderCurrentPdfPage(state.renderToken).catch((error) => showToast(error.message, 'error'));
   }
 }
@@ -3197,7 +3112,7 @@ function processSourceFolder(files) {
     elements.previewError.hidden = true;
     elements.emptyState.hidden = true;
     elements.noDocxState.hidden = false;
-    setPreviewStatus('', false);
+    setPreviewStatus('');
   }
   updatePreviewControls();
   updatePlacementTools();
@@ -4176,14 +4091,6 @@ async function activateTableCellSelectionMode(mode) {
     showToast(PDF_TABLE_ALIGNMENT_ERROR, 'error');
     return false;
   }
-  if (state.previewMode === 'docx'
-    && !state.docxPages[state.pageIndex]?.querySelector('.cell-anchor-target[data-cell-anchor-key]')) {
-    state.cellSelectionMode = false;
-    state.conditionCellSelectionMode = false;
-    refreshCellAnchorClasses();
-    showToast('На этой странице Word нет сопоставленных ячеек таблицы DOCX.', 'error');
-    return false;
-  }
   refreshCellAnchorClasses();
   updateTableAnchorControls();
   return true;
@@ -4275,8 +4182,6 @@ function attachEvents() {
   });
   elements.conditionCellButton.addEventListener('click', () => { void toggleConditionCellSelectionMode(); });
   elements.clearConditionCellButton.addEventListener('click', clearConditionCellAnchor);
-  elements.docxPreviewModeButton.addEventListener('click', () => activateDocxPreview());
-  elements.pdfPreviewModeButton.addEventListener('click', () => { void activatePdfPreview(); });
   elements.previousPageButton.addEventListener('click', () => changePage(state.pageIndex - 1));
   elements.nextPageButton.addEventListener('click', () => changePage(state.pageIndex + 1));
   elements.zoomOutButton.addEventListener('click', () => changeZoom(-0.1));
@@ -4331,7 +4236,6 @@ function attachEvents() {
     state.pdfEngine = selectedEngine;
     invalidateResults();
     updatePdfOptions();
-    if (state.sampleFile && isLocalAppOrigin()) void loadPreview(state.sampleFile);
   });
   elements.wordPdfOption.addEventListener('change', onExportOptionChange);
   elements.powerPointPdfOption.addEventListener('change', onExportOptionChange);
