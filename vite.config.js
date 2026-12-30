@@ -35,7 +35,12 @@ function getOfficeDiagnosticId(request) {
     : createOfficeDiagnosticId();
 }
 
+export function shouldLogOfficeDiagnostics(env = process.env) {
+  return env.DOCX_SIGN_OFFICE_DIAGNOSTICS === '1';
+}
+
 function logOfficeDiagnostic(diagnosticId, message) {
+  if (!shouldLogOfficeDiagnostics()) return;
   console.info(`[Office diagnostic ${diagnosticId}] ${message}`);
 }
 

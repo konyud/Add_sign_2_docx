@@ -158,31 +158,31 @@ jobs:
           }
           Write-Host 'The NSIS-installed app launched and rendered the UI successfully.'
 
+      - name: Package browser ZIP
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'docx-signature-browser'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item -Path @('README.md', 'Start.bat', 'Start-Diagnostics.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
+          Copy-Item -Path 'src' -Destination $bundle -Recurse
+          $archive = Join-Path $PWD 'release/docx-signature-browser.zip'
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive -Force
+
       - name: Package browser diagnostics ZIP
         shell: pwsh
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'docx-signature-browser-diagnostics'
           New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-          Copy-Item -Path @('README.md', 'Start.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
+          Copy-Item -Path @('README.md', 'Start.bat', 'Start-Diagnostics.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
           Copy-Item -Path 'src' -Destination $bundle -Recurse
-          @'
-          @echo off
-          setlocal
-          set "DOCX_SIGN_DIAGNOSTIC_WORD_VISIBLE=1"
-          set "VITE_DISABLE_WORD_PDF_PREVIEW=1"
-          set "DOCX_SIGN_WORD_COM_HOST=cscript"
-          set "NPM_CONFIG_OMIT=dev"
-          call "%~dp0Start.bat"
-          exit /b %ERRORLEVEL%
-          '@ | Set-Content -Path (Join-Path $bundle 'Start-Diagnostics.bat') -Encoding ascii
           @'
           ПОДПИСЬ — браузерная версия с диагностикой Word
 
-          Запускайте Start-Diagnostics.bat, а не Start.bat: он отключает отдельный PDF-предпросмотр Word и показывает окно Word. Структурный предпросмотр DOCX остаётся доступен; Word PDF экспорт на Windows выполняется через cscript/VBScript, без LibreOffice-fallback.
+          Запускайте Start-Diagnostics.bat, а не Start.bat: он включает подробные сообщения Office в окне сервера и отключает отдельный Word PDF-предпросмотр. Структурный предпросмотр DOCX остаётся доступен; пакетный Word PDF экспорт на Windows выполняется через cscript/VBScript, без LibreOffice-fallback. Microsoft Word работает скрыто.
 
-          1. Сохраните и закройте открытые документы Word, затем распакуйте архив и запустите Start-Diagnostics.bat. Не закрывайте окно сервера.
-          2. В браузере откройте F12 → Console и выберите Microsoft Word.
-          3. Повторите обработку; при зависании проверьте появившееся окно Word. Если виден диалог, не закрывайте его — пришлите его текст или скриншот.
+          1. Сохраните и закройте открытые документы Word, распакуйте архив и запустите Start-Diagnostics.bat. Не закрывайте окно сервера.
+          2. В браузере откройте F12 → Console и выберите Microsoft Office.
+          3. Повторите обработку. Если она зависает, оставьте приложение и окно сервера открытыми.
           4. Пришлите строки [Office diagnostic ...] из Console и окна сервера, особенно export-pdf-start и последующие output-watch с размерами PDF. Также важно значение owned_word_pid в строке Word launch-done.
 
           Логи содержат только этапы, время, размеры и временный PID процесса; документы и изображения отправлять не нужно. Не отправляйте сами документы.
@@ -195,6 +195,14 @@ jobs:
         with:
           name: windows-desktop-installer
           path: release/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload browser ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-app-zip
+          path: release/docx-signature-browser.zip
           if-no-files-found: error
           retention-days: 14
 

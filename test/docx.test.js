@@ -550,6 +550,35 @@ test('maps a break inside a paragraph to the continuation page', () => {
   assert.equal(analysis.pages[1].continuationFrom, analysis.paragraphs[0]);
 });
 
+test('keeps a page-coordinate image fixed to page dimensions when the source paragraph has Word tab stops', async () => {
+  const tabbedDocumentXml = `<w:document xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:body>
+    <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="3600"/></w:tabs></w:pPr><w:r><w:t>Текст до табуляции</w:t><w:tab/><w:t>Подпись</w:t></w:r></w:p>
+    <w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>
+  </w:body></w:document>`;
+  const source = await makeInputDocx(tabbedDocumentXml);
+  const asset = imageAsset();
+  const output = await addImagesToDocx(source, [{
+    id: 'tabbed-page-placement',
+    assetId: asset.id,
+    pageIndex: 0,
+    x: 0.31,
+    y: 0.42,
+    width: 0.2,
+  }], [asset]);
+  const zip = await JSZip.loadAsync(output);
+  const xml = new DOMParser().parseFromString(await zip.file('word/document.xml').async('string'), 'application/xml');
+  const anchor = xml.getElementsByTagNameNS(WP_NS, 'anchor')[0];
+  const horizontalOffset = anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0]
+    .getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent;
+  const verticalOffset = anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0]
+    .getElementsByTagNameNS(WP_NS, 'posOffset')[0].textContent;
+
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionH')[0].getAttribute('relativeFrom'), 'page');
+  assert.equal(anchor.getElementsByTagNameNS(WP_NS, 'positionV')[0].getAttribute('relativeFrom'), 'page');
+  assert.equal(horizontalOffset, String(Math.round(0.31 * 12240 * 635)));
+  assert.equal(verticalOffset, String(Math.round(0.42 * 15840 * 635)));
+});
+
 test('adds a floating page-relative image and the package relationships', async () => {
   const source = await makeInputDocx();
   const asset = imageAsset();

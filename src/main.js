@@ -115,13 +115,11 @@ const state = {
   failedFileCopies: [],
   copyingFailedFiles: false,
   outputDirectoryHandle: null,
-  directSaveRun: false,
-  resultLinesShown: { success: 0, issues: 0 },
-  omittedResultLines: { success: 0, issues: 0 },
 };
 const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const PREVIEW_PDF_TIMEOUT_MS = 90_000;
+const DOCX_TAB_STOP_LAYOUT_DELAY_MS = 550;
 const PDF_TABLE_ALIGNMENT_ERROR = 'Не удалось надёжно совместить таблицу DOCX с этой PDF-страницей по текстовым якорям. Проверьте, что PDF соответствует этому DOCX и содержит извлекаемый текст.';
 const pdfPreviewDiagnosticsEnabled = import.meta.env.VITE_PDF_PREVIEW_DIAGNOSTICS === '1';
 const PDF_IMAGE_OPERATOR_NAMES = [
@@ -146,6 +144,7 @@ function createOfficeDiagnosticId(scope) {
 }
 
 function logOfficeDiagnostic(diagnosticId, message) {
+  if (!pdfPreviewDiagnosticsEnabled) return;
   console.info(`[Office diagnostic ${diagnosticId}] ${message}`);
 }
 
@@ -1670,9 +1669,11 @@ function updatePlacementTools() {
     const asset = getAsset(previewAssetId);
     elements.guidanceText.textContent = !asset
       ? 'Выберите изображение и перетащите его на лист.'
-      : conditional
-        ? 'Выберите файл для проверки; размер и положение сохраняются отдельно для него. Можно перемещать и менять размер прямо на странице.'
-        : 'Перетаскивайте изображение за центр; размер меняется за нижний правый угол.';
+      : !placement.cellAnchor && state.previewMode === 'docx'
+        ? 'Word-предпросмотр здесь приблизительный; для точных координат вне таблиц переключитесь на PDF.'
+        : conditional
+          ? 'Выберите файл для проверки; размер и положение сохраняются отдельно для него. Можно перемещать и менять размер прямо на странице.'
+          : 'Перетаскивайте изображение за центр; размер меняется за нижний правый угол.';
   } else if (!state.sampleFile) {
     elements.guidanceText.textContent = 'Изображение можно перетащить из списка слева прямо на страницу.';
   } else if (!state.assets.length) {
@@ -2450,9 +2451,9 @@ function activateDocxPreview() {
   removePdfCellSelectionOverlay();
   refreshCellAnchorClasses();
   setPreviewStatus(
-    'Исходный Word',
+    'Исходный Word · приближённо',
     true,
-    'DOCX отображается в браузере по структуре документа; вёрстка может немного отличаться от Microsoft Word.',
+    'DOCX отображается в браузере по структуре документа. Табуляции, переносы и пагинация могут отличаться от Microsoft Word. Для точного размещения вне таблиц переключитесь на PDF до добавления подписи.',
   );
   updatePreviewControls();
   updateTableAnchorControls();
@@ -2535,7 +2536,7 @@ async function activatePdfPreview() {
     if (token !== state.renderToken) return false;
     state.pdfPreviewLoading = false;
     activateDocxPreview();
-    setPreviewStatus('Исходный Word', true, `Не удалось подготовить PDF: ${error.message || 'ошибка конвертации.'}`);
+    setPreviewStatus('Исходный Word · приближённо', true, `Не удалось подготовить PDF: ${error.message || 'ошибка конвертации.'} Вёрстка браузера может отличаться от Microsoft Word.`);
     showToast(`Не удалось подготовить точный PDF: ${error.message || 'ошибка конвертации.'}`, 'error');
     updatePreviewControls();
     updateTableAnchorControls();
@@ -2872,11 +2873,16 @@ async function renderDocxStructure(file, token, diagnosticId) {
     ignoreLastRenderedPageBreak: false,
     ignoreWidth: false,
     ignoreHeight: false,
+    experimental: true,
     renderHeaders: true,
     renderFooters: true,
     renderFootnotes: true,
     renderEndnotes: true,
   });
+  if (token !== state.renderToken) return false;
+  if (elements.docxPreviewMount.querySelector('.docx-tab-stop')) {
+    await new Promise((resolve) => setTimeout(resolve, DOCX_TAB_STOP_LAYOUT_DELAY_MS));
+  }
   if (token !== state.renderToken) return false;
   state.docxPages = Array.from(elements.docxPreviewMount.querySelectorAll('section.docx'));
   const previousZoom = elements.docxPreviewMount.style.zoom;
@@ -3385,15 +3391,6 @@ function stopBatch() {
 }
 
 function addResultLine(name, status, message = '') {
-  if (state.directSaveRun) {
-    const category = status === 'success' ? 'success' : 'issues';
-    const limit = category === 'success' ? 100 : 200;
-    if (state.resultLinesShown[category] >= limit) {
-      state.omittedResultLines[category] += 1;
-      return;
-    }
-    state.resultLinesShown[category] += 1;
-  }
   const item = document.createElement('li');
   item.className = status;
   const marker = document.createElement('span');
@@ -3403,18 +3400,6 @@ function addResultLine(name, status, message = '') {
   label.className = 'result-name';
   label.textContent = message ? `${name} — ${message}` : name;
   item.append(marker, label);
-  elements.resultList.appendChild(item);
-}
-
-function addOmittedResultSummary() {
-  const { success, issues } = state.omittedResultLines;
-  if (!success && !issues) return;
-  const item = document.createElement('li');
-  item.className = 'result-omitted';
-  item.textContent = [
-    success ? `Успешных записей не показано: ${success}` : '',
-    issues ? `Остальных замечаний не показано: ${issues}` : '',
-  ].filter(Boolean).join(' · ');
   elements.resultList.appendChild(item);
 }
 
@@ -3886,9 +3871,6 @@ async function processBatch() {
   state.lastResult = null;
   state.failedFileCopies = [];
   updateFailedFileCopyActions();
-  state.directSaveRun = directSave;
-  state.resultLinesShown = { success: 0, issues: 0 };
-  state.omittedResultLines = { success: 0, issues: 0 };
   elements.resultList.replaceChildren();
   elements.resultsTitle.textContent = 'Обработка документов';
   elements.resultsSummary.textContent = `0 из ${tasks}`;
@@ -4151,8 +4133,6 @@ async function processBatch() {
       fallbackPdfRequested: mayForceFallbackPdf,
       presentationPdfRequested: doPowerPointPdf,
     }).map((file) => ({ file, path: outputPathFor(file) }));
-    addOmittedResultSummary();
-    state.directSaveRun = false;
     setProcessing(false);
     elements.progressWrap.hidden = false;
   }
