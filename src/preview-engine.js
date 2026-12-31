@@ -3,13 +3,13 @@ const ENGINE_LABELS = Object.freeze({
   word: 'Microsoft Office',
 });
 
-export function getPreviewUnavailableReason({ local, apiAvailable, engine, engineAvailable }) {
-  if (!local) return 'Предпросмотр доступен только при локальном запуске приложения.';
+export function getWordConversionUnavailableReason({ local, apiAvailable, engine, engineAvailable }) {
+  if (!local) return 'DOC и ODT можно преобразовать в DOCX только при локальном запуске приложения.';
   if (!engine || !Object.hasOwn(ENGINE_LABELS, engine)) {
-    return 'Для предпросмотра выберите LibreOffice или Microsoft Office в разделе «Результат».';
+    return 'Для DOC/ODT → DOCX выберите LibreOffice или Microsoft Office в разделе «Результат».';
   }
-  if (!apiAvailable) return 'Не удалось подключиться к локальной службе приложения. Перезапустите приложение и повторите проверку.';
-  if (!engineAvailable) return `Выбранный движок «${ENGINE_LABELS[engine]}» недоступен для предпросмотра.`;
+  if (!apiAvailable) return 'Не удалось подключиться к локальной службе преобразования. Перезапустите приложение и повторите проверку.';
+  if (!engineAvailable) return `Выбранный движок «${ENGINE_LABELS[engine]}» недоступен для преобразования DOC/ODT в DOCX.`;
   return '';
 }
 

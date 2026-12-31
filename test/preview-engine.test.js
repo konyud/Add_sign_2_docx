@@ -1,36 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getPreviewUnavailableReason, previewEngineLabel } from '../src/preview-engine.js';
+import { getWordConversionUnavailableReason, previewEngineLabel } from '../src/preview-engine.js';
 
-test('allows the preview only through the selected available engine', () => {
-  assert.equal(getPreviewUnavailableReason({ local: true, apiAvailable: true, engine: 'libreoffice', engineAvailable: true }), '');
-  assert.equal(getPreviewUnavailableReason({ local: true, apiAvailable: true, engine: 'word', engineAvailable: true }), '');
+test('labels the explicitly selected conversion engine for the preview toolbar', () => {
   assert.equal(previewEngineLabel('libreoffice'), 'LibreOffice');
   assert.equal(previewEngineLabel('word'), 'Microsoft Office');
+  assert.equal(previewEngineLabel(null), 'движок не выбран');
 });
 
-test('does not switch to the other engine when the selected engine is unavailable', () => {
+test('allows legacy DOC/ODT conversion only through the selected available engine', () => {
+  assert.equal(getWordConversionUnavailableReason({ local: true, apiAvailable: true, engine: 'libreoffice', engineAvailable: true }), '');
+  assert.equal(getWordConversionUnavailableReason({ local: true, apiAvailable: true, engine: 'word', engineAvailable: true }), '');
+});
+
+test('does not switch to the other engine when the selected DOC/ODT converter is unavailable', () => {
   assert.equal(
-    getPreviewUnavailableReason({ local: true, apiAvailable: true, engine: 'libreoffice', engineAvailable: false, wordAvailable: true }),
-    'Выбранный движок «LibreOffice» недоступен для предпросмотра.',
+    getWordConversionUnavailableReason({ local: true, apiAvailable: true, engine: 'libreoffice', engineAvailable: false }),
+    'Выбранный движок «LibreOffice» недоступен для преобразования DOC/ODT в DOCX.',
   );
   assert.equal(
-    getPreviewUnavailableReason({ local: true, apiAvailable: true, engine: 'word', engineAvailable: false, libreOfficeAvailable: true }),
-    'Выбранный движок «Microsoft Office» недоступен для предпросмотра.',
+    getWordConversionUnavailableReason({ local: true, apiAvailable: true, engine: 'word', engineAvailable: false }),
+    'Выбранный движок «Microsoft Office» недоступен для преобразования DOC/ODT в DOCX.',
   );
 });
 
-test('requires an explicit engine, a local app origin, and the local conversion service', () => {
+test('requires a local app, an explicit engine, and the conversion service for DOC/ODT', () => {
   assert.match(
-    getPreviewUnavailableReason({ local: true, apiAvailable: true, engine: null, engineAvailable: false }),
+    getWordConversionUnavailableReason({ local: true, apiAvailable: true, engine: null, engineAvailable: false }),
     /выберите LibreOffice или Microsoft Office/,
   );
   assert.match(
-    getPreviewUnavailableReason({ local: false, apiAvailable: true, engine: 'word', engineAvailable: true }),
-    /локальном запуске приложения/,
+    getWordConversionUnavailableReason({ local: false, apiAvailable: true, engine: 'word', engineAvailable: true }),
+    /только при локальном запуске приложения/,
   );
   assert.match(
-    getPreviewUnavailableReason({ local: true, apiAvailable: false, engine: 'word', engineAvailable: true }),
-    /локальной службе приложения/,
+    getWordConversionUnavailableReason({ local: true, apiAvailable: false, engine: 'word', engineAvailable: true }),
+    /локальной службе преобразования/,
   );
 });

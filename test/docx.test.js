@@ -101,7 +101,7 @@ async function embeddedAssetIds(zip) {
   return ids.sort();
 }
 
-test('keeps fixed table layout metadata for accurate PDF cell overlays', () => {
+test('keeps fixed table layout metadata for the DOCX table preview', () => {
   const xml = new DOMParser().parseFromString(
     `<w:document xmlns:w="${W_NS}"><w:body>
       <w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>
