@@ -296,11 +296,11 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .pdf-cell-selection-page { margin: 0 !important; outline: 0 !important; }
 .pdf-cell-selection-page img, .pdf-cell-selection-page svg, .pdf-cell-selection-page canvas { visibility: hidden !important; }
 .pdf-cell-selection-overlay .cell-anchor-target { pointer-events: none; }
-.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target, .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { outline: 1px dashed rgba(43, 142, 131, .68) !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
-.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { outline-color: rgba(43, 142, 131, .95) !important; background-color: rgba(77, 167, 155, .12) !important; }
+.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target, .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { outline: 1px solid transparent !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
+.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { outline: 1px dashed rgba(43, 142, 131, .95) !important; background-color: rgba(77, 167, 155, .12) !important; }
+.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover { outline: 1px dashed rgba(198, 143, 75, .9) !important; background-color: rgba(230, 177, 103, .12) !important; }
 .pdf-cell-selection-overlay .cell-anchor-target.cell-anchor-selected { outline: 2px solid #318d83 !important; outline-offset: -2px; background-color: rgba(77, 167, 155, .13) !important; }
-.pdf-cell-selection-overlay .cell-anchor-target.cell-placement-target { outline: 1px solid rgba(40, 135, 126, .75) !important; outline-offset: -1px; }
-.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover, .pdf-cell-selection-overlay .condition-cell-selected { outline-color: rgba(198, 143, 75, .9) !important; background-color: rgba(230, 177, 103, .12) !important; }
+.pdf-cell-selection-overlay .cell-anchor-target.condition-cell-selected { outline: 2px solid rgba(198, 143, 75, .9) !important; outline-offset: -2px; background-color: rgba(230, 177, 103, .12) !important; }
 .pdf-preview-mount { width: max-content; height: max-content; max-width: 100%; display: flex; justify-content: center; }
 .pdf-paper { position: relative; display: block; background: #fff; box-shadow: 0 9px 26px rgba(31, 50, 64, .14), 0 1px 3px rgba(31,50,64,.1); overflow: visible; }
 .pdf-paper canvas { display: block; }
@@ -366,6 +366,46 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .placement-count { grid-area: count; justify-self: end; align-self: end; color: #99a4ab; font-size: 8.5px; white-space: nowrap; }
 .placement-count strong { color: #617c79; font-weight: 720; }
 
+.pdf-editor-launch-button { min-height: 28px; padding: 0 9px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8.5px; font-weight: 650; white-space: nowrap; }
+.pdf-editor-launch-button:hover { border-color: #8ebcb5; background: #e9f5f2; color: #34796f; }
+.pdf-editor-launch-button:disabled { color: #98a5a9; cursor: default; }
+.pdf-editor-dialog, .pdf-editor-save-dialog { border: 0; border-radius: 14px; padding: 0; color: var(--ink); box-shadow: 0 22px 70px rgba(17, 38, 54, .22); }
+.pdf-editor-dialog { width: min(1000px, calc(100vw - 24px)); max-width: 1000px; max-height: calc(100dvh - 24px); overflow: auto; }
+.pdf-editor-dialog::backdrop, .pdf-editor-save-dialog::backdrop { background: rgba(23,42,59,.42); backdrop-filter: blur(3px); }
+.pdf-editor-dialog-card { position: relative; padding: 26px 28px 23px; }
+.pdf-editor-dialog-card h2, .pdf-editor-save-card h2 { margin: 8px 0 10px; color: #30485a; font-size: 18px; letter-spacing: -.03em; }
+.pdf-editor-intro { max-width: 660px; margin: 0 0 18px; color: #788992; font-size: 10px; line-height: 1.55; }
+.pdf-editor-file-label, .pdf-editor-toolbar label { display: block; margin-bottom: 5px; color: #6c8188; font-size: 9px; font-weight: 680; }
+.pdf-editor-file-select, .pdf-editor-toolbar select { width: 100%; min-height: 34px; padding: 6px 9px; border: 1px solid #d9e5e4; border-radius: 7px; background: #fff; color: #49626d; font: inherit; font-size: 10px; }
+.pdf-editor-file-select:focus, .pdf-editor-toolbar select:focus { outline: 2px solid rgba(74,150,141,.25); border-color: #79b2aa; }
+.pdf-editor-picker-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.pdf-editor-secondary-button, .pdf-editor-cancel-button { min-height: 33px; padding: 0 11px; border: 1px solid #d6e4e2; border-radius: 7px; background: #fff; color: #547c76; cursor: pointer; font-size: 9px; font-weight: 650; }
+.pdf-editor-secondary-button:hover:not(:disabled), .pdf-editor-cancel-button:hover { border-color: #8ebcb5; background: #f2f8f7; }
+.pdf-editor-secondary-button:disabled { color: #9aa6a8; background: #f5f7f7; cursor: default; }
+.pdf-editor-selection-status { min-height: 15px; margin: 10px 0 0; color: #7b8a91; font-size: 9px; line-height: 1.5; }
+.pdf-editor-workspace-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; padding-right: 26px; }
+.pdf-editor-workspace-head h2 { max-width: 680px; overflow: hidden; margin-bottom: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.pdf-editor-toolbar { display: grid; grid-template-columns: minmax(150px, 1fr) auto; align-items: end; gap: 10px; margin: 8px 0 11px; }
+.pdf-editor-toolbar label { grid-column: 1 / -1; margin: 0; }
+.pdf-editor-toolbar select { min-width: 0; }
+.pdf-editor-pages { display: flex; align-items: center; gap: 7px; color: #71828a; font-size: 9px; white-space: nowrap; }
+.pdf-editor-pages .round-control { flex: 0 0 27px; width: 27px; height: 27px; }
+.pdf-editor-page-host { display: grid; place-items: start center; min-height: 250px; max-height: min(62vh, 740px); overflow: auto; padding: 14px; border: 1px solid #e0e8e9; border-radius: 9px; background: #edf1f3; }
+.pdf-editor-paper { position: relative; flex: 0 0 auto; background: #fff; box-shadow: 0 8px 26px rgba(31,50,64,.15); }
+.pdf-editor-paper canvas { display: block; }
+.pdf-editor-image-layer { position: absolute; inset: 0; pointer-events: none; }
+.pdf-editor-image-box { position: absolute; min-width: 8px; min-height: 8px; padding: 0; border: 1px dashed rgba(42,137,127,.82); border-radius: 2px; background: rgba(62,155,143,.08); cursor: move; pointer-events: auto; touch-action: none; }
+.pdf-editor-image-box:hover, .pdf-editor-image-box.is-selected { border: 2px solid #398b81; background: rgba(62,155,143,.13); box-shadow: 0 0 0 2px rgba(255,255,255,.8); }
+.pdf-editor-image-box::after { content: "↕"; position: absolute; top: -15px; right: -2px; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 5px; background: #398b81; color: #fff; font-size: 11px; font-weight: 700; line-height: 1; }
+.pdf-editor-status { min-height: 15px; margin: 9px 0 0; color: #6f8582; font-size: 9px; line-height: 1.45; }
+.pdf-editor-footer { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 12px; padding-top: 12px; border-top: 1px solid #e7eded; }
+.pdf-editor-footer span { color: #849298; font-size: 8.5px; line-height: 1.4; }
+.pdf-editor-footer .dialog-ok:disabled, .pdf-editor-picker-actions .dialog-ok:disabled { background: #c6d3d1; cursor: default; }
+.pdf-editor-save-dialog { width: min(420px, calc(100vw - 28px)); }
+.pdf-editor-save-card { padding: 24px 24px 20px; }
+.pdf-editor-save-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.pdf-editor-cancel-button { color: #87949a; }
+.pdf-editor-dialog [hidden] { display: none !important; }
 .help-dialog { width: min(440px, calc(100vw - 30px)); border: 0; border-radius: 14px; padding: 0; color: var(--ink); box-shadow: 0 22px 70px rgba(17, 38, 54, .22); }
 .help-dialog::backdrop { background: rgba(23,42,59,.32); backdrop-filter: blur(3px); }
 .dialog-card { position: relative; padding: 25px 27px 23px; }
@@ -445,6 +485,13 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
   .toolbar-divider { margin: 0 2px; }
   .canvas-area { padding: 15px 8px; }
   .workspace-footer { min-height: 104px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "guidance" "tools" "anchors" "count"; align-items: start; gap: 8px; padding: 10px 12px; }
+  .pdf-editor-dialog-card { padding: 22px 14px 17px; }
+  .pdf-editor-workspace-head { display: grid; gap: 8px; padding-right: 22px; }
+  .pdf-editor-workspace-head h2 { white-space: normal; }
+  .pdf-editor-toolbar { grid-template-columns: minmax(0, 1fr); }
+  .pdf-editor-pages { justify-self: end; }
+  .pdf-editor-page-host { padding: 8px; }
+  .pdf-editor-footer { align-items: stretch; flex-direction: column; }
   .table-anchor-controls { justify-content: flex-start; }
   .placement-count { justify-self: start; }
   .table-anchor-status { max-width: 85px; }

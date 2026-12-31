@@ -447,7 +447,7 @@ test('uses the designated fallback file when no surname rule matches', async () 
       { id: 'always-placement', assetId: 'always', mode: 'always', pageIndex: 0, x: 0.1, y: 0.2, width: 0.1 },
       {
         id: 'conditional-position', assetId: 'fallback', mode: 'condition', pageIndex: 0, x: 0.5, y: 0.6, width: 0.14,
-        condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }, { matchText: 'Петров', assetId: 'petrov' }] },
+        condition: { rules: [{ matchText: 'Иванов', assetId: 'ivanov' }] },
       },
     ],
     assets,

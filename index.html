@@ -122,13 +122,13 @@
                   <span class="toggle" aria-hidden="true"></span>
                 </label>
                 <div class="pdf-engine-picker">
-                  <label for="pdfEngineSelect">Движок для DOC/ODT → DOCX и всех PDF</label>
+                  <label for="pdfEngineSelect">Движок предпросмотра и конвертаций</label>
                   <select id="pdfEngineSelect" aria-describedby="pdfEngineNote">
                     <option value="" selected disabled>Сначала выберите движок</option>
                     <option value="libreoffice">LibreOffice</option>
                     <option value="word">Microsoft Office</option>
                   </select>
-                  <small id="pdfEngineNote">Выбор обязателен для конвертации. Автоматического выбора и перехода на другой пакет программ нет.</small>
+                  <small id="pdfEngineNote">Предпросмотр, DOC/ODT → DOCX и PDF используют выбранный движок. Автоматического перехода на другой пакет программ нет.</small>
                 </div>
                 <label class="option-row" id="wordPdfRow">
                   <span class="option-icon pdf-option-icon">PDF</span>
@@ -221,6 +221,7 @@
               <small class="sample-preview-hint">Переключайте образцы, чтобы проверить размещения на других документах</small>
             </div>
             <div class="document-controls">
+              <button id="pdfEditorButton" class="pdf-editor-launch-button" type="button" aria-haspopup="dialog">PDF-редактор</button>
               <div id="previewStatus" class="preview-status" hidden><span class="status-dot"></span><span id="previewStatusText"></span></div>
               <div class="page-control" id="pageControl" hidden>
                 <button id="previousPageButton" class="round-control" type="button" aria-label="Предыдущая страница"><svg viewBox="0 0 20 20"><path d="m12.5 4.5-5 5.5 5 5.5"/></svg></button>
@@ -259,7 +260,7 @@
             </div>
 
             <div id="previewLoading" class="preview-loading" hidden>
-              <strong>Готовим предпросмотр Microsoft Word…</strong>
+              <strong>Готовим предпросмотр выбранным движком…</strong>
             </div>
 
             <div id="previewError" class="preview-error" hidden>
@@ -321,16 +322,74 @@
       </div>
     </div>
 
+    <dialog id="pdfEditorDialog" class="pdf-editor-dialog" aria-labelledby="pdfEditorTitle">
+      <div class="pdf-editor-dialog-card">
+        <button id="pdfEditorCloseButton" class="dialog-close" type="button" aria-label="Закрыть редактор">×</button>
+        <div id="pdfEditorChooseView">
+          <div class="dialog-kicker">МИНИ-РЕДАКТОР PDF</div>
+          <h2 id="pdfEditorTitle">Переместить изображение в PDF</h2>
+          <p class="pdf-editor-intro">Редактор показывает только готовые PDF с изображениями. Можно выбрать подпись и перетащить её; добавление, удаление и изменение размера недоступны.</p>
+          <label class="pdf-editor-file-label" for="pdfEditorSelect">Файл для редактирования</label>
+          <select id="pdfEditorSelect" class="pdf-editor-file-select" aria-describedby="pdfEditorSelectionStatus">
+            <option value="">Сначала выберите PDF из результата или с диска</option>
+          </select>
+          <div class="pdf-editor-picker-actions">
+            <button id="pdfEditorImportButton" class="pdf-editor-secondary-button" type="button">Добавить PDF с диска…</button>
+            <button id="pdfEditorOpenButton" class="dialog-ok" type="button" disabled>Открыть редактор</button>
+          </div>
+          <input id="pdfEditorFileInput" class="visually-hidden" type="file" accept="application/pdf,.pdf" multiple />
+          <p id="pdfEditorSelectionStatus" class="pdf-editor-selection-status" role="status">В списке результатов доступны PDF, где изображения размещались по координатам или для ФИО применён файл по умолчанию.</p>
+        </div>
+        <div id="pdfEditorWorkspace" hidden>
+          <div class="pdf-editor-workspace-head">
+            <div>
+              <div class="dialog-kicker">ПЕРЕМЕЩЕНИЕ ИЗОБРАЖЕНИЙ</div>
+              <h2 id="pdfEditorActiveTitle">PDF</h2>
+            </div>
+            <button id="pdfEditorReturnButton" class="pdf-editor-secondary-button" type="button">Выбрать другой PDF</button>
+          </div>
+          <div class="pdf-editor-toolbar">
+            <label for="pdfEditorImageSelect">Изображение</label>
+            <select id="pdfEditorImageSelect" aria-label="Выберите существующее изображение в PDF"></select>
+            <div class="pdf-editor-pages">
+              <button id="pdfEditorPreviousPageButton" class="round-control" type="button" aria-label="Предыдущая страница">‹</button>
+              <span id="pdfEditorPageLabel">1 / 1</span>
+              <button id="pdfEditorNextPageButton" class="round-control" type="button" aria-label="Следующая страница">›</button>
+            </div>
+          </div>
+          <div id="pdfEditorPageHost" class="pdf-editor-page-host" aria-label="Страница PDF и изображения для перемещения"></div>
+          <p id="pdfEditorStatus" class="pdf-editor-status" role="status">Выберите изображение в списке или нажмите на рамку и перетащите её.</p>
+          <div class="pdf-editor-footer">
+            <span>Правки применяются только к PDF. Сохранение каждый раз уточняется.</span>
+            <button id="pdfEditorSaveButton" class="dialog-ok" type="button" disabled>Сохранить правки…</button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="pdfEditorSaveDialog" class="pdf-editor-save-dialog" aria-labelledby="pdfEditorSaveTitle">
+      <div class="pdf-editor-save-card">
+        <div class="dialog-kicker">СОХРАНЕНИЕ PDF</div>
+        <h2 id="pdfEditorSaveTitle">Как сохранить перемещения?</h2>
+        <p id="pdfEditorSaveNote" class="dialog-note">Можно создать отдельный файл или заменить текущий PDF.</p>
+        <div class="pdf-editor-save-actions">
+          <button id="pdfEditorSaveCopyButton" class="pdf-editor-secondary-button" type="button">Сохранить отдельной копией</button>
+          <button id="pdfEditorReplaceButton" class="dialog-ok" type="button">Заменить PDF</button>
+          <button id="pdfEditorCancelSaveButton" class="pdf-editor-cancel-button" type="button">Отмена</button>
+        </div>
+      </div>
+    </dialog>
+
     <dialog id="helpDialog" class="help-dialog">
       <form method="dialog" class="dialog-card">
         <button class="dialog-close" aria-label="Закрыть" value="close">×</button>
         <div class="dialog-kicker">КРАТКАЯ ИНСТРУКЦИЯ</div>
         <h2>Как добавить подпись</h2>
         <ol>
-          <li><b>Выберите папку.</b> Приложение найдёт DOC/DOCX/ODT и PowerPoint/Impress-презентации PPT/PPTX/ODP во всех подпапках. Для пакетной конвертации DOC/ODT → DOCX и создания PDF выберите движок в разделе «Результат»; предпросмотр образца создаётся отдельно через Microsoft Word.</li>
-          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Для каждой позиции выберите «Всегда» или «По ФИО». В режиме «По ФИО» настройте пары «фамилия → файл» и файл по умолчанию. Если вставка привязана к ячейке таблицы, фамилия берётся из соседней ячейки справа; для позиции на странице источник укажите вручную в диалоге правил. Кнопка «Собрать уникальные значения из ячейки» сама предложит выбрать источник и начнёт сканирование после выбора; отдельная кнопка «Выбрать ячейку ФИО» позволяет указать или сменить источник без сканирования. Для условной позиции выберите файл в нижнем предпросмотре и отдельно отрегулируйте его положение перетаскиванием и размер ползунком; размещения сохраняются при переключении образца. Предпросмотр образца всегда создаётся Microsoft Word; контуры таблиц сопоставляются автоматически. Если ячейку не удалось надёжно определить на странице, выбор блокируется. Если целевой ячейки для вставки нет в файле, включённый резерв размещает изображения по координатам страницы и создаёт PDF при доступном экспорте.</li>
+          <li><b>Выберите папку.</b> Приложение найдёт DOC/DOCX/ODT и PowerPoint/Impress-презентации PPT/PPTX/ODP во всех подпапках. Для пакетной конвертации DOC/ODT → DOCX и создания PDF выберите движок в разделе «Результат». Предпросмотр образца использует тот же выбранный движок: LibreOffice или Microsoft Office; автоматически на другой движок он не переключается.</li>
+          <li><b>Добавьте PNG или JPG.</b> Выберите его слева и перетащите на лист образца. Для каждой позиции выберите «Всегда» или «По ФИО». В режиме «По ФИО» настройте пары «фамилия → файл» и файл по умолчанию. Если вставка привязана к ячейке таблицы, фамилия берётся из соседней ячейки справа; для позиции на странице источник укажите вручную в диалоге правил. Кнопка «Собрать уникальные значения из ячейки» сама предложит выбрать источник и начнёт сканирование после выбора; отдельная кнопка «Выбрать ячейку ФИО» позволяет указать или сменить источник без сканирования. Для условной позиции выберите файл в нижнем предпросмотре и отдельно отрегулируйте его положение перетаскиванием и размер ползунком; размещения сохраняются при переключении образца. Предпросмотр страницы использует выбранный движок (LibreOffice или Microsoft Office). Выбор ячеек идёт по структуре исходного DOCX, без подгонки по PDF-тексту; таблица не дублируется второй сеткой, подсвечивается только наведённая или выбранная ячейка. Если структуру DOCX нельзя сопоставить с предпросмотром, выбор блокируется. Если целевой ячейки для вставки нет в файле, включённый резерв размещает изображения по координатам страницы и создаёт PDF при доступном экспорте.</li>
           <li><b>Выберите формат и движок.</b> Выберите LibreOffice или Microsoft Office — без выбора приложение не назначает конвертер автоматически. LibreOffice обрабатывает DOC/ODT → DOCX и все PDF. В режиме Microsoft Office DOC/ODT → DOCX и PDF документов выполняет Word, а PDF презентаций — PowerPoint; нужен соответствующий установленный компонент, междвижкового переключения нет. Копии DOC и ODT с изображениями сохраняются как DOCX; каждая презентация получает отдельный PDF с пометкой «(PowerPoint)». Отключите «Копия Word с изображениями» и включите PDF, чтобы оставить только PDF; CSV-журнал будет в папке результатов или ZIP.</li>
-          <li><b>Выберите место сохранения и соберите результат.</b> По умолчанию создаётся ZIP-архив. Чтобы записать результаты прямо на диск, выберите папку кнопкой «Выбрать диск и папку…», включите «Сохранять сразу в папку» и запустите обработку; подпапки документов сохранятся. Исходники не перезаписываются. Если не удалась вставка изображений, сохранение DOCX или запрошенного PDF, после обработки появится кнопка копирования проблемных исходников в выбранную вами папку с сохранением подпапок.</li>
+          <li><b>Выберите место сохранения и соберите результат.</b> По умолчанию создаётся ZIP-архив. Чтобы записать результаты прямо на диск, выберите папку кнопкой «Выбрать диск и папку…», включите «Сохранять сразу в папку» и запустите обработку; подпапки документов сохранятся. Исходники не перезаписываются. Если не удалась вставка изображений, сохранение DOCX или запрошенного PDF, после обработки появится кнопка копирования проблемных исходников в выбранную вами папку с сохранением подпапок. В «PDF-редакторе» можно выбрать подходящий PDF результата или файл с диска и только перемещать существующие изображения; перед каждым сохранением выбирается копия или замена; для внешнего файла замена доступна, если браузер предоставил право записи.</li>
         </ol>
         <p id="helpDialogNote" class="dialog-note">Место сохранения ZIP зависит от режима запуска. Во время работы показывается таймер; обработку можно поставить на паузу или остановить. PDF создаются группами до 8 файлов за пакет. Для всех конвертаций нужен явно выбранный движок; если он или требуемое приложение отсутствует, файл получит ошибку — запасной движок не запускается.</p>
         <button class="dialog-ok" value="close">Понятно</button>
