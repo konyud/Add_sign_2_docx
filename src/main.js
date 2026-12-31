@@ -25,7 +25,11 @@ import { collectFailedSourceFiles } from './recovery.js';
 import { resolveStructuralPageCandidatesForPageIndex } from './preview-page-mapping.js';
 import { getPlacementGeometryForAsset } from './placement-geometry.js';
 import { filterPdfEditorImages, getPdfEditorMetadata } from './pdf-editor-selection.js';
-import { getWordConversionUnavailableReason, previewEngineLabel } from './preview-engine.js';
+import {
+  getPdfPreviewUnavailableReason,
+  getWordConversionUnavailableReason,
+  previewEngineLabel,
+} from './preview-engine.js';
 import './style.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -420,18 +424,19 @@ function updatePrivacyNotice() {
   const selectedEngine = state.pdfEngine
     ? `Выбранный движок конвертации: ${previewEngineLabel(state.pdfEngine)}.`
     : 'Движок конвертации не выбран.';
+  const previewNote = !local
+    ? 'В удалённом браузере показывается структурный DOCX-предпросмотр; PDF через локальный Word/LibreOffice недоступен.'
+    : state.pdfEngine
+      ? `Страница предпросмотра готовится PDF через ${previewEngineLabel(state.pdfEngine)}; структура DOCX используется для выбора таблиц. При ошибке конвертации остаётся DOCX-резерв.`
+      : 'Для предпросмотра PDF выберите движок; пока показывается структурный браузерный DOCX.';
   elements.privacyBadge.dataset.mode = local ? 'local' : 'remote';
   elements.privacyMessage.textContent = desktopApp ? 'Локальная обработка' : local ? 'Обработка локальная' : 'Удалённый сервер';
-  elements.privacyBadge.title = desktopApp
-    ? `Предпросмотр таблиц берётся из структуры DOCX; PDF в рабочей области не показывается. ${selectedEngine} Конвертации используют выбранный движок.`
-    : local
-      ? `Предпросмотр таблиц берётся из структуры DOCX; PDF в рабочей области не показывается. ${selectedEngine} Конвертации используют локальную службу приложения.`
-      : `DOCX отображается из структуры файла в браузере; PDF в рабочей области не показывается. ${selectedEngine} DOC/ODT-конвертация требует локального приложения.`;
+  elements.privacyBadge.title = `${previewNote} ${selectedEngine}`;
   const processingNote = desktopApp
-    ? 'В настольном приложении документы обрабатываются локально. Предпросмотр DOCX отображает исходную структуру документа, а не PDF. Выбранный движок применяется к DOC/ODT-конвертации и PDF-экспорту: LibreOffice либо Microsoft Office (Word для документов и PowerPoint для презентаций). Междвижкового переключения нет.'
+    ? `В настольном приложении документы обрабатываются локально. ${previewNote} ${selectedEngine} применяется для DOC/ODT-конвертации и PDF-экспорта: LibreOffice либо Microsoft Office (Word для документов и PowerPoint для презентаций). Междвижкового переключения нет.`
     : local
-      ? 'При запуске через Start.bat DOCX-предпросмотр отображает исходную структуру документа, а не PDF. DOC/ODT преобразуются выбранным движком; PDF создаётся им только при включённом экспорте. LibreOffice обрабатывает документы и презентации; Microsoft Office использует Word для документов и PowerPoint для презентаций. Междвижкового переключения нет.'
-      : 'В удалённом запуске DOCX-предпросмотр отображает структуру файла в браузере. DOC/ODT требуют локального запуска через Start.bat. PDF в рабочей области не показывается; явно включённый PDF-экспорт использует выбранный движок.';
+      ? `При запуске через Start.bat документы обрабатываются локально. ${previewNote} ${selectedEngine} применяется для DOC/ODT-конвертации и PDF-экспорта; LibreOffice обрабатывает документы и презентации, а Microsoft Office использует Word для документов и PowerPoint для презентаций. Междвижкового переключения нет.`
+      : `${previewNote} DOC/ODT-конвертация требует локального приложения через Start.bat. ${selectedEngine} используется для пакетных конвертаций, доступных локальной службе.`;
   const saveNote = desktopApp
     ? 'ZIP сохраняется в системную папку «Загрузки»; для прямой записи выберите папку в приложении.'
     : 'В браузере ZIP скачивается согласно настройкам загрузки; прямая запись в папку доступна в актуальном Chrome/Edge по HTTPS или localhost.';
@@ -672,7 +677,7 @@ function updatePdfOptions() {
   } else if (state.pdfEngine === 'word' && !powerPointAvailable) {
     engineNotice = 'Выбран Microsoft Office. Word доступен, но для PDF презентаций нужен Microsoft PowerPoint; LibreOffice не будет использоваться.';
   } else if (!local) {
-    engineNotice = 'DOCX-предпросмотр доступен в браузере. DOC/ODT-конвертация требует локального запуска; PDF создаётся только при включённом экспорте.';
+    engineNotice = 'В удалённом браузере доступен структурный DOCX-предпросмотр. Для PDF-предпросмотра именно через выбранный Word/LibreOffice запустите приложение локально; DOC/ODT-конвертация также требует локального запуска.';
   }
   elements.libreOfficeNotice.hidden = !engineNotice;
   elements.libreOfficeNoticeText.textContent = engineNotice;
@@ -2445,8 +2450,8 @@ function activateDocxPreview() {
   removePdfCellSelectionOverlay();
   refreshCellAnchorClasses();
   setPreviewStatus(
-    state.pdfEngine ? `${previewEngineLabel(state.pdfEngine)} · конвертация` : 'Движок не выбран',
-    'DOCX показан общим браузерным renderer, а не самим Word или LibreOffice; поэтому переносы и отдельные детали вёрстки могут отличаться. Для DOC/ODT выбранный движок готовит DOCX и используется для включённого PDF-экспорта. PDF в области предпросмотра образца не показывается.',
+    'Структурный DOCX',
+    'Эта резервная страница показана общим браузерным renderer, а не самим Word или LibreOffice; переносы и отдельные детали вёрстки могут отличаться. При локальном запуске с доступным выбранным движком основная страница переключится на PDF-предпросмотр, а структура DOCX останется слоем выбора ячеек.',
   );
   updatePreviewControls();
   updateTableAnchorControls();
@@ -2465,8 +2470,16 @@ function getSelectedWordConversionUnavailableReason() {
   });
 }
 
-async function ensureSelectedWordConversionAvailable(token) {
-  if (!isLocalAppOrigin()) throw new Error(getSelectedWordConversionUnavailableReason());
+function getSelectedPdfPreviewUnavailableReason() {
+  return getPdfPreviewUnavailableReason({
+    local: isLocalAppOrigin(),
+    apiAvailable: state.capabilities.apiAvailable,
+    engine: state.pdfEngine,
+    engineAvailable: isPdfEngineAvailable(state.pdfEngine),
+  });
+}
+
+async function waitForLocalCapabilities(token) {
   if (!state.capabilitiesLoading && !state.capabilities.apiAvailable) {
     await loadCapabilities({ refresh: true });
   }
@@ -2474,15 +2487,28 @@ async function ensureSelectedWordConversionAvailable(token) {
     await new Promise((resolve) => setTimeout(resolve, 25));
     if (token !== state.renderToken) return false;
   }
-  if (token !== state.renderToken) return false;
+  return token === state.renderToken;
+}
+
+async function ensureSelectedWordConversionAvailable(token) {
+  if (!isLocalAppOrigin()) throw new Error(getSelectedWordConversionUnavailableReason());
+  if (!await waitForLocalCapabilities(token)) return false;
   const unavailableReason = getSelectedWordConversionUnavailableReason();
+  if (unavailableReason) throw new Error(unavailableReason);
+  return true;
+}
+
+async function ensureSelectedPdfPreviewAvailable(token) {
+  if (!isLocalAppOrigin()) throw new Error(getSelectedPdfPreviewUnavailableReason());
+  if (!await waitForLocalCapabilities(token)) return false;
+  const unavailableReason = getSelectedPdfPreviewUnavailableReason();
   if (unavailableReason) throw new Error(unavailableReason);
   return true;
 }
 
 async function activatePdfPreview() {
   if (state.processing || state.copyingFailedFiles || state.pdfPreviewLoading) return false;
-  const unavailableReason = getSelectedWordConversionUnavailableReason();
+  const unavailableReason = getSelectedPdfPreviewUnavailableReason();
   if (unavailableReason) throw new Error(unavailableReason);
 
   if (state.pdfDocument) {
@@ -3010,11 +3036,34 @@ async function loadPreview(file) {
     elements.previewError.hidden = true;
     const rendered = activateDocxPreview();
     if (!rendered || token !== state.renderToken) return;
+    let enginePdfReady = false;
+    if (engine && isLocalAppOrigin()) {
+      try {
+        const conversionReady = await ensureSelectedPdfPreviewAvailable(token);
+        if (token !== state.renderToken) return;
+        if (conversionReady) enginePdfReady = await activatePdfPreview();
+        if (token !== state.renderToken) return;
+      } catch (error) {
+        if (token !== state.renderToken) return;
+        logOfficeDiagnostic(diagnosticId, `client=preview stage=engine-pdf-preview-failed error_name=${error?.name || 'Error'}`);
+        activateDocxPreview();
+        setPreviewStatus(
+          `${previewEngineLabel(engine)} · DOCX-резерв`,
+          `Не удалось подготовить PDF-предпросмотр выбранным движком: ${error.message || 'ошибка конвертации.'} Показан структурный DOCX-предпросмотр; он может отличаться от Word/Writer.`,
+        );
+      }
+    }
+    if (enginePdfReady && state.previewMode === 'pdf') {
+      setPreviewStatus(
+        `${previewEngineLabel(engine)} · PDF`,
+        `Страница подготовлена выбранным движком ${previewEngineLabel(engine)}. Структура DOCX сохранена для точного выбора таблиц; PDF предпросмотра не заменяет исходный документ.`,
+      );
+    }
     updatePreviewControls();
     updateTableAnchorControls();
     updatePlacementTools();
     updateProcessButton();
-    logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=docx engine=${engine || 'none'} page_count=${state.previewPageCount}`);
+    logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-ready elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} preview_mode=${state.previewMode || 'docx'} engine=${engine || 'none'} page_count=${state.previewPageCount}`);
   } catch (error) {
     if (token !== state.renderToken) return;
     logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-failed elapsed_ms=${elapsedOfficeDiagnosticMs(previewStartedAt)} error_name=${error?.name || 'Error'}`);

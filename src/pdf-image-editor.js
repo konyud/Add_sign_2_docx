@@ -125,19 +125,52 @@ function transformPoint(matrix, x, y) {
   return [matrix[0] * x + matrix[2] * y + matrix[4], matrix[1] * x + matrix[3] * y + matrix[5]];
 }
 
-function boundsFromMatrix(matrix) {
-  const points = [
-    transformPoint(matrix, 0, 0),
-    transformPoint(matrix, 1, 0),
-    transformPoint(matrix, 0, 1),
-    transformPoint(matrix, 1, 1),
-  ];
+function boundsFromPoints(points) {
   return {
     x0: Math.min(...points.map(([x]) => x)),
     y0: Math.min(...points.map(([, y]) => y)),
     x1: Math.max(...points.map(([x]) => x)),
     y1: Math.max(...points.map(([, y]) => y)),
   };
+}
+
+function boundsFromMatrix(matrix) {
+  return boundsFromPoints([
+    transformPoint(matrix, 0, 0),
+    transformPoint(matrix, 1, 0),
+    transformPoint(matrix, 0, 1),
+    transformPoint(matrix, 1, 1),
+  ]);
+}
+
+function rectanglePoints(matrix, x, y, width, height) {
+  return [
+    transformPoint(matrix, x, y),
+    transformPoint(matrix, x + width, y),
+    transformPoint(matrix, x + width, y + height),
+    transformPoint(matrix, x, y + height),
+  ];
+}
+
+function isAxisAlignedRectangle(points) {
+  return points.every((point, index) => {
+    const next = points[(index + 1) % points.length];
+    return Math.abs(point[0] - next[0]) < 1e-5 || Math.abs(point[1] - next[1]) < 1e-5;
+  });
+}
+
+function intersectBounds(left, right) {
+  return {
+    x0: Math.max(left.x0, right.x0),
+    y0: Math.max(left.y0, right.y0),
+    x1: Math.min(left.x1, right.x1),
+    y1: Math.min(left.y1, right.y1),
+  };
+}
+
+function isBoundsInside(inner, outer, tolerance = 0.1) {
+  return inner.x0 >= outer.x0 - tolerance && inner.y0 >= outer.y0 - tolerance
+    && inner.x1 <= outer.x1 + tolerance && inner.y1 <= outer.y1 + tolerance;
 }
 
 function getPageContents(page) {
@@ -208,7 +241,21 @@ function scanPageImages(page, pageIndex) {
   const occurrences = new Map();
   const graphicsStack = [];
   const imageOperations = [];
+  const pathConstructionOperators = new Set(['m', 'l', 'c', 'v', 'y', 'h']);
+  const pathEndingOperators = new Set(['n', 'S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
+  const cropBox = page.getCropBox();
   let matrix = [...IDENTITY_MATRIX];
+  let clipBounds = {
+    x0: cropBox.x,
+    y0: cropBox.y,
+    x1: cropBox.x + cropBox.width,
+    y1: cropBox.y + cropBox.height,
+  };
+  let clipUnknown = false;
+  let pathBounds = null;
+  let pathHasRectangle = false;
+  let pathUnknown = false;
+  let pendingClip = false;
   let operands = [];
   let index = 0;
   while (index < bytes.length) {
@@ -235,12 +282,41 @@ function scanPageImages(page, pageIndex) {
       continue;
     }
     if (token.value === 'q') {
-      graphicsStack.push([...matrix]);
+      graphicsStack.push({ matrix: [...matrix], clipBounds: clipBounds ? { ...clipBounds } : null, clipUnknown });
     } else if (token.value === 'Q') {
-      matrix = graphicsStack.pop() || [...IDENTITY_MATRIX];
+      const graphicsState = graphicsStack.pop();
+      matrix = graphicsState?.matrix || [...IDENTITY_MATRIX];
+      clipBounds = graphicsState?.clipBounds || null;
+      clipUnknown = graphicsState?.clipUnknown || false;
     } else if (token.value === 'cm') {
       const values = operands.slice(-6).map((item) => item.type === 'number' ? readPdfNumber(item.value) : null);
       if (values.length === 6 && values.every(Number.isFinite)) matrix = multiplyMatrices(matrix, values);
+    } else if (token.value === 're') {
+      const values = operands.slice(-4).map((item) => item.type === 'number' ? readPdfNumber(item.value) : null);
+      const points = values.length === 4 && values.every(Number.isFinite)
+        ? rectanglePoints(matrix, values[0], values[1], values[2], values[3]) : [];
+      if (points.length && isAxisAlignedRectangle(points) && !pathHasRectangle && !pathUnknown) {
+        pathBounds = boundsFromPoints(points);
+        pathHasRectangle = true;
+      } else {
+        pathUnknown = true;
+      }
+    } else if (pathConstructionOperators.has(token.value)) {
+      pathUnknown = true;
+    } else if (token.value === 'W' || token.value === 'W*') {
+      pendingClip = true;
+    } else if (pathEndingOperators.has(token.value)) {
+      if (pendingClip) {
+        if (!pathBounds || pathUnknown) {
+          clipUnknown = true;
+        } else if (!clipUnknown) {
+          clipBounds = clipBounds ? intersectBounds(clipBounds, pathBounds) : pathBounds;
+        }
+      }
+      pathBounds = null;
+      pathHasRectangle = false;
+      pathUnknown = false;
+      pendingClip = false;
     } else if (token.value === 'Do') {
       const name = operands.at(-1);
       if (name?.type === 'name') {
@@ -254,6 +330,8 @@ function scanPageImages(page, pageIndex) {
             occurrence,
             bounds: boundsFromMatrix(matrix),
             matrix: [...matrix],
+            clipBounds: clipBounds ? { ...clipBounds } : null,
+            clipUnknown,
             nameStart: name.start,
             nameEnd: name.end,
             rawResourceName: bytesToLatin1(bytes.subarray(name.start, name.end)),
@@ -323,6 +401,14 @@ function rewriteImageOperation(page, image, { deltaX = 0, deltaY = 0, scaleX = 1
   // Scale in image-local coordinates around its center, then translate in page coordinates.
   const translateX = localX + (1 - scaleX) / 2;
   const translateY = localY + (1 - scaleY) / 2;
+  const transformedMatrix = multiplyMatrices(currentImage.matrix, [scaleX, 0, 0, scaleY, translateX, translateY]);
+  const transformedBounds = boundsFromMatrix(transformedMatrix);
+  if (currentImage.clipUnknown) {
+    throw new Error('PDF обрезает это изображение сложной маской. Перемещение или изменение размера отменено, чтобы не сохранить частично обрезанный рисунок. Пришлите тестовый PDF для поддержки его маски.');
+  }
+  if (currentImage.clipBounds && !isBoundsInside(transformedBounds, currentImage.clipBounds)) {
+    throw new Error('Изменение выйдет за границы страницы или области обрезки PDF. Оно отменено, чтобы рисунок не исчез и не сохранился частично.');
+  }
   const transform = ` ${formatPdfNumber(scaleX)} 0 0 ${formatPdfNumber(scaleY)} ${formatPdfNumber(translateX)} ${formatPdfNumber(translateY)} cm`;
   const replacement = `q\n${transform}\n${content.slice(currentImage.nameStart, currentImage.doEnd)}\nQ`;
   const updatedContent = `${content.slice(0, currentImage.nameStart)}${replacement}${content.slice(currentImage.doEnd)}`;
