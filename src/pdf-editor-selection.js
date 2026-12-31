@@ -46,3 +46,10 @@ export function filterPdfEditorImages(images, item, { includeIds = [] } = {}) {
   return images.filter((image) => explicitlyAdded.has(image.id)
     || assets.some((asset) => pdfImageMatchesAssetAspectRatio(image, asset)));
 }
+
+export function findPdfEditorImageByTransform(images, match, tolerance = 0.25) {
+  if (!Array.isArray(images) || !match?.bounds) return null;
+  return images.find((image) => image.pageIndex === match.pageIndex
+    && image.resourceName === match.resourceName
+    && ['x0', 'y0', 'x1', 'y1'].every((key) => Math.abs(image.bounds[key] - match.bounds[key]) <= tolerance)) || null;
+}

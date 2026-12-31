@@ -11,6 +11,7 @@ import {
   popGraphicsState,
   pushGraphicsState,
   rectangle,
+  translate,
 } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
@@ -39,10 +40,11 @@ async function makePdf() {
   return document.save({ useObjectStreams: false });
 }
 
-async function makeClippedPdf(clipRect) {
+async function makeClippedPdf(clipRect, pageOffset = { x: 0, y: 0 }) {
   const document = await PDFDocument.create();
   const page = document.addPage([600, 800]);
   const image = await document.embedPng(PNG_1PX);
+  if (pageOffset.x || pageOffset.y) page.pushOperators(translate(pageOffset.x, pageOffset.y));
   page.pushOperators(
     pushGraphicsState(),
     rectangle(clipRect.x, clipRect.y, clipRect.width, clipRect.height),
@@ -126,16 +128,39 @@ test('resizes only the selected image around its center', async () => {
   assert.deepEqual(after[1].bounds, before[1].bounds);
 });
 
-test('cancels a move that would push an image beyond its PDF clipping rectangle', async () => {
+test('moves an image outside its original PDF clipping rectangle without clipping it in the saved result', async () => {
   const original = await makeClippedPdf({ x: 50, y: 60, width: 100, height: 40 });
   const images = await inspectPdfImages(original);
-
   assert.deepEqual(images[0].clipBounds, { x0: 50, y0: 60, x1: 150, y1: 100 });
-  await assert.rejects(
-    movePdfImages(original, [{ image: images[0], deltaX: 10, deltaY: 0 }]),
-    /границы.*обрезки/,
+
+  const editedBytes = await movePdfImages(original, [{ image: images[0], deltaX: 10, deltaY: 0 }]);
+  const after = await inspectPdfImages(editedBytes);
+  assert.deepEqual(after[0].bounds, { x0: 60, y0: 60, x1: 160, y1: 100 });
+  assert.equal(after[0].clipBounds, null);
+  assert.equal(after[0].clipUnknown, false);
+});
+
+test('resizes an image outside its original PDF clipping rectangle without losing the image', async () => {
+  const original = await makeClippedPdf({ x: 50, y: 60, width: 100, height: 40 });
+  const images = await inspectPdfImages(original);
+  const editedBytes = await resizePdfImages(original, [{ image: images[0], scaleX: 1.5, scaleY: 1.5 }]);
+  const after = await inspectPdfImages(editedBytes);
+
+  assert.deepEqual(after[0].bounds, { x0: 25, y0: 50, x1: 175, y1: 110 });
+  assert.equal(after[0].clipBounds, null);
+});
+
+test('reapplies the transformed image in page coordinates when the page has an outer matrix', async () => {
+  const original = await makeClippedPdf(
+    { x: 50, y: 60, width: 100, height: 40 },
+    { x: 10, y: 20 },
   );
-  assert.deepEqual((await inspectPdfImages(original))[0].bounds, images[0].bounds);
+  const images = await inspectPdfImages(original);
+  assert.deepEqual(images[0].bounds, { x0: 60, y0: 80, x1: 160, y1: 120 });
+
+  const editedBytes = await movePdfImages(original, [{ image: images[0], deltaX: 10, deltaY: 0 }]);
+  const after = await inspectPdfImages(editedBytes);
+  assert.deepEqual(after[0].bounds, { x0: 70, y0: 80, x1: 170, y1: 120 });
 });
 
 test('allows a clipped image to move while keeping its full bounds inside the clip and remains parseable by PDF.js', async () => {
@@ -154,22 +179,29 @@ test('allows a clipped image to move while keeping its full bounds inside the cl
   }
 });
 
-test('cancels edits under a complex clipping path that cannot be measured safely', async () => {
+test('moves an image out of a complex clipping path and keeps the saved PDF image readable', async () => {
   const original = await makeComplexClippedPdf();
   const images = await inspectPdfImages(original);
 
   assert.equal(images[0].clipUnknown, true);
-  await assert.rejects(
-    resizePdfImages(original, [{ image: images[0], scaleX: 2, scaleY: 2 }]),
-    /сложной маской/,
-  );
+  const editedBytes = await resizePdfImages(original, [{ image: images[0], scaleX: 1.5, scaleY: 1.5 }]);
+  const after = await inspectPdfImages(editedBytes);
+  assert.deepEqual(after[0].bounds, { x0: 25, y0: 50, x1: 175, y1: 110 });
+  assert.equal(after[0].clipUnknown, false);
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(editedBytes) }).promise;
+  try {
+    const operatorList = await (await pdf.getPage(1)).getOperatorList();
+    assert.equal(operatorList.fnArray.filter((operator) => operator === pdfjsLib.OPS.paintImageXObject).length, 1);
+  } finally {
+    await pdf.destroy();
+  }
 });
 
 test('cancels a move that would cross the visible page boundary', async () => {
   const original = await makePdf();
   const images = await inspectPdfImages(original);
 
-  assert.deepEqual(images[0].clipBounds, { x0: 0, y0: 0, x1: 600, y1: 800 });
+  assert.deepEqual(images[0].pageBounds, { x0: 0, y0: 0, x1: 600, y1: 800 });
   await assert.rejects(
     movePdfImages(original, [{ image: images[0], deltaX: 470, deltaY: 0 }]),
     /границы страницы/,

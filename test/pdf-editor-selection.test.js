@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   filterPdfEditorImages,
+  findPdfEditorImageByTransform,
   getPdfEditorMetadata,
   pdfImageMatchesAssetAspectRatio,
 } from '../src/pdf-editor-selection.js';
@@ -80,6 +81,20 @@ test('keeps the external-PDF picker independent from batch signature filtering',
   ];
 
   assert.equal(filterPdfEditorImages(images, { kind: 'external' }), images);
+});
+
+test('keeps the moved occurrence selected when the same image XObject is reused on a page', () => {
+  const images = [
+    { id: '0:Im0:0', pageIndex: 0, resourceName: 'Im0', bounds: { x0: 20, y0: 30, x1: 40, y1: 50 } },
+    { id: '0:Im0:1', pageIndex: 0, resourceName: 'Im0', bounds: { x0: 100, y0: 120, x1: 200, y1: 160 } },
+  ];
+
+  const selected = findPdfEditorImageByTransform(images, {
+    pageIndex: 0,
+    resourceName: 'Im0',
+    bounds: { x0: 100.001, y0: 120, x1: 200, y1: 160 },
+  });
+  assert.equal(selected?.id, '0:Im0:1');
 });
 
 test('shows images explicitly added in the editor without exposing other batch images', () => {

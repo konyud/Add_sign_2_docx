@@ -125,6 +125,22 @@ function transformPoint(matrix, x, y) {
   return [matrix[0] * x + matrix[2] * y + matrix[4], matrix[1] * x + matrix[3] * y + matrix[5]];
 }
 
+function invertMatrix(matrix) {
+  const [a, b, c, d, e, f] = matrix;
+  const determinant = a * d - b * c;
+  if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-10) {
+    throw new Error('Не удалось восстановить координаты страницы PDF для переноса изображения.');
+  }
+  return [
+    d / determinant,
+    -b / determinant,
+    -c / determinant,
+    a / determinant,
+    (c * f - d * e) / determinant,
+    (b * e - a * f) / determinant,
+  ];
+}
+
 function boundsFromPoints(points) {
   return {
     x0: Math.min(...points.map(([x]) => x)),
@@ -244,14 +260,17 @@ function scanPageImages(page, pageIndex) {
   const pathConstructionOperators = new Set(['m', 'l', 'c', 'v', 'y', 'h']);
   const pathEndingOperators = new Set(['n', 'S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*']);
   const cropBox = page.getCropBox();
-  let matrix = [...IDENTITY_MATRIX];
-  let clipBounds = {
+  const pageBounds = {
     x0: cropBox.x,
     y0: cropBox.y,
     x1: cropBox.x + cropBox.width,
     y1: cropBox.y + cropBox.height,
   };
+  let matrix = [...IDENTITY_MATRIX];
+  let clipBounds = null;
   let clipUnknown = false;
+  let rootClipActive = false;
+  let graphicsStateOperators = [];
   let pathBounds = null;
   let pathHasRectangle = false;
   let pathUnknown = false;
@@ -282,12 +301,18 @@ function scanPageImages(page, pageIndex) {
       continue;
     }
     if (token.value === 'q') {
-      graphicsStack.push({ matrix: [...matrix], clipBounds: clipBounds ? { ...clipBounds } : null, clipUnknown });
+      graphicsStack.push({
+        matrix: [...matrix],
+        clipBounds: clipBounds ? { ...clipBounds } : null,
+        clipUnknown,
+        graphicsStateOperators: [...graphicsStateOperators],
+      });
     } else if (token.value === 'Q') {
       const graphicsState = graphicsStack.pop();
       matrix = graphicsState?.matrix || [...IDENTITY_MATRIX];
       clipBounds = graphicsState?.clipBounds || null;
       clipUnknown = graphicsState?.clipUnknown || false;
+      graphicsStateOperators = graphicsState?.graphicsStateOperators || [];
     } else if (token.value === 'cm') {
       const values = operands.slice(-6).map((item) => item.type === 'number' ? readPdfNumber(item.value) : null);
       if (values.length === 6 && values.every(Number.isFinite)) matrix = multiplyMatrices(matrix, values);
@@ -307,6 +332,7 @@ function scanPageImages(page, pageIndex) {
       pendingClip = true;
     } else if (pathEndingOperators.has(token.value)) {
       if (pendingClip) {
+        if (!graphicsStack.length) rootClipActive = true;
         if (!pathBounds || pathUnknown) {
           clipUnknown = true;
         } else if (!clipUnknown) {
@@ -317,6 +343,11 @@ function scanPageImages(page, pageIndex) {
       pathHasRectangle = false;
       pathUnknown = false;
       pendingClip = false;
+    } else if (token.value === 'gs') {
+      const name = operands.at(-1);
+      if (name?.type === 'name') {
+        graphicsStateOperators.push(bytesToLatin1(bytes.subarray(name.start, name.end)));
+      }
     } else if (token.value === 'Do') {
       const name = operands.at(-1);
       if (name?.type === 'name') {
@@ -330,8 +361,10 @@ function scanPageImages(page, pageIndex) {
             occurrence,
             bounds: boundsFromMatrix(matrix),
             matrix: [...matrix],
+            pageBounds: { ...pageBounds },
             clipBounds: clipBounds ? { ...clipBounds } : null,
             clipUnknown,
+            graphicsStateOperators: [...graphicsStateOperators],
             nameStart: name.start,
             nameEnd: name.end,
             rawResourceName: bytesToLatin1(bytes.subarray(name.start, name.end)),
@@ -342,7 +375,13 @@ function scanPageImages(page, pageIndex) {
     }
     operands = [];
   }
-  return imageOperations;
+  const clipCanEscape = !rootClipActive && graphicsStack.length === 0;
+  const pageEndMatrix = [...matrix];
+  return imageOperations.map((image) => ({
+    ...image,
+    clipCanEscape,
+    pageEndMatrix,
+  }));
 }
 
 function getPageImageOperations(document, pageIndex) {
@@ -403,15 +442,26 @@ function rewriteImageOperation(page, image, { deltaX = 0, deltaY = 0, scaleX = 1
   const translateY = localY + (1 - scaleY) / 2;
   const transformedMatrix = multiplyMatrices(currentImage.matrix, [scaleX, 0, 0, scaleY, translateX, translateY]);
   const transformedBounds = boundsFromMatrix(transformedMatrix);
-  if (currentImage.clipUnknown) {
-    throw new Error('PDF обрезает это изображение сложной маской. Перемещение или изменение размера отменено, чтобы не сохранить частично обрезанный рисунок. Пришлите тестовый PDF для поддержки его маски.');
+  if (!isBoundsInside(transformedBounds, currentImage.pageBounds)) {
+    throw new Error('Изменение выйдет за видимые границы страницы PDF. Оно отменено, чтобы рисунок не оказался частично за листом.');
   }
-  if (currentImage.clipBounds && !isBoundsInside(transformedBounds, currentImage.clipBounds)) {
-    throw new Error('Изменение выйдет за границы страницы или области обрезки PDF. Оно отменено, чтобы рисунок не исчез и не сохранился частично.');
+  const escapesClip = currentImage.clipUnknown
+    || (currentImage.clipBounds && !isBoundsInside(transformedBounds, currentImage.clipBounds));
+  if (escapesClip && !currentImage.clipCanEscape) {
+    throw new Error('У этой страницы нет безопасной точки вне маски PDF. Изображение не изменено; пришлите тестовый PDF для поддержки его обрезки.');
   }
-  const transform = ` ${formatPdfNumber(scaleX)} 0 0 ${formatPdfNumber(scaleY)} ${formatPdfNumber(translateX)} ${formatPdfNumber(translateY)} cm`;
-  const replacement = `q\n${transform}\n${content.slice(currentImage.nameStart, currentImage.doEnd)}\nQ`;
-  const updatedContent = `${content.slice(0, currentImage.nameStart)}${replacement}${content.slice(currentImage.doEnd)}`;
+
+  let updatedContent;
+  if (escapesClip) {
+    const pageSpaceMatrix = multiplyMatrices(invertMatrix(currentImage.pageEndMatrix), transformedMatrix);
+    const graphicsState = currentImage.graphicsStateOperators.map((name) => `${name} gs`).join('\n');
+    const appendedOperation = `\nq\n${graphicsState ? `${graphicsState}\n` : ''}${pageSpaceMatrix.map(formatPdfNumber).join(' ')} cm\n${currentImage.rawResourceName} Do\nQ\n`;
+    updatedContent = `${content.slice(0, currentImage.nameStart)}${content.slice(currentImage.doEnd)}${appendedOperation}`;
+  } else {
+    const transform = ` ${formatPdfNumber(scaleX)} 0 0 ${formatPdfNumber(scaleY)} ${formatPdfNumber(translateX)} ${formatPdfNumber(translateY)} cm`;
+    const replacement = `q\n${transform}\n${content.slice(currentImage.nameStart, currentImage.doEnd)}\nQ`;
+    updatedContent = `${content.slice(0, currentImage.nameStart)}${replacement}${content.slice(currentImage.doEnd)}`;
+  }
   writePageContents(page, updatedContent);
 }
 

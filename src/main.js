@@ -24,7 +24,7 @@ import {
 import { collectFailedSourceFiles } from './recovery.js';
 import { resolveStructuralPageCandidatesForPageIndex } from './preview-page-mapping.js';
 import { getPlacementGeometryForAsset } from './placement-geometry.js';
-import { filterPdfEditorImages, getPdfEditorMetadata } from './pdf-editor-selection.js';
+import { filterPdfEditorImages, findPdfEditorImageByTransform, getPdfEditorMetadata } from './pdf-editor-selection.js';
 import {
   getPdfPreviewUnavailableReason,
   getWordConversionUnavailableReason,
@@ -3056,7 +3056,7 @@ async function loadPreview(file) {
     if (enginePdfReady && state.previewMode === 'pdf') {
       setPreviewStatus(
         `${previewEngineLabel(engine)} · PDF`,
-        `Страница подготовлена выбранным движком ${previewEngineLabel(engine)}. Структура DOCX сохранена для точного выбора таблиц; PDF предпросмотра не заменяет исходный документ.`,
+        `PDF-страница подготовлена в ${pdfEngineLabel(engine)}; браузер показывает результат конвертации, а не интерфейс Word. Структура DOCX сохранена для точного выбора таблиц; исходный документ не заменяется.`,
       );
     }
     updatePreviewControls();
@@ -3843,6 +3843,7 @@ async function replacePdfEditorItem(item, bytes) {
 async function refreshPdfEditorWorkingCopy(editor, bytes, {
   addedImageId = '',
   selectedImageId = editor.selectedImageId,
+  selectedImageMatch = null,
   dirty = true,
   status = '',
 } = {}) {
@@ -3871,7 +3872,9 @@ async function refreshPdfEditorWorkingCopy(editor, bytes, {
     editor.allImageCount = allImages.length;
     editor.images = images;
     editor.pageIndex = Math.min(editor.pageIndex, Math.max(0, editor.document.numPages - 1));
-    const selected = images.find((image) => image.id === selectedImageId)
+    const selectedByTransform = findPdfEditorImageByTransform(images, selectedImageMatch);
+    const selected = selectedByTransform
+      || images.find((image) => image.id === selectedImageId)
       || images.find((image) => image.pageIndex === editor.pageIndex)
       || images[0];
     editor.selectedImageId = selected?.id || '';
@@ -3903,6 +3906,7 @@ async function runPdfEditorMutation(editor, createBytes, options = {}) {
     await refreshPdfEditorWorkingCopy(editor, result.bytes, {
       addedImageId: result.addedImageId || '',
       selectedImageId: result.selectedImageId || editor.selectedImageId,
+      selectedImageMatch: result.selectedImageMatch || null,
       dirty: true,
       status: result.status || options.status || 'Изменение применено к предпросмотру PDF.',
     });
@@ -3978,6 +3982,22 @@ function renderPdfEditorImageOptions() {
   updatePdfEditorControls();
 }
 
+function getPdfEditorImagePdfBounds(image, { deltaX = 0, deltaY = 0, scale = 1 } = {}) {
+  const centerX = (image.bounds.x0 + image.bounds.x1) / 2;
+  const centerY = (image.bounds.y0 + image.bounds.y1) / 2;
+  return {
+    x0: centerX + (image.bounds.x0 - centerX) * scale + deltaX,
+    y0: centerY + (image.bounds.y0 - centerY) * scale + deltaY,
+    x1: centerX + (image.bounds.x1 - centerX) * scale + deltaX,
+    y1: centerY + (image.bounds.y1 - centerY) * scale + deltaY,
+  };
+}
+
+function isPdfEditorBoundsInside(inner, outer, tolerance = 0.1) {
+  return inner.x0 >= outer.x0 - tolerance && inner.y0 >= outer.y0 - tolerance
+    && inner.x1 <= outer.x1 + tolerance && inner.y1 <= outer.y1 + tolerance;
+}
+
 function getPdfEditorImageDisplayBounds(image, viewport, {
   deltaX = 0,
   deltaY = 0,
@@ -4028,12 +4048,15 @@ function commitPdfEditorScale() {
   elements.pdfEditorScaleLabel.textContent = '100%';
   elements.pdfEditorScaleInput.value = '100';
   if (!editor || !image || !Number.isFinite(scale) || Math.abs(scale - 1) < 0.01) return;
+  const targetBounds = getPdfEditorImagePdfBounds(image, { scale });
+  const escapesClip = image.clipUnknown || (image.clipBounds && !isPdfEditorBoundsInside(targetBounds, image.clipBounds));
   void runPdfEditorMutation(editor, async () => {
     const { resizePdfImages } = await loadPdfImageEditorModule();
     return {
       bytes: await resizePdfImages(editor.bytes, [{ image, scaleX: scale, scaleY: scale }]),
       selectedImageId: image.id,
-      status: `Изображение изменено: масштаб ${Math.round(scale * 100)}%.`,
+      selectedImageMatch: { pageIndex: image.pageIndex, resourceName: image.resourceName, bounds: targetBounds },
+      status: `Изображение изменено: масштаб ${Math.round(scale * 100)}%.${escapesClip ? ' Оно перенесено поверх страницы, вне исходной маски.' : ''}`,
     };
   });
 }
@@ -4043,14 +4066,17 @@ function commitPdfEditorTransform(editor, image, { deltaX = 0, deltaY = 0, scale
     renderPdfEditorImageBoxes();
     return;
   }
+  const targetBounds = getPdfEditorImagePdfBounds(image, { deltaX, deltaY, scale });
+  const escapesClip = image.clipUnknown || (image.clipBounds && !isPdfEditorBoundsInside(targetBounds, image.clipBounds));
   void runPdfEditorMutation(editor, async () => {
     const { transformPdfImages } = await loadPdfImageEditorModule();
     return {
       bytes: await transformPdfImages(editor.bytes, [{ image, deltaX, deltaY, scaleX: scale, scaleY: scale }]),
       selectedImageId: image.id,
+      selectedImageMatch: { pageIndex: image.pageIndex, resourceName: image.resourceName, bounds: targetBounds },
       status: scale === 1
-        ? `Изображение перемещено на ${deltaX.toFixed(1)} × ${deltaY.toFixed(1)} pt.`
-        : `Изображение перемещено и изменено; масштаб ${Math.round(scale * 100)}%.`,
+        ? `Изображение перемещено на ${deltaX.toFixed(1)} × ${deltaY.toFixed(1)} pt.${escapesClip ? ' Оно перенесено поверх страницы, вне исходной маски.' : ''}`
+        : `Изображение перемещено и изменено; масштаб ${Math.round(scale * 100)}%.${escapesClip ? ' Оно перенесено поверх страницы, вне исходной маски.' : ''}`,
     };
   });
 }
