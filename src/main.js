@@ -2449,10 +2449,16 @@ function activateDocxPreview() {
   elements.pdfPreviewMount.hidden = true;
   removePdfCellSelectionOverlay();
   refreshCellAnchorClasses();
-  setPreviewStatus(
-    'Структурный DOCX',
-    'Эта резервная страница показана общим браузерным renderer, а не самим Word или LibreOffice; переносы и отдельные детали вёрстки могут отличаться. При локальном запуске с доступным выбранным движком основная страница переключится на PDF-предпросмотр, а структура DOCX останется слоем выбора ячеек.',
-  );
+  const previewIsLocal = isLocalAppOrigin();
+  const structuralStatus = previewIsLocal && !state.pdfEngine
+    ? 'Не PDF · движок не выбран'
+    : 'DOCX-резерв';
+  const structuralDetails = !previewIsLocal
+    ? 'Сейчас показан приблизительный браузерный docx-preview, не Word и не PDF. В удалённом браузере локальный движок недоступен.'
+    : !state.pdfEngine
+      ? 'Сейчас показан браузерный docx-preview; он может добавлять табуляции и отличаться от Word. Чтобы увидеть точную страницу, выберите Microsoft Office (Word) или LibreOffice в разделе «Результат». В этом режиме не отображается PDF.'
+      : 'Сейчас показан браузерный docx-preview, не Word и не PDF. При локальном запуске приложение переключит страницу на PDF выбранного движка; структура DOCX останется слоем выбора ячеек.';
+  setPreviewStatus(structuralStatus, structuralDetails);
   updatePreviewControls();
   updateTableAnchorControls();
   renderPlacementOverlays();
