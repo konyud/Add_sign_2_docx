@@ -290,16 +290,27 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .docx-preview-mount.cell-anchor-mode .cell-anchor-target:hover { background-color: rgba(77, 167, 155, .14) !important; }
 .docx-preview-mount.condition-cell-mode .cell-anchor-target:hover, .docx-preview-mount .condition-cell-selected { background-color: rgba(230, 177, 103, .18) !important; }
 .docx-preview-mount .cell-anchor-target.cell-anchor-selected { background-color: rgba(77, 167, 155, .18) !important; }
+.docx-preview-mount.cell-anchor-mode { --table-guide-color: rgba(43, 142, 131, .92); }
+.docx-preview-mount.condition-cell-mode { --table-guide-color: rgba(198, 143, 75, .92); }
+.docx-preview-mount.cell-anchor-mode .cell-boundary-guides, .docx-preview-mount.condition-cell-mode .cell-boundary-guides,
+.pdf-cell-selection-overlay.cell-anchor-mode .cell-boundary-guides, .pdf-cell-selection-overlay.condition-cell-mode .cell-boundary-guides { position: relative; }
+.cell-boundary-guides::after { content: ""; position: absolute; z-index: 8; inset: 0; pointer-events: none; background-repeat: no-repeat; background-position: top left, bottom left, top left, top right; background-size: 100% 1px, 100% 1px, 1px 100%, 1px 100%; background-image: repeating-linear-gradient(90deg, var(--guide-top, transparent) 0 3px, transparent 3px 6px), repeating-linear-gradient(90deg, var(--guide-bottom, transparent) 0 3px, transparent 3px 6px), repeating-linear-gradient(0deg, var(--guide-left, transparent) 0 3px, transparent 3px 6px), repeating-linear-gradient(0deg, var(--guide-right, transparent) 0 3px, transparent 3px 6px); }
+.cell-boundary-guides[data-guide-top="true"]::after { --guide-top: var(--table-guide-color); }
+.cell-boundary-guides[data-guide-right="true"]::after { --guide-right: var(--table-guide-color); }
+.cell-boundary-guides[data-guide-bottom="true"]::after { --guide-bottom: var(--table-guide-color); }
+.cell-boundary-guides[data-guide-left="true"]::after { --guide-left: var(--table-guide-color); }
 .pdf-cell-selection-overlay { position: absolute; z-index: 14; inset: 0; overflow: hidden; pointer-events: none; }
 .pdf-cell-selection-page, .pdf-cell-selection-page * { color: transparent !important; background: transparent !important; border-color: transparent !important; box-shadow: none !important; text-shadow: none !important; pointer-events: none; }
 .pdf-cell-selection-page { margin: 0 !important; outline: 0 !important; }
 .pdf-cell-selection-page img, .pdf-cell-selection-page svg, .pdf-cell-selection-page canvas { visibility: hidden !important; }
 .pdf-cell-selection-overlay .cell-anchor-target { pointer-events: none; }
 .pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target, .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { outline: 1px solid transparent !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
-.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { outline: 1px dashed rgba(43, 142, 131, .95) !important; background-color: rgba(77, 167, 155, .12) !important; }
-.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover { outline: 1px dashed rgba(198, 143, 75, .9) !important; background-color: rgba(230, 177, 103, .12) !important; }
-.pdf-cell-selection-overlay .cell-anchor-target.cell-anchor-selected { outline: 2px solid #318d83 !important; outline-offset: -2px; background-color: rgba(77, 167, 155, .13) !important; }
-.pdf-cell-selection-overlay .cell-anchor-target.condition-cell-selected { outline: 2px solid rgba(198, 143, 75, .9) !important; outline-offset: -2px; background-color: rgba(230, 177, 103, .12) !important; }
+.pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { background-color: rgba(77, 167, 155, .12) !important; }
+.pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover { background-color: rgba(230, 177, 103, .12) !important; }
+.pdf-cell-selection-overlay .cell-anchor-target.cell-anchor-selected { background-color: rgba(77, 167, 155, .13) !important; }
+.pdf-cell-selection-overlay .cell-anchor-target.condition-cell-selected { background-color: rgba(230, 177, 103, .12) !important; }
+.pdf-cell-selection-overlay.cell-anchor-mode { --table-guide-color: rgba(43, 142, 131, .92); }
+.pdf-cell-selection-overlay.condition-cell-mode { --table-guide-color: rgba(198, 143, 75, .92); }
 .pdf-preview-mount { width: max-content; height: max-content; max-width: 100%; display: flex; justify-content: center; }
 .pdf-paper { position: relative; display: block; background: #fff; box-shadow: 0 9px 26px rgba(31, 50, 64, .14), 0 1px 3px rgba(31,50,64,.1); overflow: visible; }
 .pdf-paper canvas { display: block; }
@@ -317,11 +328,13 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .page-drop-active { outline: 2px solid rgba(50,145,134,.68) !important; outline-offset: -2px; }
 .drop-hint { position: absolute; z-index: 20; left: 50%; top: 50%; transform: translate(-50%,-50%); padding: 9px 13px; border: 1px solid rgba(60,136,127,.25); border-radius: 22px; background: rgba(255,255,255,.95); color: #397e76; box-shadow: 0 4px 15px rgba(41,77,83,.1); font-size: 10px; font-weight: 660; pointer-events: none; white-space: nowrap; }
 
-.workspace-footer { min-height: 100px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "guidance guidance guidance" "tools anchors count"; align-content: center; align-items: end; gap: 8px 14px; padding: 11px 27px; border-top: 1px solid #e2e8ea; background: rgba(255,255,255,.78); }
+.workspace-footer { min-height: 100px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "guidance guidance" "controls count"; align-content: center; align-items: center; gap: 9px 16px; padding: 12px 27px; border-top: 1px solid #e2e8ea; background: rgba(255,255,255,.78); }
 .placement-guidance { grid-area: guidance; display: flex; align-items: center; gap: 7px; min-width: 0; color: #82929c; font-size: 9.5px; line-height: 1.35; }
 .guidance-icon { display: grid; place-items: center; flex: 0 0 17px; width: 17px; height: 17px; color: #779c98; }
 .guidance-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
-.placement-tools { grid-area: tools; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 9px; min-width: 0; }
+.placement-footer-controls { grid-area: controls; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; min-width: 0; }
+.placement-tools { display: flex; flex: 1 1 570px; flex-wrap: wrap; align-items: center; gap: 8px 9px; min-width: 0; }
+.placement-tools[hidden], .placement-preview-control[hidden], .placement-condition-settings-button[hidden] { display: none !important; }
 .placement-picker-control, .placement-mode-control { display: grid; gap: 4px; min-width: 0; color: #74878e; font-size: 9px; font-weight: 600; line-height: 1.2; }
 .placement-mode-control { white-space: nowrap; }
 .placement-picker-control select, .placement-mode-control select { min-height: 30px; max-width: 185px; padding: 4px 8px; border: 1px solid #dbe5e5; border-radius: 6px; background: #fff; color: #526b76; font: inherit; font-size: 9px; font-weight: 500; }
@@ -337,7 +350,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .placement-condition-settings-button { min-height: 27px; padding: 0 8px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
 .placement-condition-settings-button:hover { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
 .placement-condition-settings-button:disabled { background: #f3f6f6; color: #98a5a9; cursor: default; }
-.table-anchor-controls { grid-area: anchors; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: flex-end; gap: 6px; min-width: 0; }
+.table-anchor-controls { display: flex; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px; min-width: 0; }
 .table-anchor-controls[hidden] { display: none; }
 .table-anchor-button, .clear-table-anchor-button { min-height: 27px; padding: 0 9px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
 .table-anchor-button:hover, .table-anchor-button[aria-pressed="true"] { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
@@ -346,15 +359,15 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .condition-cell-button { min-height: 27px; padding: 0 8px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8px; font-weight: 650; white-space: nowrap; }
 .condition-cell-button:hover, .condition-cell-button[aria-pressed="true"] { background: #e9f5f2; border-color: #8ebcb5; color: #34796f; }
 .condition-cell-status { max-width: 140px; overflow: hidden; color: #69847e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
-.condition-cell-selected { outline: 2px solid rgba(198, 143, 75, .9) !important; outline-offset: -2px; background-color: rgba(230, 177, 103, .12) !important; }
+.condition-cell-selected { background-color: rgba(230, 177, 103, .12) !important; }
 .condition-cell-mode .cell-anchor-target { cursor: cell !important; }
-.condition-cell-mode .cell-anchor-target:hover { outline: 1px dashed rgba(198, 143, 75, .78) !important; background-color: rgba(230, 177, 103, .12) !important; }
+.condition-cell-mode .cell-anchor-target:hover { background-color: rgba(230, 177, 103, .12) !important; }
 .clear-table-anchor-button { padding: 0 7px; color: #89959a; }
 .table-anchor-status { max-width: 125px; overflow: hidden; color: #69847e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .table-anchor-status[data-error="true"] { color: #ad6661; }
 .placement-selected-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #4a968d; }
 .selected-placement-label { color: #64837f; font-size: 9px; font-weight: 650; white-space: nowrap; }
-.width-control { display: flex; align-items: center; gap: 7px; margin-left: auto; color: #87969e; font-size: 8.5px; white-space: nowrap; }
+.width-control { display: flex; align-items: center; gap: 7px; margin-left: 0; color: #87969e; font-size: 8.5px; white-space: nowrap; }
 .width-control input { width: 83px; height: 3px; appearance: none; border-radius: 3px; background: #d8e4e2; outline: none; }
 .width-control input::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border: 2px solid #fff; border-radius: 50%; background: #37877e; box-shadow: 0 0 0 1px #8cbab4; cursor: pointer; }
 .width-control input::-moz-range-thumb { width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%; background: #37877e; box-shadow: 0 0 0 1px #8cbab4; cursor: pointer; }
@@ -362,7 +375,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .delete-placement-button { display: flex; align-items: center; gap: 4px; padding: 5px 6px; border: 0; border-radius: 6px; background: transparent; color: #a07b7c; cursor: pointer; font-size: 8.5px; white-space: nowrap; }
 .delete-placement-button:hover { background: #fff0ef; color: #b55e62; }
 .delete-placement-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
-.placement-count { grid-area: count; justify-self: end; align-self: end; color: #99a4ab; font-size: 8.5px; white-space: nowrap; }
+.placement-count { grid-area: count; justify-self: end; align-self: center; color: #99a4ab; font-size: 8.5px; white-space: nowrap; }
 .placement-count strong { color: #617c79; font-weight: 720; }
 
 .pdf-editor-launch-button { min-height: 28px; padding: 0 9px; border: 1px solid #d4e4e1; border-radius: 7px; background: #f8fbfa; color: #547c76; cursor: pointer; font-size: 8.5px; font-weight: 650; white-space: nowrap; }
@@ -384,18 +397,30 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .pdf-editor-selection-status { min-height: 15px; margin: 10px 0 0; color: #7b8a91; font-size: 9px; line-height: 1.5; }
 .pdf-editor-workspace-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; padding-right: 26px; }
 .pdf-editor-workspace-head h2 { max-width: 680px; overflow: hidden; margin-bottom: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.pdf-editor-toolbar { display: grid; grid-template-columns: minmax(150px, 1fr) auto; align-items: end; gap: 10px; margin: 8px 0 11px; }
-.pdf-editor-toolbar label { grid-column: 1 / -1; margin: 0; }
-.pdf-editor-toolbar select { min-width: 0; }
-.pdf-editor-pages { display: flex; align-items: center; gap: 7px; color: #71828a; font-size: 9px; white-space: nowrap; }
+.pdf-editor-toolbar { display: grid; grid-template-columns: minmax(180px, 1fr) auto; grid-template-areas: "picker pages" "actions size"; align-items: center; gap: 10px 14px; margin: 10px 0 12px; }
+.pdf-editor-image-picker { grid-area: picker; display: grid; gap: 5px; min-width: 0; }
+.pdf-editor-toolbar label { margin: 0; }
+.pdf-editor-toolbar select { width: 100%; min-width: 0; }
+.pdf-editor-pages { grid-area: pages; display: flex; align-items: center; justify-self: end; gap: 7px; color: #71828a; font-size: 9px; white-space: nowrap; }
+.pdf-editor-image-actions { grid-area: actions; display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.pdf-editor-danger-button { min-height: 33px; padding: 0 10px; border: 1px solid #efd8d7; border-radius: 7px; background: #fffafa; color: #a65e60; cursor: pointer; font-size: 9px; font-weight: 650; }
+.pdf-editor-danger-button:hover:not(:disabled) { border-color: #d9a6a5; background: #fff1f0; }
+.pdf-editor-danger-button:disabled { color: #b7a6a5; background: #f8f6f6; cursor: default; }
+.pdf-editor-size-control { grid-area: size; display: flex; align-items: center; justify-self: end; gap: 8px; color: #74878e; font-size: 9px; font-weight: 650; white-space: nowrap; }
+.pdf-editor-size-control input { width: 120px; height: 3px; appearance: none; border-radius: 3px; background: #d8e4e2; outline: none; }
+.pdf-editor-size-control input::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border: 2px solid #fff; border-radius: 50%; background: #37877e; box-shadow: 0 0 0 1px #8cbab4; cursor: pointer; }
+.pdf-editor-size-control input::-moz-range-thumb { width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%; background: #37877e; box-shadow: 0 0 0 1px #8cbab4; cursor: pointer; }
+.pdf-editor-size-control input:disabled { opacity: .45; }
+.pdf-editor-size-control b { min-width: 34px; color: #627975; font-size: 8.5px; text-align: right; }
 .pdf-editor-pages .round-control { flex: 0 0 27px; width: 27px; height: 27px; }
 .pdf-editor-page-host { display: grid; place-items: start center; min-height: 250px; max-height: min(62vh, 740px); overflow: auto; padding: 14px; border: 1px solid #e0e8e9; border-radius: 9px; background: #edf1f3; }
 .pdf-editor-paper { position: relative; flex: 0 0 auto; background: #fff; box-shadow: 0 8px 26px rgba(31,50,64,.15); }
 .pdf-editor-paper canvas { display: block; }
 .pdf-editor-image-layer { position: absolute; inset: 0; pointer-events: none; }
-.pdf-editor-image-box { position: absolute; min-width: 8px; min-height: 8px; padding: 0; border: 1px dashed rgba(42,137,127,.82); border-radius: 2px; background: rgba(62,155,143,.08); cursor: move; pointer-events: auto; touch-action: none; }
+.pdf-editor-image-box { position: absolute; box-sizing: border-box; min-width: 8px; min-height: 8px; padding: 0; border: 1px dashed rgba(42,137,127,.82); border-radius: 2px; background: rgba(62,155,143,.08); cursor: move; pointer-events: auto; touch-action: none; }
 .pdf-editor-image-box:hover, .pdf-editor-image-box.is-selected { border: 2px solid #398b81; background: rgba(62,155,143,.13); box-shadow: 0 0 0 2px rgba(255,255,255,.8); }
 .pdf-editor-image-box::after { content: "↕"; position: absolute; top: -15px; right: -2px; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 5px; background: #398b81; color: #fff; font-size: 11px; font-weight: 700; line-height: 1; }
+.pdf-editor-image-resize-handle { position: absolute; right: -6px; bottom: -6px; width: 12px; height: 12px; border: 2px solid #fff; border-radius: 3px; background: #2f8179; box-shadow: 0 1px 5px rgba(29,54,59,.3); cursor: nwse-resize; touch-action: none; }
 .pdf-editor-status { min-height: 15px; margin: 9px 0 0; color: #6f8582; font-size: 9px; line-height: 1.45; }
 .pdf-editor-footer { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 12px; padding-top: 12px; border-top: 1px solid #e7eded; }
 .pdf-editor-footer span { color: #849298; font-size: 8.5px; line-height: 1.4; }
@@ -483,12 +508,16 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
   .document-controls { gap: 5px; }
   .toolbar-divider { margin: 0 2px; }
   .canvas-area { padding: 15px 8px; }
-  .workspace-footer { min-height: 104px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "guidance" "tools" "anchors" "count"; align-items: start; gap: 8px; padding: 10px 12px; }
+  .workspace-footer { min-height: 104px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "guidance" "controls" "count"; align-items: start; gap: 8px; padding: 10px 12px; }
+  .placement-footer-controls { align-items: flex-start; gap: 8px; }
+  .placement-tools { flex-basis: 100%; gap: 9px 7px; }
   .pdf-editor-dialog-card { padding: 22px 14px 17px; }
   .pdf-editor-workspace-head { display: grid; gap: 8px; padding-right: 22px; }
   .pdf-editor-workspace-head h2 { white-space: normal; }
-  .pdf-editor-toolbar { grid-template-columns: minmax(0, 1fr); }
-  .pdf-editor-pages { justify-self: end; }
+  .pdf-editor-toolbar { grid-template-columns: minmax(0, 1fr); grid-template-areas: "picker" "pages" "actions" "size"; }
+  .pdf-editor-pages { justify-self: start; }
+  .pdf-editor-size-control { justify-self: stretch; }
+  .pdf-editor-size-control input { flex: 1; min-width: 80px; }
   .pdf-editor-page-host { padding: 8px; }
   .pdf-editor-footer { align-items: stretch; flex-direction: column; }
   .table-anchor-controls { justify-content: flex-start; }

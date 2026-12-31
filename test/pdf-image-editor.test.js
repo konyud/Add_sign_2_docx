@@ -1,10 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { degrees, PDFDocument } from 'pdf-lib';
-import { inspectPdfImages, movePdfImages } from '../src/pdf-image-editor.js';
+import {
+  addPdfImage,
+  deletePdfImages,
+  inspectPdfImages,
+  movePdfImages,
+  resizePdfImages,
+} from '../src/pdf-image-editor.js';
 
 const PNG_1PX = Uint8Array.from(Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/g0cAAAAASUVORK5CYII=',
+  'base64',
+));
+const JPG_1PX = Uint8Array.from(Buffer.from(
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AZb//2Q==',
   'base64',
 ));
 
@@ -57,4 +67,66 @@ test('moves an image through an existing scaled and translated graphics matrix',
   assert.ok(Math.abs((after[0].bounds.y0 - before[0].bounds.y0) - 7) < 1e-4);
   assert.ok(Math.abs((after[0].bounds.x1 - before[0].bounds.x1) - 12) < 1e-4);
   assert.ok(Math.abs((after[0].bounds.y1 - before[0].bounds.y1) - 7) < 1e-4);
+});
+
+test('resizes only the selected image around its center', async () => {
+  const original = await makePdf();
+  const before = await inspectPdfImages(original);
+  const after = await inspectPdfImages(await resizePdfImages(original, [
+    { image: before[0], scaleX: 1.5, scaleY: 1.5 },
+  ]));
+
+  assert.deepEqual(after[0].bounds, { x0: 25, y0: 50, x1: 175, y1: 110 });
+  assert.deepEqual(after[1].bounds, before[1].bounds);
+});
+
+test('supports repeated edits against the updated PDF bytes', async () => {
+  const original = await makePdf();
+  const firstImages = await inspectPdfImages(original);
+  const firstEdit = await movePdfImages(original, [{ image: firstImages[0], deltaX: 10, deltaY: 5 }]);
+  const secondImages = await inspectPdfImages(firstEdit);
+  const secondEdit = await resizePdfImages(firstEdit, [{ image: secondImages[0], scaleX: 2, scaleY: 2 }]);
+  const after = await inspectPdfImages(secondEdit);
+
+  assert.deepEqual(after[0].bounds, { x0: 10, y0: 45, x1: 210, y1: 125 });
+  assert.deepEqual(after[1].bounds, firstImages[1].bounds);
+});
+
+test('deletes only the selected image operation', async () => {
+  const original = await makePdf();
+  const before = await inspectPdfImages(original);
+  const after = await inspectPdfImages(await deletePdfImages(original, [before[0]]));
+
+  assert.equal(after.length, 1);
+  assert.deepEqual(after[0].bounds, before[1].bounds);
+});
+
+test('adds a PNG to the selected page with a centered default size', async () => {
+  const originalDocument = await PDFDocument.create();
+  originalDocument.addPage([600, 800]);
+  const original = await originalDocument.save({ useObjectStreams: false });
+  const updated = await addPdfImage(original, {
+    pageIndex: 0,
+    imageBytes: PNG_1PX,
+    mimeType: 'image/png',
+  });
+  const images = await inspectPdfImages(updated);
+
+  assert.equal(images.length, 1);
+  assert.deepEqual(images[0].bounds, { x0: 228, y0: 328, x1: 372, y1: 472 });
+});
+
+test('adds a JPG to the selected page', async () => {
+  const originalDocument = await PDFDocument.create();
+  originalDocument.addPage([600, 800]);
+  const original = await originalDocument.save({ useObjectStreams: false });
+  const updated = await addPdfImage(original, {
+    pageIndex: 0,
+    imageBytes: JPG_1PX,
+    mimeType: 'image/jpeg',
+  });
+  const images = await inspectPdfImages(updated);
+
+  assert.equal(images.length, 1);
+  assert.deepEqual(images[0].bounds, { x0: 228, y0: 328, x1: 372, y1: 472 });
 });

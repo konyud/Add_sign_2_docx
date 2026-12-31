@@ -312,7 +312,13 @@ const elements = {
   pdfEditorOpenButton: $('#pdfEditorOpenButton'),
   pdfEditorSelectionStatus: $('#pdfEditorSelectionStatus'),
   pdfEditorReturnButton: $('#pdfEditorReturnButton'),
+  pdfEditorActiveTitle: $('#pdfEditorActiveTitle'),
   pdfEditorImageSelect: $('#pdfEditorImageSelect'),
+  pdfEditorAddImageButton: $('#pdfEditorAddImageButton'),
+  pdfEditorImageFileInput: $('#pdfEditorImageFileInput'),
+  pdfEditorDeleteImageButton: $('#pdfEditorDeleteImageButton'),
+  pdfEditorScaleInput: $('#pdfEditorScaleInput'),
+  pdfEditorScaleLabel: $('#pdfEditorScaleLabel'),
   pdfEditorPreviousPageButton: $('#pdfEditorPreviousPageButton'),
   pdfEditorNextPageButton: $('#pdfEditorNextPageButton'),
   pdfEditorPageLabel: $('#pdfEditorPageLabel'),
@@ -1175,7 +1181,7 @@ function updateTableAnchorControls() {
   elements.tableAnchorButton.textContent = state.cellSelectionMode
     ? 'Отменить выбор'
     : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
-  elements.tableAnchorButton.title = 'Ячейки берутся из структуры DOCX; контуры не подгоняются по тексту или координатам PDF.';
+  elements.tableAnchorButton.title = 'Ячейки берутся из структуры DOCX; при выборе пунктиром отмечаются только невидимые границы, без подгонки по PDF и второй сетки.';
 
   const status = state.tableTargetMappingError
     ? state.tableTargetMappingError
@@ -1214,11 +1220,117 @@ function updateTableAnchorControls() {
   updatePlaceImageButton();
 }
 
+function isVisibleRenderedBorder(computed, side) {
+  const style = computed[`border${side}Style`];
+  const width = Number.parseFloat(computed[`border${side}Width`]);
+  const color = String(computed[`border${side}Color`] || '').trim().toLowerCase();
+  if (!style || style === 'none' || style === 'hidden' || !Number.isFinite(width) || width <= 0 || !color || color === 'transparent') return false;
+  const slashAlpha = color.match(/\/\s*([\d.]+)%?\s*\)$/);
+  if (slashAlpha && Number(slashAlpha[1]) === 0) return false;
+  const rgbaAlpha = color.match(/^rgba\([^)]*,\s*([\d.]+)\s*\)$/);
+  return !(rgbaAlpha && Number(rgbaAlpha[1]) === 0);
+}
+
+function getVisibleRenderedBorders(element) {
+  if (!element) return { top: false, right: false, bottom: false, left: false };
+  const computed = getComputedStyle(element);
+  return Object.fromEntries(['top', 'right', 'bottom', 'left'].map((side) => [side, isVisibleRenderedBorder(computed, side)]));
+}
+
+function boundaryCoordinate(rect, side) {
+  return side === 'top' ? rect.top
+    : side === 'right' ? rect.right
+      : side === 'bottom' ? rect.bottom
+        : rect.left;
+}
+
+function cellSharesVisibleNeighborBorder(entry, side, edgeIndex, tableRect, tableBorders) {
+  const tolerance = 1.5;
+  if (entry.borders[side]) return true;
+  const oppositeSide = side === 'top' ? 'bottom'
+    : side === 'right' ? 'left'
+      : side === 'bottom' ? 'top' : 'right';
+  const coordinate = boundaryCoordinate(entry.rect, side);
+  const bucketIndex = edgeIndex[oppositeSide];
+  const bucketNumber = Math.round(coordinate / tolerance);
+  const overlaps = (startA, endA, startB, endB) => Math.min(endA, endB) - Math.max(startA, startB) > tolerance;
+  for (let key = bucketNumber - 1; key <= bucketNumber + 1; key += 1) {
+    for (const neighbor of bucketIndex.get(key) || []) {
+      if (neighbor.cell === entry.cell || !neighbor.borders[oppositeSide]
+        || Math.abs(boundaryCoordinate(neighbor.rect, oppositeSide) - coordinate) > tolerance) continue;
+      const aligned = side === 'top' || side === 'bottom'
+        ? overlaps(entry.rect.left, entry.rect.right, neighbor.rect.left, neighbor.rect.right)
+        : overlaps(entry.rect.top, entry.rect.bottom, neighbor.rect.top, neighbor.rect.bottom);
+      if (aligned) return true;
+    }
+  }
+
+  const tableSide = side === 'top' ? Math.abs(entry.rect.top - tableRect.top) <= tolerance
+    : side === 'bottom' ? Math.abs(entry.rect.bottom - tableRect.bottom) <= tolerance
+      : side === 'left' ? Math.abs(entry.rect.left - tableRect.left) <= tolerance
+        : Math.abs(entry.rect.right - tableRect.right) <= tolerance;
+  if (tableSide && tableBorders[side]) return true;
+  const row = entry.row;
+  if (!row) return false;
+  const rowEdge = boundaryCoordinate(row.rect, side);
+  return row.borders[side] && Math.abs(boundaryCoordinate(entry.rect, side) - rowEdge) <= tolerance;
+}
+
+function markMissingCellBoundaryGuides(table) {
+  const cells = Array.from(table.querySelectorAll('td, th')).filter((cell) => cell.closest('table') === table);
+  const rowMetrics = new Map();
+  const entries = cells.map((cell) => {
+    const rowElement = cell.closest('tr');
+    let row = null;
+    if (rowElement) {
+      row = rowMetrics.get(rowElement);
+      if (!row) {
+        row = { rect: rowElement.getBoundingClientRect(), borders: getVisibleRenderedBorders(rowElement) };
+        rowMetrics.set(rowElement, row);
+      }
+    }
+    return {
+      cell,
+      rect: cell.getBoundingClientRect(),
+      borders: getVisibleRenderedBorders(cell),
+      row,
+    };
+  });
+  const edgeIndex = { top: new Map(), right: new Map(), bottom: new Map(), left: new Map() };
+  const tolerance = 1.5;
+  for (const entry of entries) {
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      const key = Math.round(boundaryCoordinate(entry.rect, side) / tolerance);
+      const bucket = edgeIndex[side].get(key) || [];
+      bucket.push(entry);
+      edgeIndex[side].set(key, bucket);
+    }
+  }
+  const tableRect = table.getBoundingClientRect();
+  const tableBorders = getVisibleRenderedBorders(table);
+  for (const entry of entries) {
+    const { cell } = entry;
+    if (!cell.classList.contains('cell-anchor-target')) continue;
+    const missing = ['top', 'right', 'bottom', 'left']
+      .filter((side) => !cellSharesVisibleNeighborBorder(entry, side, edgeIndex, tableRect, tableBorders));
+    cell.classList.toggle('cell-boundary-guides', missing.length > 0);
+    for (const side of ['top', 'right', 'bottom', 'left']) {
+      cell.dataset[`guide${side[0].toUpperCase()}${side.slice(1)}`] = String(missing.includes(side));
+    }
+  }
+}
+
+function clearCellBoundaryGuides(cell) {
+  cell.classList.remove('cell-boundary-guides');
+  for (const side of ['Top', 'Right', 'Bottom', 'Left']) delete cell.dataset[`guide${side}`];
+}
+
 function mapPreviewTableCells() {
   state.tableTargetMappingError = null;
   for (const cell of elements.docxPreviewMount.querySelectorAll('.cell-anchor-target')) {
     cell.classList.remove('cell-anchor-target', 'cell-anchor-selected', 'condition-cell-selected');
     delete cell.dataset.cellAnchorKey;
+    clearCellBoundaryGuides(cell);
   }
 
   const sourceTables = state.wordAnalysis?.tables || [];
@@ -1272,12 +1384,14 @@ function mapPreviewTableCells() {
       if (state.tableTargetMappingError) break;
     }
     if (state.tableTargetMappingError) break;
+    markMissingCellBoundaryGuides(previewTable);
   }
 
   if (state.tableTargetMappingError) {
     for (const cell of elements.docxPreviewMount.querySelectorAll('.cell-anchor-target')) {
       cell.classList.remove('cell-anchor-target', 'cell-anchor-selected', 'condition-cell-selected');
       delete cell.dataset.cellAnchorKey;
+      clearCellBoundaryGuides(cell);
     }
   }
   updateTableAnchorControls();
@@ -2331,8 +2445,8 @@ function activateDocxPreview() {
   removePdfCellSelectionOverlay();
   refreshCellAnchorClasses();
   setPreviewStatus(
-    state.pdfEngine ? previewEngineLabel(state.pdfEngine) : 'Движок не выбран',
-    'Таблицы показаны из структуры DOCX-образца (для DOC/ODT — из DOCX, подготовленного выбранным движком). PDF в этой области не отображается; движок также используется для включённого PDF-экспорта.',
+    state.pdfEngine ? `${previewEngineLabel(state.pdfEngine)} · конвертация` : 'Движок не выбран',
+    'DOCX показан общим браузерным renderer, а не самим Word или LibreOffice; поэтому переносы и отдельные детали вёрстки могут отличаться. Для DOC/ODT выбранный движок готовит DOCX и используется для включённого PDF-экспорта. PDF в области предпросмотра образца не показывается.',
   );
   updatePreviewControls();
   updateTableAnchorControls();
@@ -3677,72 +3791,156 @@ async function replacePdfEditorItem(item, bytes) {
   throw new Error('Не удалось заменить PDF в результате.');
 }
 
-async function resetPdfEditorDocument(bytes) {
-  const editor = state.pdfEditor;
-  if (!editor) return;
-  const previousDocument = editor.document;
-  editor.document = null;
+async function refreshPdfEditorWorkingCopy(editor, bytes, {
+  addedImageId = '',
+  selectedImageId = editor.selectedImageId,
+  dirty = true,
+  status = '',
+} = {}) {
+  const nextBytes = new Uint8Array(bytes);
+  let nextDocument = null;
   try {
-    await previousDocument?.destroy();
-  } catch {
-    // A closed PDF.js document needs no further cleanup.
+    nextDocument = await pdfjsLib.getDocument({ data: new Uint8Array(nextBytes) }).promise;
+    const { inspectPdfImages } = await loadPdfImageEditorModule();
+    const allImages = await inspectPdfImages(nextBytes);
+    if (state.pdfEditor !== editor) {
+      await nextDocument.destroy().catch(() => {});
+      return false;
+    }
+    if (addedImageId) {
+      editor.addedImageIds.add(addedImageId);
+      editor.item.editorImageIds ||= [];
+      if (!editor.item.editorImageIds.includes(addedImageId)) editor.item.editorImageIds.push(addedImageId);
+    }
+    const images = filterPdfEditorImages(allImages, editor.item, { includeIds: [...editor.addedImageIds] });
+    const previousDocument = editor.document;
+    editor.renderToken = (editor.renderToken || 0) + 1;
+    editor.bytes = nextBytes;
+    editor.document = nextDocument;
+    nextDocument = null;
+    editor.allImages = allImages;
+    editor.allImageCount = allImages.length;
+    editor.images = images;
+    editor.pageIndex = Math.min(editor.pageIndex, Math.max(0, editor.document.numPages - 1));
+    const selected = images.find((image) => image.id === selectedImageId)
+      || images.find((image) => image.pageIndex === editor.pageIndex)
+      || images[0];
+    editor.selectedImageId = selected?.id || '';
+    editor.dirty = dirty;
+    editor.pendingScale = 1;
+    renderPdfEditorImageOptions();
+    elements.pdfEditorStatus.textContent = status || (images.length
+      ? dirty ? 'Изменения применены к предпросмотру PDF. Сохраните правки или продолжите редактирование.'
+        : 'Правки сохранены. Можно продолжить редактировать изображения.'
+      : allImages.length
+        ? 'В PDF найдены изображения, но ни одно не подходит для редактирования в этой пакетной копии.'
+        : 'В PDF нет поддерживаемых отдельных изображений. Можно добавить PNG или JPG.');
+    await previousDocument?.destroy().catch(() => {});
+    await renderPdfEditorPage();
+    return true;
+  } catch (error) {
+    await nextDocument?.destroy().catch(() => {});
+    throw error;
   }
-  editor.bytes = new Uint8Array(bytes);
-  editor.document = await pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
-  const { inspectPdfImages } = await loadPdfImageEditorModule();
-  const allImages = await inspectPdfImages(editor.bytes);
-  editor.images = filterPdfEditorImages(allImages, editor.item);
-  editor.allImageCount = allImages.length;
-  editor.moves.clear();
-  editor.pageIndex = Math.min(editor.pageIndex, Math.max(0, editor.document.numPages - 1));
-  editor.selectedImageId = editor.images.find((image) => image.pageIndex === editor.pageIndex)?.id || editor.images[0]?.id || '';
-  renderPdfEditorImageOptions();
-  elements.pdfEditorStatus.textContent = editor.images.length
-    ? 'Изменения сохранены. Можно продолжить перемещать изображения.'
-    : 'В этом PDF нет доступных изображений для перемещения.';
-  await renderPdfEditorPage();
+}
+
+async function runPdfEditorMutation(editor, createBytes, options = {}) {
+  if (!editor || state.pdfEditor !== editor || editor.busy || editor.saving) return;
+  editor.busy = true;
+  updatePdfEditorControls();
+  try {
+    const result = await createBytes();
+    if (state.pdfEditor !== editor || !result?.bytes) return;
+    await refreshPdfEditorWorkingCopy(editor, result.bytes, {
+      addedImageId: result.addedImageId || '',
+      selectedImageId: result.selectedImageId || editor.selectedImageId,
+      dirty: true,
+      status: result.status || options.status || 'Изменение применено к предпросмотру PDF.',
+    });
+  } catch (error) {
+    if (state.pdfEditor === editor) {
+      renderPdfEditorImageBoxes();
+      elements.pdfEditorStatus.textContent = error.message || 'Не удалось применить изменение к PDF.';
+      showToast(error.message || 'Не удалось применить изменение к PDF.', 'error');
+    }
+  } finally {
+    if (state.pdfEditor === editor) {
+      editor.busy = false;
+      updatePdfEditorControls();
+    }
+  }
 }
 
 function updatePdfEditorSaveButton() {
-  elements.pdfEditorSaveButton.disabled = !state.pdfEditor || !state.pdfEditor.moves.size || state.pdfEditor.saving;
+  const editor = state.pdfEditor;
+  elements.pdfEditorSaveButton.disabled = !editor || !editor.dirty || editor.saving || editor.busy;
+}
+
+function updatePdfEditorControls() {
+  const editor = state.pdfEditor;
+  const selectedImage = editor?.images.find((image) => image.id === editor.selectedImageId) || null;
+  const busy = !editor || editor.busy || editor.saving;
+  elements.pdfEditorImageSelect.disabled = busy || editor.images.length === 0;
+  elements.pdfEditorAddImageButton.disabled = busy || !editor.document;
+  elements.pdfEditorDeleteImageButton.disabled = busy || !selectedImage;
+  elements.pdfEditorScaleInput.disabled = busy || !selectedImage;
+  if (!selectedImage || busy) {
+    elements.pdfEditorScaleInput.value = '100';
+    elements.pdfEditorScaleLabel.textContent = '100%';
+  }
+  updatePdfEditorPageControls();
+  updatePdfEditorSaveButton();
 }
 
 function updatePdfEditorPageControls() {
   const editor = state.pdfEditor;
-  if (!editor) return;
+  if (!editor?.document) return;
   elements.pdfEditorPageLabel.textContent = `${editor.pageIndex + 1} / ${editor.document.numPages}`;
-  elements.pdfEditorPreviousPageButton.disabled = editor.pageIndex <= 0;
-  elements.pdfEditorNextPageButton.disabled = editor.pageIndex >= editor.document.numPages - 1;
+  elements.pdfEditorPreviousPageButton.disabled = editor.busy || editor.pageIndex <= 0;
+  elements.pdfEditorNextPageButton.disabled = editor.busy || editor.pageIndex >= editor.document.numPages - 1;
 }
 
 function renderPdfEditorImageOptions() {
   const editor = state.pdfEditor;
   if (!editor) return;
   elements.pdfEditorImageSelect.replaceChildren();
+  if (!editor.images.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = editor.allImageCount
+      ? 'Нет подходящих изображений'
+      : 'В этом PDF пока нет изображений';
+    elements.pdfEditorImageSelect.appendChild(option);
+  }
   editor.images.forEach((image, index) => {
     const option = document.createElement('option');
     option.value = image.id;
     const width = Math.round(Math.abs(image.bounds.x1 - image.bounds.x0));
     const height = Math.round(Math.abs(image.bounds.y1 - image.bounds.y0));
-    option.textContent = `Страница ${image.pageIndex + 1} · изображение ${index + 1} · ${width}×${height} pt`;
+    option.textContent = `Страница ${image.pageIndex + 1} · изображение ${index + 1} · ${width} × ${height} pt`;
     elements.pdfEditorImageSelect.appendChild(option);
   });
-  elements.pdfEditorImageSelect.disabled = editor.images.length === 0;
   if (editor.selectedImageId && editor.images.some((image) => image.id === editor.selectedImageId)) {
     elements.pdfEditorImageSelect.value = editor.selectedImageId;
   } else if (editor.images.length) {
     editor.selectedImageId = editor.images[0].id;
     elements.pdfEditorImageSelect.value = editor.selectedImageId;
   }
-  updatePdfEditorSaveButton();
+  updatePdfEditorControls();
 }
 
-function getPdfEditorImageDisplayBounds(image, viewport, move = { deltaX: 0, deltaY: 0 }) {
+function getPdfEditorImageDisplayBounds(image, viewport, {
+  deltaX = 0,
+  deltaY = 0,
+  scale = 1,
+} = {}) {
+  const centerX = (image.bounds.x0 + image.bounds.x1) / 2;
+  const centerY = (image.bounds.y0 + image.bounds.y1) / 2;
   const corners = [
-    [image.bounds.x0 + move.deltaX, image.bounds.y0 + move.deltaY],
-    [image.bounds.x0 + move.deltaX, image.bounds.y1 + move.deltaY],
-    [image.bounds.x1 + move.deltaX, image.bounds.y0 + move.deltaY],
-    [image.bounds.x1 + move.deltaX, image.bounds.y1 + move.deltaY],
+    [centerX + (image.bounds.x0 - centerX) * scale + deltaX, centerY + (image.bounds.y0 - centerY) * scale + deltaY],
+    [centerX + (image.bounds.x0 - centerX) * scale + deltaX, centerY + (image.bounds.y1 - centerY) * scale + deltaY],
+    [centerX + (image.bounds.x1 - centerX) * scale + deltaX, centerY + (image.bounds.y0 - centerY) * scale + deltaY],
+    [centerX + (image.bounds.x1 - centerX) * scale + deltaX, centerY + (image.bounds.y1 - centerY) * scale + deltaY],
   ].map(([x, y]) => viewport.convertToViewportPoint(x, y));
   return {
     left: Math.min(...corners.map(([x]) => x)),
@@ -3752,12 +3950,60 @@ function getPdfEditorImageDisplayBounds(image, viewport, move = { deltaX: 0, del
   };
 }
 
-function positionPdfEditorImageBox(box, image, viewport, move) {
-  const bounds = getPdfEditorImageDisplayBounds(image, viewport, move);
+function positionPdfEditorImageBox(box, image, viewport, transform = {}) {
+  const bounds = getPdfEditorImageDisplayBounds(image, viewport, transform);
   box.style.left = `${bounds.left}px`;
   box.style.top = `${bounds.top}px`;
   box.style.width = `${Math.max(8, bounds.width)}px`;
   box.style.height = `${Math.max(8, bounds.height)}px`;
+}
+
+function previewPdfEditorScale() {
+  const editor = state.pdfEditor;
+  const image = editor?.images.find((item) => item.id === editor.selectedImageId);
+  if (!editor?.imageLayer || !editor.viewport || !image) return;
+  const scale = Number(elements.pdfEditorScaleInput.value) / 100;
+  const box = editor.imageLayer.querySelector(`[data-pdf-image-id="${CSS.escape(image.id)}"]`);
+  if (!box) return;
+  positionPdfEditorImageBox(box, image, editor.viewport, { scale });
+  elements.pdfEditorScaleLabel.textContent = `${Math.round(scale * 100)}%`;
+  const width = Math.abs(image.bounds.x1 - image.bounds.x0) * scale;
+  const height = Math.abs(image.bounds.y1 - image.bounds.y0) * scale;
+  elements.pdfEditorStatus.textContent = `Предпросмотр размера: ${width.toFixed(1)} × ${height.toFixed(1)} pt. Отпустите ползунок, чтобы применить.`;
+}
+
+function commitPdfEditorScale() {
+  const editor = state.pdfEditor;
+  const image = editor?.images.find((item) => item.id === editor.selectedImageId);
+  const scale = Number(elements.pdfEditorScaleInput.value) / 100;
+  elements.pdfEditorScaleLabel.textContent = '100%';
+  elements.pdfEditorScaleInput.value = '100';
+  if (!editor || !image || !Number.isFinite(scale) || Math.abs(scale - 1) < 0.01) return;
+  void runPdfEditorMutation(editor, async () => {
+    const { resizePdfImages } = await loadPdfImageEditorModule();
+    return {
+      bytes: await resizePdfImages(editor.bytes, [{ image, scaleX: scale, scaleY: scale }]),
+      selectedImageId: image.id,
+      status: `Изображение изменено: масштаб ${Math.round(scale * 100)}%.`,
+    };
+  });
+}
+
+function commitPdfEditorTransform(editor, image, { deltaX = 0, deltaY = 0, scale = 1 } = {}) {
+  if (Math.abs(deltaX) < 0.08 && Math.abs(deltaY) < 0.08 && Math.abs(scale - 1) < 0.01) {
+    renderPdfEditorImageBoxes();
+    return;
+  }
+  void runPdfEditorMutation(editor, async () => {
+    const { transformPdfImages } = await loadPdfImageEditorModule();
+    return {
+      bytes: await transformPdfImages(editor.bytes, [{ image, deltaX, deltaY, scaleX: scale, scaleY: scale }]),
+      selectedImageId: image.id,
+      status: scale === 1
+        ? `Изображение перемещено на ${deltaX.toFixed(1)} × ${deltaY.toFixed(1)} pt.`
+        : `Изображение перемещено и изменено; масштаб ${Math.round(scale * 100)}%.`,
+    };
+  });
 }
 
 function renderPdfEditorImageBoxes() {
@@ -3770,45 +4016,66 @@ function renderPdfEditorImageBoxes() {
     box.type = 'button';
     box.className = 'pdf-editor-image-box';
     box.dataset.pdfImageId = image.id;
-    box.setAttribute('aria-label', `Изображение ${index + 1} на странице ${image.pageIndex + 1}; перетащите для перемещения`);
-    box.title = `Изображение ${index + 1} · перетащите, чтобы переместить`;
-    const move = editor.moves.get(image.id) || { deltaX: 0, deltaY: 0 };
-    positionPdfEditorImageBox(box, image, editor.viewport, move);
+    box.setAttribute('aria-label', `Изображение ${index + 1} на странице ${image.pageIndex + 1}; перетащите для перемещения, измените размер ползунком или за угловой маркер`);
+    box.title = `Изображение ${index + 1} · перетащите для перемещения; измените размер ползунком или за угол`;
+    positionPdfEditorImageBox(box, image, editor.viewport);
     box.classList.toggle('is-selected', image.id === editor.selectedImageId);
+    const resizeHandle = document.createElement('span');
+    resizeHandle.className = 'pdf-editor-image-resize-handle';
+    resizeHandle.setAttribute('aria-hidden', 'true');
+    box.appendChild(resizeHandle);
     box.addEventListener('pointerdown', (event) => {
-      if (!state.pdfEditor || state.pdfEditor !== editor) return;
+      if (state.pdfEditor !== editor || editor.busy || editor.saving) return;
       event.preventDefault();
       event.stopPropagation();
+      const resizing = Boolean(event.target.closest('.pdf-editor-image-resize-handle'));
       editor.selectedImageId = image.id;
       elements.pdfEditorImageSelect.value = image.id;
+      updatePdfEditorControls();
       for (const other of editor.imageLayer.querySelectorAll('.pdf-editor-image-box')) {
         other.classList.toggle('is-selected', other.dataset.pdfImageId === image.id);
       }
       const paperRect = editor.paper.getBoundingClientRect();
       const viewport = editor.viewport;
+      const displayBounds = getPdfEditorImageDisplayBounds(image, viewport);
       const start = viewport.convertToPdfPoint(event.clientX - paperRect.left, event.clientY - paperRect.top);
-      const initialMove = editor.moves.get(image.id) || { image, deltaX: 0, deltaY: 0 };
-      const startDeltaX = initialMove.deltaX;
-      const startDeltaY = initialMove.deltaY;
+      const centerX = paperRect.left + displayBounds.left + displayBounds.width / 2;
+      const centerY = paperRect.top + displayBounds.top + displayBounds.height / 2;
+      const startDistance = Math.max(1, Math.hypot(event.clientX - centerX, event.clientY - centerY));
+      let deltaX = 0;
+      let deltaY = 0;
+      let scale = 1;
+      let changed = false;
       box.setPointerCapture?.(event.pointerId);
       const onMove = (moveEvent) => {
-        const point = viewport.convertToPdfPoint(moveEvent.clientX - paperRect.left, moveEvent.clientY - paperRect.top);
-        const deltaX = startDeltaX + point[0] - start[0];
-        const deltaY = startDeltaY + point[1] - start[1];
-        if (Math.abs(deltaX) < 0.08 && Math.abs(deltaY) < 0.08) editor.moves.delete(image.id);
-        else editor.moves.set(image.id, { image, deltaX, deltaY });
-        positionPdfEditorImageBox(box, image, viewport, { deltaX, deltaY });
-        const count = editor.moves.size;
-        elements.pdfEditorStatus.textContent = count
-          ? `Изменено изображений: ${count}. Перемещение выбранного: ${deltaX.toFixed(1)} × ${deltaY.toFixed(1)} pt.`
-          : 'Выберите изображение в списке или нажмите на рамку и перетащите её.';
-        updatePdfEditorSaveButton();
+        if (resizing) {
+          const distance = Math.hypot(moveEvent.clientX - centerX, moveEvent.clientY - centerY);
+          scale = Math.max(0.1, Math.min(20, distance / startDistance));
+          deltaX = 0;
+          deltaY = 0;
+          changed = Math.abs(scale - 1) >= 0.01;
+          positionPdfEditorImageBox(box, image, viewport, { scale });
+          const width = Math.abs(image.bounds.x1 - image.bounds.x0) * scale;
+          const height = Math.abs(image.bounds.y1 - image.bounds.y0) * scale;
+          elements.pdfEditorStatus.textContent = `Новый размер: ${width.toFixed(1)} × ${height.toFixed(1)} pt.`;
+        } else {
+          const currentRect = editor.paper.getBoundingClientRect();
+          const point = viewport.convertToPdfPoint(moveEvent.clientX - currentRect.left, moveEvent.clientY - currentRect.top);
+          deltaX = point[0] - start[0];
+          deltaY = point[1] - start[1];
+          scale = 1;
+          changed = Math.abs(deltaX) >= 0.08 || Math.abs(deltaY) >= 0.08;
+          positionPdfEditorImageBox(box, image, viewport, { deltaX, deltaY });
+          elements.pdfEditorStatus.textContent = `Новое положение: сдвиг ${deltaX.toFixed(1)} × ${deltaY.toFixed(1)} pt.`;
+        }
       };
       const onEnd = () => {
         box.removeEventListener('pointermove', onMove);
         box.removeEventListener('pointerup', onEnd);
         box.removeEventListener('pointercancel', onEnd);
         box.releasePointerCapture?.(event.pointerId);
+        if (changed) commitPdfEditorTransform(editor, image, { deltaX, deltaY, scale });
+        else renderPdfEditorImageBoxes();
       };
       box.addEventListener('pointermove', onMove);
       box.addEventListener('pointerup', onEnd, { once: true });
@@ -3865,10 +4132,11 @@ async function renderPdfEditorPage() {
 
 async function selectPdfEditorImage(imageId) {
   const editor = state.pdfEditor;
-  if (!editor) return;
+  if (!editor || editor.busy || editor.saving) return;
   const image = editor.images.find((item) => item.id === imageId);
   if (!image) return;
   editor.selectedImageId = image.id;
+  updatePdfEditorControls();
   if (image.pageIndex !== editor.pageIndex) {
     editor.pageIndex = image.pageIndex;
     await renderPdfEditorPage();
@@ -3899,16 +4167,20 @@ async function openPdfEditorSelection() {
       await document.destroy().catch(() => {});
       return;
     }
-    const images = filterPdfEditorImages(allImages, item);
+    const addedImageIds = new Set(item.editorImageIds || []);
+    const images = filterPdfEditorImages(allImages, item, { includeIds: [...addedImageIds] });
     state.pdfEditor = {
       item,
       bytes: new Uint8Array(bytes),
       document,
+      allImages,
       allImageCount: allImages.length,
       images,
+      addedImageIds,
       pageIndex: images[0]?.pageIndex || 0,
       selectedImageId: images[0]?.id || '',
-      moves: new Map(),
+      dirty: false,
+      busy: false,
       saving: false,
       renderToken: 0,
       viewport: null,
@@ -3921,11 +4193,11 @@ async function openPdfEditorSelection() {
     renderPdfEditorImageOptions();
     elements.pdfEditorStatus.textContent = images.length
       ? item.kind === 'batch'
-        ? `Найдено подходящих изображений для перемещения: ${images.length}. Размер и содержимое не редактируются.`
-        : `Внешний PDF: найдено встроенных изображений ${images.length}. Можно перемещать существующие объекты; добавление и удаление недоступны.`
+        ? `Найдено вставленных изображений: ${images.length}. Можно перемещать, менять размер, удалять их и добавлять PNG/JPG.`
+        : `Найдено отдельных изображений: ${images.length}. Можно перемещать, менять размер, удалять их и добавлять PNG/JPG.`
       : item.kind === 'batch' && allImages.length
-        ? 'В PDF есть изображения, но они не совпали с пропорциями вставленных подписи/печати. Редактор не предлагает менять другие изображения.'
-        : 'Не найдено поддерживаемых отдельных изображений. Некоторые PDF хранят картинки как встроенные фрагменты или внутри формы.';
+        ? 'В PDF есть изображения, но они не совпали с пропорциями вставленных подписи/печати. Их можно не затрагивать, а добавить PNG/JPG.'
+        : 'Отдельные изображения не найдены. Некоторые PDF хранят картинки как inline-фрагменты или внутри формы; добавление PNG/JPG доступно.';
     await renderPdfEditorPage();
   } catch (error) {
     if (requestId !== state.pdfEditorOpenRequestId) {
@@ -3952,6 +4224,7 @@ async function clearPdfEditorWorkspace() {
   elements.pdfEditorChooseView.hidden = false;
   elements.pdfEditorPageHost.replaceChildren();
   if (editor?.document) await editor.document.destroy().catch(() => {});
+  if (editor?.dirty) showToast('Несохранённые правки PDF закрыты без сохранения.', 'info');
   renderPdfEditorOptions();
 }
 
@@ -3983,28 +4256,70 @@ async function importPdfEditorFiles() {
   elements.pdfEditorFileInput.click();
 }
 
+async function addPdfEditorImage(file) {
+  const editor = state.pdfEditor;
+  if (!editor || !file) return;
+  const extension = String(file.name || '').toLowerCase().split('.').at(-1);
+  const mimeType = file.type || (extension === 'png' ? 'image/png' : ['jpg', 'jpeg'].includes(extension) ? 'image/jpeg' : '');
+  if (!['image/png', 'image/jpeg', 'image/jpg'].includes(mimeType.toLowerCase())) {
+    showToast('Добавить можно только PNG или JPG.', 'error');
+    return;
+  }
+  await runPdfEditorMutation(editor, async () => {
+    const { addPdfImage, inspectPdfImages } = await loadPdfImageEditorModule();
+    const imageBytes = new Uint8Array(await file.arrayBuffer());
+    const bytes = await addPdfImage(editor.bytes, {
+      pageIndex: editor.pageIndex,
+      imageBytes,
+      mimeType,
+    });
+    const existingIds = new Set(editor.allImages.map((image) => image.id));
+    const imagesAfterAdd = await inspectPdfImages(bytes);
+    const addedImage = imagesAfterAdd.find((image) => image.pageIndex === editor.pageIndex && !existingIds.has(image.id));
+    if (!addedImage) throw new Error('Добавленное изображение не удалось найти в PDF.');
+    return {
+      bytes,
+      addedImageId: addedImage.id,
+      selectedImageId: addedImage.id,
+      status: `Добавлено «${file.name}». Перетащите рамку или измените размер; сохранение пока не выполнено.`,
+    };
+  });
+}
+
+async function deletePdfEditorSelectedImage() {
+  const editor = state.pdfEditor;
+  const image = editor?.images.find((item) => item.id === editor.selectedImageId);
+  if (!editor || !image) return;
+  await runPdfEditorMutation(editor, async () => {
+    const { deletePdfImages } = await loadPdfImageEditorModule();
+    return {
+      bytes: await deletePdfImages(editor.bytes, [image]),
+      selectedImageId: '',
+      status: 'Выбранное изображение удалено из предпросмотра. Сохраните правки или продолжите редактирование.',
+    };
+  });
+}
+
 async function savePdfEditorChanges() {
   const editor = state.pdfEditor;
-  if (!editor?.moves.size || editor.saving) return;
+  if (!editor?.dirty || editor.saving || editor.busy) return;
   editor.saving = true;
-  updatePdfEditorSaveButton();
+  updatePdfEditorControls();
   try {
     const choice = await requestPdfEditorSaveChoice(editor.item);
     if (!choice) return;
-    const changes = [...editor.moves.values()];
-    const { movePdfImages } = await loadPdfImageEditorModule();
-    const bytes = await movePdfImages(editor.bytes, changes);
     const message = choice === 'replace'
-      ? await replacePdfEditorItem(editor.item, bytes)
-      : await savePdfEditorCopy(editor.item, bytes);
-    await resetPdfEditorDocument(bytes);
+      ? await replacePdfEditorItem(editor.item, editor.bytes)
+      : await savePdfEditorCopy(editor.item, editor.bytes);
+    editor.dirty = false;
+    elements.pdfEditorStatus.textContent = 'Правки сохранены. Можно продолжить редактировать изображения.';
     showToast(message);
   } catch (error) {
     showToast(error.message || 'Не удалось сохранить изменения PDF.', 'error');
   } finally {
     if (state.pdfEditor === editor) {
       editor.saving = false;
-      updatePdfEditorSaveButton();
+      updatePdfEditorControls();
     }
   }
 }
@@ -4760,19 +5075,27 @@ function attachEvents() {
   elements.pdfEditorOpenButton.addEventListener('click', () => { void openPdfEditorSelection(); });
   elements.pdfEditorReturnButton.addEventListener('click', () => { void clearPdfEditorWorkspace(); });
   elements.pdfEditorImageSelect.addEventListener('change', () => { void selectPdfEditorImage(elements.pdfEditorImageSelect.value); });
+  elements.pdfEditorAddImageButton.addEventListener('click', () => elements.pdfEditorImageFileInput.click());
+  elements.pdfEditorImageFileInput.addEventListener('change', () => {
+    const [file] = Array.from(elements.pdfEditorImageFileInput.files || []);
+    elements.pdfEditorImageFileInput.value = '';
+    if (file) void addPdfEditorImage(file);
+  });
+  elements.pdfEditorDeleteImageButton.addEventListener('click', () => { void deletePdfEditorSelectedImage(); });
+  elements.pdfEditorScaleInput.addEventListener('input', previewPdfEditorScale);
+  elements.pdfEditorScaleInput.addEventListener('change', commitPdfEditorScale);
   elements.pdfEditorPreviousPageButton.addEventListener('click', () => {
-    if (!state.pdfEditor || state.pdfEditor.pageIndex <= 0) return;
+    if (!state.pdfEditor || state.pdfEditor.busy || state.pdfEditor.pageIndex <= 0) return;
     state.pdfEditor.pageIndex -= 1;
     void renderPdfEditorPage();
   });
   elements.pdfEditorNextPageButton.addEventListener('click', () => {
-    if (!state.pdfEditor || state.pdfEditor.pageIndex >= state.pdfEditor.document.numPages - 1) return;
+    if (!state.pdfEditor || state.pdfEditor.busy || state.pdfEditor.pageIndex >= state.pdfEditor.document.numPages - 1) return;
     state.pdfEditor.pageIndex += 1;
     void renderPdfEditorPage();
   });
   elements.pdfEditorSaveButton.addEventListener('click', () => { void savePdfEditorChanges(); });
   elements.pdfEditorDialog.addEventListener('close', () => {
-    if (state.pdfEditor?.moves.size) showToast('Перемещения закрыты без сохранения.', 'info');
     void clearPdfEditorWorkspace();
   });
   elements.pdfEditorSaveCopyButton.addEventListener('click', () => resolvePdfEditorSaveChoice('copy'));

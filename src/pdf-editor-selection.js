@@ -39,8 +39,10 @@ export function pdfImageMatchesAssetAspectRatio(image, asset) {
   return Math.min(directDifference, rotatedDifference) <= 0.08;
 }
 
-export function filterPdfEditorImages(images, item) {
+export function filterPdfEditorImages(images, item, { includeIds = [] } = {}) {
   if (item?.kind !== 'batch') return images;
   const assets = Array.isArray(item.editorAssets) ? item.editorAssets : [];
-  return images.filter((image) => assets.some((asset) => pdfImageMatchesAssetAspectRatio(image, asset)));
+  const explicitlyAdded = new Set(includeIds);
+  return images.filter((image) => explicitlyAdded.has(image.id)
+    || assets.some((asset) => pdfImageMatchesAssetAspectRatio(image, asset)));
 }

@@ -295,33 +295,138 @@ function getLocalTranslation(matrix, deltaX, deltaY) {
   ];
 }
 
-function rewriteImageOperation(page, image, deltaX, deltaY) {
-  const contentBytes = getPageContents(page);
-  const content = bytesToLatin1(contentBytes);
+function findCurrentImage(content, page, image) {
   const currentImage = scanPageImages(page, image.pageIndex).find((item) => (
     item.resourceName === image.resourceName && item.occurrence === image.occurrence
   ));
   if (!currentImage) throw new Error('Выбранное изображение больше не найдено в PDF.');
-  const [localX, localY] = getLocalTranslation(currentImage.matrix, deltaX, deltaY);
   const rawName = content.slice(currentImage.nameStart, currentImage.nameEnd);
   if (rawName !== currentImage.rawResourceName) {
     throw new Error('Имя объекта изображения в PDF содержит кодировку, которую редактор не поддерживает.');
   }
-  const replacement = `q\n1 0 0 1 ${formatPdfNumber(localX)} ${formatPdfNumber(localY)} cm\n${content.slice(currentImage.nameStart, currentImage.doEnd)}\nQ`;
-  const updatedContent = `${content.slice(0, currentImage.nameStart)}${replacement}${content.slice(currentImage.doEnd)}`;
-  const stream = page.node.context.flateStream(latin1ToBytes(updatedContent));
+  return currentImage;
+}
+
+function writePageContents(page, content) {
+  const stream = page.node.context.flateStream(latin1ToBytes(content));
   page.node.set(CONTENTS_NAME, page.node.context.register(stream));
 }
 
-export async function movePdfImages(pdfBytes, moves) {
-  if (!Array.isArray(moves) || !moves.length) return new Uint8Array(pdfBytes);
-  const document = await PDFDocument.load(pdfBytes, { updateMetadata: false });
-  for (const move of moves) {
-    if (!move?.image || !Number.isFinite(move.deltaX) || !Number.isFinite(move.deltaY)
-      || (Math.abs(move.deltaX) < 1e-5 && Math.abs(move.deltaY) < 1e-5)) continue;
-    const page = document.getPages()[move.image.pageIndex];
-    if (!page) throw new Error(`Страница ${move.image.pageIndex + 1} не найдена.`);
-    rewriteImageOperation(page, move.image, move.deltaX, move.deltaY);
+function rewriteImageOperation(page, image, { deltaX = 0, deltaY = 0, scaleX = 1, scaleY = 1 } = {}) {
+  if (![deltaX, deltaY, scaleX, scaleY].every(Number.isFinite) || scaleX <= 0 || scaleY <= 0
+    || scaleX > 20 || scaleY > 20) {
+    throw new Error('Недопустимые координаты или размер изображения.');
   }
+  const content = bytesToLatin1(getPageContents(page));
+  const currentImage = findCurrentImage(content, page, image);
+  const [localX, localY] = getLocalTranslation(currentImage.matrix, deltaX, deltaY);
+  // Scale in image-local coordinates around its center, then translate in page coordinates.
+  const translateX = localX + (1 - scaleX) / 2;
+  const translateY = localY + (1 - scaleY) / 2;
+  const transform = ` ${formatPdfNumber(scaleX)} 0 0 ${formatPdfNumber(scaleY)} ${formatPdfNumber(translateX)} ${formatPdfNumber(translateY)} cm`;
+  const replacement = `q\n${transform}\n${content.slice(currentImage.nameStart, currentImage.doEnd)}\nQ`;
+  const updatedContent = `${content.slice(0, currentImage.nameStart)}${replacement}${content.slice(currentImage.doEnd)}`;
+  writePageContents(page, updatedContent);
+}
+
+function removeImageOperation(page, image) {
+  const content = bytesToLatin1(getPageContents(page));
+  const currentImage = findCurrentImage(content, page, image);
+  const updatedContent = `${content.slice(0, currentImage.nameStart)}${content.slice(currentImage.doEnd)}`;
+  writePageContents(page, updatedContent);
+}
+
+export async function transformPdfImages(pdfBytes, transformations) {
+  if (!Array.isArray(transformations) || !transformations.length) return new Uint8Array(pdfBytes);
+  const document = await PDFDocument.load(pdfBytes, { updateMetadata: false });
+  for (const transformation of transformations) {
+    if (!transformation?.image) continue;
+    const deltaX = Number(transformation.deltaX ?? 0);
+    const deltaY = Number(transformation.deltaY ?? 0);
+    const scaleX = Number(transformation.scaleX ?? 1);
+    const scaleY = Number(transformation.scaleY ?? 1);
+    if (![deltaX, deltaY, scaleX, scaleY].every(Number.isFinite)) {
+      throw new Error('Недопустимые координаты или размер изображения.');
+    }
+    if (Math.abs(deltaX) < 1e-5 && Math.abs(deltaY) < 1e-5
+      && Math.abs(scaleX - 1) < 1e-5 && Math.abs(scaleY - 1) < 1e-5) continue;
+    const page = document.getPages()[transformation.image.pageIndex];
+    if (!page) throw new Error(`Страница ${transformation.image.pageIndex + 1} не найдена.`);
+    rewriteImageOperation(page, transformation.image, { deltaX, deltaY, scaleX, scaleY });
+  }
+  return document.save({ useObjectStreams: false });
+}
+
+export async function movePdfImages(pdfBytes, moves) {
+  return transformPdfImages(pdfBytes, moves?.map((move) => ({
+    ...move,
+    scaleX: 1,
+    scaleY: 1,
+  })) || moves);
+}
+
+export async function resizePdfImages(pdfBytes, resizes) {
+  return transformPdfImages(pdfBytes, resizes?.map((resize) => ({
+    ...resize,
+    deltaX: 0,
+    deltaY: 0,
+  })) || resizes);
+}
+
+export async function deletePdfImages(pdfBytes, images) {
+  if (!Array.isArray(images) || !images.length) return new Uint8Array(pdfBytes);
+  const document = await PDFDocument.load(pdfBytes, { updateMetadata: false });
+  const ordered = [...images].filter((image) => image && Number.isInteger(image.pageIndex))
+    .sort((left, right) => left.pageIndex - right.pageIndex
+      || left.resourceName.localeCompare(right.resourceName)
+      || right.occurrence - left.occurrence);
+  for (const image of ordered) {
+    const page = document.getPages()[image.pageIndex];
+    if (!page) throw new Error(`Страница ${image.pageIndex + 1} не найдена.`);
+    removeImageOperation(page, image);
+  }
+  return document.save({ useObjectStreams: false });
+}
+
+export async function addPdfImage(pdfBytes, {
+  pageIndex,
+  imageBytes,
+  mimeType,
+  x,
+  y,
+  width,
+  height,
+} = {}) {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0) throw new Error('Не выбрана страница для вставки изображения.');
+  if (!imageBytes?.byteLength) throw new Error('Файл изображения пуст.');
+  const normalizedType = String(mimeType || '').toLowerCase().split(';')[0].trim();
+  const document = await PDFDocument.load(pdfBytes, { updateMetadata: false });
+  const page = document.getPages()[pageIndex];
+  if (!page) throw new Error(`Страница ${pageIndex + 1} не найдена.`);
+  let embeddedImage;
+  try {
+    if (normalizedType === 'image/png') embeddedImage = await document.embedPng(imageBytes);
+    else if (normalizedType === 'image/jpeg' || normalizedType === 'image/jpg') embeddedImage = await document.embedJpg(imageBytes);
+    else throw new Error('Добавить можно только изображение PNG или JPG.');
+  } catch (error) {
+    if (error.message === 'Добавить можно только изображение PNG или JPG.') throw error;
+    throw new Error(`Не удалось прочитать изображение: ${error.message || 'проверьте формат файла.'}`);
+  }
+  const pageWidth = page.getWidth();
+  const pageHeight = page.getHeight();
+  const requestedWidth = Number(width);
+  const aspectRatio = embeddedImage.width / embeddedImage.height;
+  const drawWidth = Number.isFinite(requestedWidth) && requestedWidth > 0
+    ? requestedWidth
+    : Math.min(144, pageWidth * 0.24, pageHeight * 0.24 * aspectRatio);
+  const drawHeight = Number.isFinite(Number(height)) && Number(height) > 0
+    ? Number(height)
+    : drawWidth / aspectRatio;
+  const drawX = Number.isFinite(Number(x)) ? Number(x) : (pageWidth - drawWidth) / 2;
+  const drawY = Number.isFinite(Number(y)) ? Number(y) : (pageHeight - drawHeight) / 2;
+  if (![drawX, drawY, drawWidth, drawHeight].every(Number.isFinite) || drawWidth <= 0 || drawHeight <= 0) {
+    throw new Error('Не удалось определить размер и положение изображения.');
+  }
+  page.drawImage(embeddedImage, { x: drawX, y: drawY, width: drawWidth, height: drawHeight });
   return document.save({ useObjectStreams: false });
 }

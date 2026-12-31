@@ -81,3 +81,14 @@ test('keeps the external-PDF picker independent from batch signature filtering',
 
   assert.equal(filterPdfEditorImages(images, { kind: 'external' }), images);
 });
+
+test('shows images explicitly added in the editor without exposing other batch images', () => {
+  const images = [
+    { id: 'signature', bounds: { x0: 0, y0: 0, x1: 300, y1: 100 } },
+    { id: 'unrelated', bounds: { x0: 0, y0: 0, x1: 100, y1: 100 } },
+    { id: 'added', bounds: { x0: 0, y0: 0, x1: 100, y1: 100 } },
+  ];
+  const item = { kind: 'batch', editorAssets: [{ id: 'signature-source', aspectRatio: 3 }] };
+
+  assert.deepEqual(filterPdfEditorImages(images, item, { includeIds: ['added'] }).map((image) => image.id), ['signature', 'added']);
+});
