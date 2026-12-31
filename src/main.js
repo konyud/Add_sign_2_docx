@@ -2833,7 +2833,6 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
     canvas.style.width = `${viewport.width}px`;
     canvas.style.height = `${viewport.height}px`;
     const context = canvas.getContext('2d', { alpha: false });
-    context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     paper.appendChild(canvas);
     if (!isCurrentRequest()) return false;
     elements.pdfPreviewMount.replaceChildren(paper);
@@ -2843,7 +2842,12 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
     layer.className = 'signature-layer';
     paper.appendChild(layer);
     const canvasRenderStartedAt = performance.now();
-    await page.render({ canvasContext: context, viewport }).promise;
+    await page.render({
+      canvasContext: context,
+      viewport,
+      transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
+      background: '#ffffff',
+    }).promise;
     if (diagnosticId) logOfficeDiagnostic(diagnosticId, `client=preview stage=pdf-canvas-render-done elapsed_ms=${elapsedOfficeDiagnosticMs(canvasRenderStartedAt)} page=${pageNumber} pixel_width=${canvas.width} pixel_height=${canvas.height}`);
     if (!isCurrentRequest()) return false;
 
@@ -4197,9 +4201,13 @@ async function renderPdfEditorPage() {
   editor.imageLayer = imageLayer;
   editor.viewport = viewport;
   const context = canvas.getContext('2d', { alpha: false });
-  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
   try {
-    await page.render({ canvasContext: context, viewport }).promise;
+    await page.render({
+      canvasContext: context,
+      viewport,
+      transform: [pixelRatio, 0, 0, pixelRatio, 0, 0],
+      background: '#ffffff',
+    }).promise;
   } catch (error) {
     if (state.pdfEditor === editor && editor.renderToken === renderToken) {
       elements.pdfEditorStatus.textContent = error.message || 'Не удалось отрисовать страницу PDF.';
