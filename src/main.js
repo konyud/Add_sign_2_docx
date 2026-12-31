@@ -257,6 +257,7 @@ const elements = {
   tableAnchorControls: $('#tableAnchorControls'),
   tableAnchorButton: $('#tableAnchorButton'),
   tableAnchorStatus: $('#tableAnchorStatus'),
+  tableAnchorPreviewNote: $('#tableAnchorPreviewNote'),
   clearTableAnchorButton: $('#clearTableAnchorButton'),
   conditionCellControls: $('#conditionCellControls'),
   conditionCellButton: $('#conditionCellButton'),
@@ -1170,6 +1171,8 @@ function refreshCellAnchorClasses() {
 
 function updateTableAnchorControls() {
   const hasTables = Boolean(state.sampleFile && state.wordAnalysis?.tables?.length);
+  elements.tableAnchorPreviewNote.hidden = !(hasTables && state.previewMode === 'pdf'
+    && (state.cellSelectionMode || state.conditionCellSelectionMode));
   const selectedPlacement = getSelectedPlacement();
   const hasSelectedConditionalPlacement = isConditionalPlacement(selectedPlacement);
   const conditionCellAnchor = selectedPlacement?.conditionCellAnchor || null;
@@ -1186,7 +1189,7 @@ function updateTableAnchorControls() {
   elements.tableAnchorButton.textContent = state.cellSelectionMode
     ? 'Отменить выбор'
     : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
-  elements.tableAnchorButton.title = 'Ячейки берутся из структуры DOCX; при выборе пунктиром отмечаются только невидимые границы, без подгонки по PDF и второй сетки.';
+  elements.tableAnchorButton.title = 'Бирюзовый пунктир — примерные границы ячеек из структуры DOCX; они могут не совпадать с PDF Word. Нажмите «Отменить выбор», чтобы увидеть чистый PDF.';
 
   const status = state.tableTargetMappingError
     ? state.tableTargetMappingError

@@ -365,6 +365,8 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .clear-table-anchor-button { padding: 0 7px; color: #89959a; }
 .table-anchor-status { max-width: 125px; overflow: hidden; color: #69847e; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .table-anchor-status[data-error="true"] { color: #ad6661; }
+.table-anchor-preview-note { flex: 1 1 100%; color: #937448; font-size: 8px; line-height: 1.35; }
+.table-anchor-preview-note[hidden] { display: none; }
 .placement-selected-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #4a968d; }
 .selected-placement-label { color: #64837f; font-size: 9px; font-weight: 650; white-space: nowrap; }
 .width-control { display: flex; align-items: center; gap: 7px; margin-left: 0; color: #87969e; font-size: 8.5px; white-space: nowrap; }
