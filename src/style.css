@@ -300,9 +300,6 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .cell-boundary-guides[data-guide-bottom="true"]::after { --guide-bottom: var(--table-guide-color); }
 .cell-boundary-guides[data-guide-left="true"]::after { --guide-left: var(--table-guide-color); }
 .pdf-cell-selection-overlay { position: absolute; z-index: 14; inset: 0; overflow: hidden; pointer-events: none; }
-.pdf-cell-selection-page, .pdf-cell-selection-page * { color: transparent !important; background: transparent !important; border-color: transparent !important; box-shadow: none !important; text-shadow: none !important; pointer-events: none; }
-.pdf-cell-selection-page { margin: 0 !important; outline: 0 !important; }
-.pdf-cell-selection-page img, .pdf-cell-selection-page svg, .pdf-cell-selection-page canvas { visibility: hidden !important; }
 .pdf-cell-selection-overlay .cell-anchor-target { pointer-events: none; }
 .pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target, .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { outline: 1px solid transparent !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
 .pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { background-color: rgba(77, 167, 155, .12) !important; }

@@ -22,8 +22,9 @@ import {
   OFFICE_SINGLE_FILE_RETRY_TIMEOUT_MINUTES,
 } from './pdf-batch.js';
 import { collectFailedSourceFiles } from './recovery.js';
-import { resolveStructuralPageCandidatesForPageIndex } from './preview-page-mapping.js';
 import { getPlacementGeometryForAsset } from './placement-geometry.js';
+import { createCellGuideDocx } from './docx-cell-guide.js';
+import { extractPdfCellGuideRectangles, pdfCellGuideRasterScale } from './pdf-cell-guide.js';
 import { filterPdfEditorImages, findPdfEditorImageByTransform, getPdfEditorMetadata } from './pdf-editor-selection.js';
 import {
   getPdfPreviewUnavailableReason,
@@ -68,6 +69,10 @@ const state = {
   pdfPaper: null,
   pdfPreviewDiagnosticId: null,
   pdfCellSelectionOverlay: null,
+  pdfCellGuide: null,
+  pdfCellGuideLoad: null,
+  cellSelectionPreparing: false,
+  cellSelectionRequestId: 0,
   pdfPageRendering: false,
   pdfPageRenderRequestId: 0,
   renderedPdfPageIndex: -1,
@@ -131,7 +136,7 @@ const convertedWordFilesCache = new WeakMap();
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const PREVIEW_PDF_TIMEOUT_MS = 90_000;
 const DOCX_TAB_STOP_LAYOUT_DELAY_MS = 550;
-const PDF_CELL_OVERLAY_UNAVAILABLE = 'Не удалось показать структуру ячеек DOCX на текущей странице. Перейдите на страницу с таблицей или перезагрузите образец.';
+const PDF_CELL_OVERLAY_UNAVAILABLE = 'Не удалось получить точные границы ячеек из PDF выбранного движка на текущей странице. Повторите выбор или обновите предпросмотр.';
 const pdfPreviewDiagnosticsEnabled = import.meta.env.VITE_PDF_PREVIEW_DIAGNOSTICS === '1';
 const PDF_IMAGE_OPERATOR_NAMES = [
   'paintImageMaskXObject',
@@ -874,7 +879,7 @@ function updateProcessButton() {
     elements.runHint.textContent = 'В настройках каждой позиции «По ФИО» добавьте минимум одну пару «фамилия → файл» и выберите файл по умолчанию.';
   } else if (hasWordFiles && needsConditionCell && state.wordAnalysis && !state.wordAnalysis.tables?.length) {
     elements.runHint.textContent = 'Для условной вставки нужна таблица с ФИО; в выбранном образце таблиц нет.';
-  } else if (hasWordFiles && needsConditionCell && state.tableTargetMappingError) {
+  } else if (hasWordFiles && needsConditionCell && state.tableTargetMappingError && state.previewMode !== 'pdf') {
     elements.runHint.textContent = state.tableTargetMappingError;
   } else if (hasWordFiles && needsConditionCell) {
     elements.runHint.textContent = 'У каждой позиции «По ФИО» должен быть источник фамилии: для ячейки вставки справа он подставляется автоматически; если источника нет или нужна другая ячейка, выберите её вручную.';
@@ -1148,6 +1153,21 @@ function defaultConditionCellAnchorForTarget(targetAnchor) {
   return getRightCellConditionAnchor(targetAnchor, state.wordAnalysis?.tables, state.wordAnalysis?.wordNs);
 }
 
+function resetPdfCellGuide() {
+  state.pdfCellGuideLoad?.controller?.abort();
+  const guideDocument = state.pdfCellGuide?.document || null;
+  state.pdfCellGuide = null;
+  state.pdfCellGuideLoad = null;
+  if (guideDocument) {
+    try {
+      const destroyPromise = guideDocument.destroy();
+      if (destroyPromise?.catch) void destroyPromise.catch(() => {});
+    } catch {
+      // Releasing a stale PDF.js document must not block preview cleanup.
+    }
+  }
+}
+
 function removePdfCellSelectionOverlay() {
   state.pdfCellSelectionOverlay?.remove();
   state.pdfCellSelectionOverlay = null;
@@ -1171,6 +1191,7 @@ function refreshCellAnchorClasses() {
 
 function updateTableAnchorControls() {
   const hasTables = Boolean(state.sampleFile && state.wordAnalysis?.tables?.length);
+  const activeTableMappingError = state.previewMode === 'pdf' ? null : state.tableTargetMappingError;
   elements.tableAnchorPreviewNote.hidden = !(hasTables && state.previewMode === 'pdf'
     && (state.cellSelectionMode || state.conditionCellSelectionMode));
   const selectedPlacement = getSelectedPlacement();
@@ -1183,29 +1204,33 @@ function updateTableAnchorControls() {
     return;
   }
 
-  elements.tableAnchorButton.disabled = state.processing || state.copyingFailedFiles
-    || !isCurrentPreviewPageReady() || Boolean(state.tableTargetMappingError);
+  elements.tableAnchorButton.disabled = state.processing || state.copyingFailedFiles || state.cellSelectionPreparing
+    || !isCurrentPreviewPageReady() || Boolean(activeTableMappingError);
   elements.tableAnchorButton.setAttribute('aria-pressed', String(state.cellSelectionMode));
-  elements.tableAnchorButton.textContent = state.cellSelectionMode
-    ? 'Отменить выбор'
-    : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
-  elements.tableAnchorButton.title = 'Бирюзовый пунктир — примерные границы ячеек из структуры DOCX; они могут не совпадать с PDF Word. Нажмите «Отменить выбор», чтобы увидеть чистый PDF.';
-
-  const status = state.tableTargetMappingError
-    ? state.tableTargetMappingError
+  elements.tableAnchorButton.textContent = state.cellSelectionPreparing
+    ? 'Подготовка сетки…'
     : state.cellSelectionMode
-      ? 'Нажмите нужную ячейку на листе'
-      : state.selectedCellAnchor
-        ? `Таблица ${state.selectedCellAnchor.tableIndex + 1} · строка ${state.selectedCellAnchor.rowIndex + 1} · ячейка ${state.selectedCellAnchor.cellIndex + 1}`
-        : '';
+      ? 'Отменить выбор'
+      : state.selectedCellAnchor ? 'Выбрать другую' : 'Выбрать ячейку';
+  elements.tableAnchorButton.title = 'Пунктирные границы ячеек рассчитаны по PDF, созданному выбранным движком.';
+
+  const status = activeTableMappingError
+    ? activeTableMappingError
+    : state.cellSelectionPreparing
+      ? 'Сверяем ячейки с PDF выбранного движка…'
+      : state.cellSelectionMode
+        ? 'Нажмите нужную ячейку на листе'
+        : state.selectedCellAnchor
+          ? `Таблица ${state.selectedCellAnchor.tableIndex + 1} · строка ${state.selectedCellAnchor.rowIndex + 1} · ячейка ${state.selectedCellAnchor.cellIndex + 1}`
+          : '';
   elements.tableAnchorStatus.hidden = !status;
   elements.tableAnchorStatus.textContent = status;
-  elements.tableAnchorStatus.dataset.error = String(Boolean(state.tableTargetMappingError));
+  elements.tableAnchorStatus.dataset.error = String(Boolean(activeTableMappingError));
   elements.clearTableAnchorButton.hidden = !state.selectedCellAnchor;
   elements.clearTableAnchorButton.disabled = state.processing || state.copyingFailedFiles;
 
-  elements.conditionCellButton.disabled = state.processing || state.copyingFailedFiles
-    || !isCurrentPreviewPageReady() || Boolean(state.tableTargetMappingError) || !hasSelectedConditionalPlacement;
+  elements.conditionCellButton.disabled = state.processing || state.copyingFailedFiles || state.cellSelectionPreparing
+    || !isCurrentPreviewPageReady() || Boolean(activeTableMappingError) || !hasSelectedConditionalPlacement;
   elements.conditionCellButton.setAttribute('aria-pressed', String(state.conditionCellSelectionMode));
   elements.conditionCellButton.title = selectedPlacement?.cellAnchor
     ? 'Для вставки в ячейку источник ФИО по умолчанию — соседняя справа. Нажмите, чтобы выбрать другую.'
@@ -1423,97 +1448,235 @@ function getTextRangeBounds(element) {
   };
 }
 
+function isCurrentPdfCellGuideLoad(load) {
+  return state.pdfCellGuideLoad === load
+    && !load.controller.signal.aborted
+    && state.renderToken === load.renderToken
+    && state.previewEditableFile === load.file
+    && state.pdfEngine === load.engine
+    && state.pdfDocument === load.sourceDocument
+    && state.previewMode === 'pdf';
+}
+
+async function ensurePdfCellGuideReady() {
+  const file = state.previewEditableFile;
+  const engine = state.pdfEngine;
+  const sourceDocument = state.pdfDocument;
+  if (state.previewMode !== 'pdf' || !sourceDocument || !file || !engine) {
+    throw new Error('Сначала подготовьте PDF предпросмотр выбранным движком.');
+  }
+  if (state.pdfCellGuide?.file === file && state.pdfCellGuide.engine === engine
+    && state.pdfCellGuide.sourceDocument === sourceDocument) return state.pdfCellGuide;
+  if (state.pdfCellGuideLoad?.file === file && state.pdfCellGuideLoad.engine === engine
+    && state.pdfCellGuideLoad.sourceDocument === sourceDocument) return state.pdfCellGuideLoad.promise;
+
+  resetPdfCellGuide();
+  const load = {
+    file,
+    engine,
+    sourceDocument,
+    renderToken: state.renderToken,
+    controller: new AbortController(),
+    promise: null,
+  };
+  state.pdfCellGuideLoad = load;
+  load.promise = (async () => {
+    let guideDocument = null;
+    let timeout = null;
+    const startedAt = performance.now();
+    const diagnosticId = createOfficeDiagnosticId('cell-guide');
+    try {
+      const guideSource = await createCellGuideDocx(await file.arrayBuffer());
+      if (!isCurrentPdfCellGuideLoad(load)) return null;
+      logOfficeDiagnostic(diagnosticId, `client=preview stage=cell-guide-docx-ready engine=${engine} cells=${guideSource.manifest.cells.length}`);
+      timeout = setTimeout(() => load.controller.abort(Object.assign(
+        new Error(`Карта ячеек не подготовлена за ${PREVIEW_PDF_TIMEOUT_MS / 1000} секунд.`),
+        { name: 'TimeoutError' },
+      )), PREVIEW_PDF_TIMEOUT_MS);
+      const guideFilename = `${file.name.replace(/\.docx$/i, '') || 'document'}-cell-guide.docx`;
+      const guidePdfBlob = await convertToPdf(guideSource.bytes, guideFilename, {
+        signal: load.controller.signal,
+        engine,
+        diagnosticId,
+      });
+      if (timeout) clearTimeout(timeout);
+      timeout = null;
+      if (!isCurrentPdfCellGuideLoad(load)) return null;
+      const guideBytes = new Uint8Array(await guidePdfBlob.arrayBuffer());
+      guideDocument = await pdfjsLib.getDocument({ data: guideBytes }).promise;
+      if (!isCurrentPdfCellGuideLoad(load)) {
+        await guideDocument.destroy();
+        guideDocument = null;
+        return null;
+      }
+      if (guideDocument.numPages !== sourceDocument.numPages) {
+        throw new Error(`PDF карты ячеек содержит ${guideDocument.numPages} страниц, а PDF предпросмотра — ${sourceDocument.numPages}.`);
+      }
+      const guide = {
+        file,
+        engine,
+        sourceDocument,
+        renderToken: load.renderToken,
+        document: guideDocument,
+        manifest: guideSource.manifest,
+        pageMaps: new Map(),
+        pageMapLoads: new Map(),
+      };
+      guideDocument = null;
+      state.pdfCellGuide = guide;
+      logOfficeDiagnostic(diagnosticId, `client=preview stage=cell-guide-pdf-ready elapsed_ms=${elapsedOfficeDiagnosticMs(startedAt)} page_count=${guide.document.numPages}`);
+      return guide;
+    } catch (error) {
+      if (load.controller.signal.reason?.name === 'TimeoutError'
+        && state.renderToken === load.renderToken
+        && state.previewEditableFile === load.file
+        && state.pdfEngine === load.engine
+        && state.pdfDocument === load.sourceDocument) throw load.controller.signal.reason;
+      if (!isCurrentPdfCellGuideLoad(load)) return null;
+      throw error;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+      if (guideDocument) {
+        try {
+          await guideDocument.destroy();
+        } catch {
+          // A failed/stale guide PDF is discarded without affecting the actual preview.
+        }
+      }
+      if (state.pdfCellGuideLoad === load) state.pdfCellGuideLoad = null;
+    }
+  })();
+  return load.promise;
+}
+
+function isCurrentPdfCellGuide(guide) {
+  return Boolean(guide) && state.pdfCellGuide === guide
+    && state.renderToken === guide.renderToken
+    && state.previewEditableFile === guide.file
+    && state.pdfEngine === guide.engine
+    && state.pdfDocument === guide.sourceDocument
+    && state.previewMode === 'pdf';
+}
+
+async function buildPdfCellGuidePageMap(guide, pageIndex) {
+  if (!isCurrentPdfCellGuide(guide)) return null;
+  const pageNumber = pageIndex + 1;
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageNumber > guide.document.numPages) {
+    throw new RangeError('Страница карты ячеек не существует в PDF.');
+  }
+  const [guidePage, sourcePage] = await Promise.all([
+    guide.document.getPage(pageNumber),
+    guide.sourceDocument.getPage(pageNumber),
+  ]);
+  if (!isCurrentPdfCellGuide(guide)) return null;
+  const guideViewport = guidePage.getViewport({ scale: 1 });
+  const sourceViewport = sourcePage.getViewport({ scale: 1 });
+  if (guidePage.rotate !== sourcePage.rotate
+    || Math.abs(guideViewport.width - sourceViewport.width) > 0.25
+    || Math.abs(guideViewport.height - sourceViewport.height) > 0.25) {
+    throw new Error(`Размер страницы ${pageNumber} в карте ячеек не совпадает с PDF предпросмотра.`);
+  }
+
+  const scale = pdfCellGuideRasterScale(guideViewport.width, guideViewport.height);
+  const rasterViewport = guidePage.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil(rasterViewport.width));
+  canvas.height = Math.max(1, Math.ceil(rasterViewport.height));
+  const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  if (!context) throw new Error('Не удалось создать растровую карту ячеек PDF.');
+  await guidePage.render({
+    canvasContext: context,
+    viewport: rasterViewport,
+    background: '#ffffff',
+  }).promise;
+  if (!isCurrentPdfCellGuide(guide)) return null;
+  const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+  const rectangles = extractPdfCellGuideRectangles(imageData, guide.manifest.cells, {
+    coordinateWidth: rasterViewport.width,
+    coordinateHeight: rasterViewport.height,
+  });
+  const pageMap = { pageIndex, rectangles, rasterWidth: canvas.width, rasterHeight: canvas.height };
+  guide.pageMaps.set(pageIndex, pageMap);
+  return pageMap;
+}
+
+async function ensurePdfCellGuidePageMap(pageIndex, guide = state.pdfCellGuide) {
+  if (!guide || !isCurrentPdfCellGuide(guide)) return null;
+  const cached = guide.pageMaps.get(pageIndex);
+  if (cached) return cached;
+  const pending = guide.pageMapLoads.get(pageIndex);
+  if (pending) return pending;
+  const promise = buildPdfCellGuidePageMap(guide, pageIndex);
+  guide.pageMapLoads.set(pageIndex, promise);
+  try {
+    return await promise;
+  } finally {
+    if (guide.pageMapLoads.get(pageIndex) === promise) guide.pageMapLoads.delete(pageIndex);
+  }
+}
+
 function renderPdfCellSelectionOverlay() {
   removePdfCellSelectionOverlay();
   const paper = state.pdfPaper;
-  const pageCandidates = resolveStructuralPageCandidatesForPageIndex(state.pageIndex, state.docxPageSizes);
-  if (!pageCandidates.length) return false;
-
+  const guide = state.pdfCellGuide;
+  const pageMap = guide?.pageMaps.get(state.pageIndex);
   const paperWidth = paper?.clientWidth || 0;
   const paperHeight = paper?.clientHeight || 0;
-  if (!paper || !paperWidth || !paperHeight
-    || state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex) return false;
+  if (!paper || !paperWidth || !paperHeight || !pageMap?.rectangles.length
+    || state.previewMode !== 'pdf' || state.renderedPdfPageIndex !== state.pageIndex
+    || !isCurrentPdfCellGuide(guide)) return false;
 
   const overlay = document.createElement('div');
   overlay.className = 'pdf-cell-selection-overlay';
-  overlay.setAttribute('aria-label', `Ячейки из структуры DOCX для выбора на странице ${previewEngineLabel(state.pdfEngine)}`);
+  overlay.setAttribute('aria-label', `Границы ячеек по PDF ${previewEngineLabel(state.pdfEngine)}`);
   overlay.classList.toggle('cell-anchor-mode', state.cellSelectionMode);
   overlay.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
   paper.appendChild(overlay);
-  const overlayRect = overlay.getBoundingClientRect();
-  let selectedMapping = null;
-  let targetCells = [];
 
-  for (const pageMapping of pageCandidates) {
-    const { sourcePageIndex, overflowPageOffset } = pageMapping;
-    const sourcePage = state.docxPages[sourcePageIndex];
-    const sourceSize = state.docxPageSizes[sourcePageIndex];
-    if (!sourcePage || !sourceSize?.width || !sourceSize?.height) continue;
-
-    const page = sourcePage.cloneNode(true);
-    page.hidden = false;
-    page.classList.add('pdf-cell-selection-page');
-    page.querySelector('.signature-layer')?.remove();
-    page.style.position = 'absolute';
-    page.style.left = '0';
-    page.style.top = '0';
-    page.style.margin = '0';
-    page.style.boxSizing = 'border-box';
-    page.style.width = `${sourceSize.width}px`;
-    const sourcePageHeight = Math.max(
-      sourceSize.height,
-      sourceSize.contentHeight || sourceSize.height,
-      (overflowPageOffset + 1) * sourceSize.height,
-    );
-    page.style.height = `${sourcePageHeight}px`;
-    page.style.minHeight = `${sourceSize.height}px`;
-    page.style.maxHeight = 'none';
-    page.style.overflow = 'visible';
-    page.style.transformOrigin = 'top left';
-    page.style.transform = `scale(${paperWidth / sourceSize.width}, ${paperHeight / sourceSize.height}) translateY(${-overflowPageOffset * sourceSize.height}px)`;
-    overlay.appendChild(page);
-
-    const pageTargets = Array.from(page.querySelectorAll('.cell-anchor-target[data-cell-anchor-key]'));
-    const hasVisibleTarget = pageTargets.some((cell) => {
-      const rect = cell.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0
-        && rect.right > overlayRect.left && rect.left < overlayRect.right
-        && rect.bottom > overlayRect.top && rect.top < overlayRect.bottom;
-    });
-    if (!hasVisibleTarget) {
-      page.remove();
-      continue;
-    }
-
-    selectedMapping = pageMapping;
-    targetCells = pageTargets;
-    break;
-  }
-
-  if (!selectedMapping || targetCells.length === 0) {
-    overlay.remove();
-    return false;
-  }
-  overlay.dataset.sourcePageIndex = String(selectedMapping.sourcePageIndex);
-  overlay.dataset.overflowPageOffset = String(selectedMapping.overflowPageOffset);
-
-  for (const cell of targetCells) {
+  for (const rect of pageMap.rectangles) {
+    const sourceCell = state.wordAnalysis?.tables?.[rect.tableIndex]?.rows?.[rect.rowIndex]?.cells?.[rect.cellIndex];
+    if (!sourceCell) continue;
+    const cell = document.createElement('div');
+    cell.className = 'cell-anchor-target cell-boundary-guides';
+    cell.dataset.cellAnchorKey = `${rect.tableIndex}:${rect.rowIndex}:${rect.cellIndex}`;
+    cell.dataset.guideTop = 'true';
+    cell.dataset.guideRight = 'true';
+    cell.dataset.guideBottom = 'true';
+    cell.dataset.guideLeft = 'true';
+    cell.setAttribute('role', 'button');
+    cell.tabIndex = state.cellSelectionMode || state.conditionCellSelectionMode ? 0 : -1;
+    cell.style.left = `${rect.left * 100}%`;
+    cell.style.top = `${rect.top * 100}%`;
+    cell.style.width = `${rect.width * 100}%`;
+    cell.style.height = `${rect.height * 100}%`;
+    const cellText = getTableCellText(sourceCell, state.wordAnalysis.wordNs).replace(/\s+/g, ' ').trim();
+    cell.setAttribute('aria-label', `Таблица ${rect.tableIndex + 1}, строка ${rect.rowIndex + 1}, ячейка ${rect.cellIndex + 1}${cellText ? `: ${cellText.slice(0, 120)}` : ''}`);
+    cell.style.position = 'absolute';
     cell.addEventListener('click', (event) => {
       if ((!state.cellSelectionMode && !state.conditionCellSelectionMode) || state.processing || state.copyingFailedFiles) return;
       event.preventDefault();
       event.stopPropagation();
-      const [tableIndex, rowIndex, cellIndex] = cell.dataset.cellAnchorKey.split(':').map(Number);
-      const sourceCell = state.wordAnalysis?.tables?.[tableIndex]?.rows?.[rowIndex]?.cells?.[cellIndex];
-      if (!sourceCell) {
-        showToast('Не удалось сопоставить ячейку с исходным DOCX. Повторно выберите документ.', 'error');
-        return;
-      }
-      const selection = { tableIndex, rowIndex, cellIndex, sourceCell };
+      const selection = {
+        tableIndex: rect.tableIndex,
+        rowIndex: rect.rowIndex,
+        cellIndex: rect.cellIndex,
+        sourceCell,
+      };
       if (state.conditionCellSelectionMode) chooseConditionCell(selection);
       else chooseTableCell(selection, cell, paper);
     });
+    cell.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      cell.click();
+    });
+    overlay.appendChild(cell);
   }
 
+  if (!overlay.querySelector('.cell-anchor-target')) {
+    overlay.remove();
+    return false;
+  }
   state.pdfCellSelectionOverlay = overlay;
   refreshCellAnchorClasses();
   return true;
@@ -1761,8 +1924,9 @@ function renderPlacementRulesDialog() {
   if (!placement || !isConditionalPlacement(placement)) return;
   const condition = ensurePlacementCondition(placement);
   const busy = state.processing || state.copyingFailedFiles || state.conditionValuesScanRunning;
+  const activeTableMappingError = state.previewMode === 'pdf' ? null : state.tableTargetMappingError;
   const previewReadyForCellSelection = isCurrentPreviewPageReady()
-    && Boolean(state.wordAnalysis?.tables?.length) && !state.tableTargetMappingError;
+    && Boolean(state.wordAnalysis?.tables?.length) && !activeTableMappingError;
   appendAssetOptions(elements.placementFallbackAsset, placement.assetId);
   elements.placementFallbackAsset.disabled = busy || state.assets.length === 0;
   elements.choosePlacementValuesCellButton.disabled = busy || !previewReadyForCellSelection;
@@ -1771,8 +1935,8 @@ function renderPlacementRulesDialog() {
     : 'Выбрать ячейку ФИО';
   elements.placementValuesCellHint.textContent = placement.conditionCellAnchor
     ? `Источник выбран: таблица ${placement.conditionCellAnchor.tableIndex + 1}, строка ${placement.conditionCellAnchor.rowIndex + 1}, ячейка ${placement.conditionCellAnchor.cellIndex + 1}${placement.conditionCellAnchor.sampleText ? ` — «${placement.conditionCellAnchor.sampleText.slice(0, 80)}»` : ''}.`
-    : state.tableTargetMappingError
-      ? state.tableTargetMappingError
+    : activeTableMappingError
+      ? activeTableMappingError
       : previewReadyForCellSelection
         ? `Выберите ячейку с фамилией на странице ${previewEngineLabel(state.pdfEngine)}.`
         : 'Для выбора источника дождитесь готовности предпросмотра таблицы.';
@@ -1870,10 +2034,11 @@ function openPlacementRulesDialog() {
 async function choosePlacementValuesCellFromDialog(collectAfterSelection = false) {
   const placement = getSelectedPlacement();
   if (!placement || !isConditionalPlacement(placement)) return;
+  const activeTableMappingError = state.previewMode === 'pdf' ? null : state.tableTargetMappingError;
   const canSelectConditionCell = isCurrentPreviewPageReady()
-    && Boolean(state.wordAnalysis?.tables?.length) && !state.tableTargetMappingError;
+    && Boolean(state.wordAnalysis?.tables?.length) && !activeTableMappingError;
   if (!canSelectConditionCell) {
-    setPlacementValuesScanStatus(state.tableTargetMappingError || 'Подготовьте предпросмотр и перейдите на страницу с таблицей, затем повторите выбор.', true);
+    setPlacementValuesScanStatus(activeTableMappingError || 'Подготовьте предпросмотр и перейдите на страницу с таблицей, затем повторите выбор.', true);
     return;
   }
 
@@ -2419,7 +2584,7 @@ function updatePreviewControls() {
   const page = Math.min(state.pageIndex + 1, count);
   const previewReady = isCurrentPreviewPageReady();
   const controlsBusy = state.processing || state.copyingFailedFiles || state.previewLoading
-    || state.pdfPreviewLoading || state.pdfPageRendering;
+    || state.pdfPreviewLoading || state.pdfPageRendering || state.cellSelectionPreparing;
   const wordPreviewReady = Boolean(state.sampleFile && isCurrentPreviewPageReady());
   elements.pageControl.hidden = !wordPreviewReady || count <= 1;
   elements.currentPageNumber.textContent = String(page);
@@ -2591,6 +2756,9 @@ function setSampleFile(file) {
   if (state.sampleFile && state.sampleFile !== file) convertedWordFilesCache.delete(state.sampleFile);
   state.sampleFile = file;
   state.pageIndex = Math.max(0, state.pageIndex);
+  state.cellSelectionRequestId += 1;
+  state.cellSelectionPreparing = false;
+  resetPdfCellGuide();
   removePdfCellSelectionOverlay();
   state.docxPages = [];
   state.docxPageSizes = [];
@@ -2857,9 +3025,19 @@ async function renderCurrentPdfPage(expectedToken = state.renderToken, diagnosti
     state.renderedPdfPageIndex = requestedPageIndex;
     if (!elements.pdfPreviewMount.hidden) {
       const hasSelectedCell = Boolean(state.selectedCellAnchor || getSelectedConditionCellAnchor());
-      if (state.cellSelectionMode || state.conditionCellSelectionMode || hasSelectedCell) {
-        if (!renderPdfCellSelectionOverlay() && (state.cellSelectionMode || state.conditionCellSelectionMode)) {
-          showToast(PDF_CELL_OVERLAY_UNAVAILABLE, 'error');
+      const needsCellOverlay = state.cellSelectionMode || state.conditionCellSelectionMode || hasSelectedCell;
+      if (needsCellOverlay) {
+        try {
+          const guide = state.pdfCellGuide || await ensurePdfCellGuideReady();
+          if (guide) await ensurePdfCellGuidePageMap(requestedPageIndex, guide);
+          if (!isCurrentRequest()) return false;
+          if (!renderPdfCellSelectionOverlay() && (state.cellSelectionMode || state.conditionCellSelectionMode)) {
+            showToast(PDF_CELL_OVERLAY_UNAVAILABLE, 'error');
+          }
+        } catch (error) {
+          if (state.cellSelectionMode || state.conditionCellSelectionMode) {
+            showToast(error?.message || PDF_CELL_OVERLAY_UNAVAILABLE, 'error');
+          }
         }
       } else {
         removePdfCellSelectionOverlay();
@@ -2975,6 +3153,9 @@ async function loadPreview(file) {
   logOfficeDiagnostic(diagnosticId, `client=preview stage=preview-start format=${extensionOf(file) || 'unknown'} engine=${engine || 'none'}`);
   state.previewController?.abort();
   state.previewController = null;
+  state.cellSelectionRequestId += 1;
+  state.cellSelectionPreparing = false;
+  resetPdfCellGuide();
   state.renderToken += 1;
   const token = state.renderToken;
   state.pdfPageRenderRequestId += 1;
@@ -3252,6 +3433,9 @@ function processSourceFolder(files) {
   } else {
     state.previewController?.abort();
     state.previewController = null;
+    state.cellSelectionRequestId += 1;
+    state.cellSelectionPreparing = false;
+    resetPdfCellGuide();
     state.renderToken += 1;
     state.pdfPageRenderRequestId += 1;
     state.previewLoading = false;
@@ -4988,10 +5172,39 @@ async function activateTableCellSelectionMode(mode) {
     return false;
   }
   if (!state.sampleFile || !state.wordAnalysis?.tables?.length) return false;
-  if (state.tableTargetMappingError) {
+  if (state.tableTargetMappingError && state.previewMode !== 'pdf') {
     showToast(state.tableTargetMappingError, 'error');
     updateTableAnchorControls();
     return false;
+  }
+
+  const renderToken = state.renderToken;
+  const requestId = ++state.cellSelectionRequestId;
+  if (state.previewMode === 'pdf') {
+    state.cellSelectionPreparing = true;
+    updatePreviewControls();
+    updateTableAnchorControls();
+    try {
+      const guide = await ensurePdfCellGuideReady();
+      if (renderToken !== state.renderToken || requestId !== state.cellSelectionRequestId) return false;
+      if (!guide) throw new Error(PDF_CELL_OVERLAY_UNAVAILABLE);
+      const pageMap = await ensurePdfCellGuidePageMap(state.pageIndex, guide);
+      if (!pageMap?.rectangles.length) {
+        throw new Error('На этой странице PDF выбранного движка не найдены видимые ячейки таблицы.');
+      }
+    } catch (error) {
+      if (renderToken === state.renderToken && requestId === state.cellSelectionRequestId) {
+        showToast(error?.message || PDF_CELL_OVERLAY_UNAVAILABLE, 'error');
+      }
+      return false;
+    } finally {
+      if (requestId === state.cellSelectionRequestId) {
+        state.cellSelectionPreparing = false;
+        updatePreviewControls();
+        updateTableAnchorControls();
+      }
+    }
+    if (renderToken !== state.renderToken || requestId !== state.cellSelectionRequestId) return false;
   }
 
   state.cellSelectionMode = targetSelection;
