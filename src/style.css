@@ -292,15 +292,17 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .docx-preview-mount .cell-anchor-target.cell-anchor-selected { background-color: rgba(77, 167, 155, .18) !important; }
 .docx-preview-mount.cell-anchor-mode { --table-guide-color: rgba(43, 142, 131, .92); }
 .docx-preview-mount.condition-cell-mode { --table-guide-color: rgba(198, 143, 75, .92); }
-.docx-preview-mount.cell-anchor-mode .cell-boundary-guides, .docx-preview-mount.condition-cell-mode .cell-boundary-guides,
-.pdf-cell-selection-overlay.cell-anchor-mode .cell-boundary-guides, .pdf-cell-selection-overlay.condition-cell-mode .cell-boundary-guides { position: relative; }
+.docx-preview-mount.cell-anchor-mode .cell-boundary-guides, .docx-preview-mount.condition-cell-mode .cell-boundary-guides { position: relative; }
 .cell-boundary-guides::after { content: ""; position: absolute; z-index: 8; inset: 0; pointer-events: none; background-repeat: no-repeat; background-position: top left, bottom left, top left, top right; background-size: 100% 1px, 100% 1px, 1px 100%, 1px 100%; background-image: repeating-linear-gradient(90deg, var(--guide-top, transparent) 0 3px, transparent 3px 6px), repeating-linear-gradient(90deg, var(--guide-bottom, transparent) 0 3px, transparent 3px 6px), repeating-linear-gradient(0deg, var(--guide-left, transparent) 0 3px, transparent 3px 6px), repeating-linear-gradient(0deg, var(--guide-right, transparent) 0 3px, transparent 3px 6px); }
 .cell-boundary-guides[data-guide-top="true"]::after { --guide-top: var(--table-guide-color); }
 .cell-boundary-guides[data-guide-right="true"]::after { --guide-right: var(--table-guide-color); }
 .cell-boundary-guides[data-guide-bottom="true"]::after { --guide-bottom: var(--table-guide-color); }
 .cell-boundary-guides[data-guide-left="true"]::after { --guide-left: var(--table-guide-color); }
 .pdf-cell-selection-overlay { position: absolute; z-index: 14; inset: 0; overflow: hidden; pointer-events: none; }
-.pdf-cell-selection-overlay .cell-anchor-target { pointer-events: none; }
+.pdf-cell-guide-line { z-index: 2; pointer-events: none; }
+.pdf-cell-guide-line.horizontal { transform: translateY(-.5px); background: repeating-linear-gradient(90deg, var(--table-guide-color, transparent) 0 3px, transparent 3px 6px); }
+.pdf-cell-guide-line.vertical { transform: translateX(-.5px); background: repeating-linear-gradient(0deg, var(--table-guide-color, transparent) 0 3px, transparent 3px 6px); }
+.pdf-cell-selection-overlay .cell-anchor-target { z-index: 1; pointer-events: none; }
 .pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target, .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target { outline: 1px solid transparent !important; outline-offset: -2px; cursor: cell !important; pointer-events: auto; }
 .pdf-cell-selection-overlay.cell-anchor-mode .cell-anchor-target:hover { background-color: rgba(77, 167, 155, .12) !important; }
 .pdf-cell-selection-overlay.condition-cell-mode .cell-anchor-target:hover { background-color: rgba(230, 177, 103, .12) !important; }

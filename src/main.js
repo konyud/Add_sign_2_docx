@@ -24,7 +24,7 @@ import {
 import { collectFailedSourceFiles } from './recovery.js';
 import { getPlacementGeometryForAsset } from './placement-geometry.js';
 import { createCellGuideDocx } from './docx-cell-guide.js';
-import { extractPdfCellGuideRectangles, pdfCellGuideRasterScale } from './pdf-cell-guide.js';
+import { buildPdfCellGuideLines, extractPdfCellGuideRectangles, pdfCellGuideRasterScale } from './pdf-cell-guide.js';
 import { filterPdfEditorImages, findPdfEditorImageByTransform, getPdfEditorMetadata } from './pdf-editor-selection.js';
 import {
   getPdfPreviewUnavailableReason,
@@ -1595,7 +1595,13 @@ async function buildPdfCellGuidePageMap(guide, pageIndex) {
     coordinateWidth: rasterViewport.width,
     coordinateHeight: rasterViewport.height,
   });
-  const pageMap = { pageIndex, rectangles, rasterWidth: canvas.width, rasterHeight: canvas.height };
+  const lines = buildPdfCellGuideLines(rectangles, {
+    rasterWidth: canvas.width,
+    rasterHeight: canvas.height,
+    // Snap the two color-fill edges around a thin shared cell border to one guide.
+    tolerancePixels: Math.max(1, 2 * scale),
+  });
+  const pageMap = { pageIndex, rectangles, lines, rasterWidth: canvas.width, rasterHeight: canvas.height };
   guide.pageMaps.set(pageIndex, pageMap);
   return pageMap;
 }
@@ -1633,16 +1639,30 @@ function renderPdfCellSelectionOverlay() {
   overlay.classList.toggle('condition-cell-mode', state.conditionCellSelectionMode);
   paper.appendChild(overlay);
 
+  for (const line of pageMap.lines) {
+    const guideLine = document.createElement('div');
+    guideLine.className = `pdf-cell-guide-line ${line.orientation}`;
+    guideLine.style.position = 'absolute';
+    if (line.orientation === 'horizontal') {
+      guideLine.style.left = `${line.start * 100}%`;
+      guideLine.style.top = `${line.coordinate * 100}%`;
+      guideLine.style.width = `${(line.end - line.start) * 100}%`;
+      guideLine.style.height = '1px';
+    } else {
+      guideLine.style.left = `${line.coordinate * 100}%`;
+      guideLine.style.top = `${line.start * 100}%`;
+      guideLine.style.width = '1px';
+      guideLine.style.height = `${(line.end - line.start) * 100}%`;
+    }
+    overlay.appendChild(guideLine);
+  }
+
   for (const rect of pageMap.rectangles) {
     const sourceCell = state.wordAnalysis?.tables?.[rect.tableIndex]?.rows?.[rect.rowIndex]?.cells?.[rect.cellIndex];
     if (!sourceCell) continue;
     const cell = document.createElement('div');
-    cell.className = 'cell-anchor-target cell-boundary-guides';
+    cell.className = 'cell-anchor-target';
     cell.dataset.cellAnchorKey = `${rect.tableIndex}:${rect.rowIndex}:${rect.cellIndex}`;
-    cell.dataset.guideTop = 'true';
-    cell.dataset.guideRight = 'true';
-    cell.dataset.guideBottom = 'true';
-    cell.dataset.guideLeft = 'true';
     cell.setAttribute('role', 'button');
     cell.tabIndex = state.cellSelectionMode || state.conditionCellSelectionMode ? 0 : -1;
     cell.style.left = `${rect.left * 100}%`;

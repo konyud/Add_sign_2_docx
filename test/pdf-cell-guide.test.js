@@ -9,7 +9,7 @@ import {
   createCellGuideDocx,
   CELL_GUIDE_MAX_CELLS,
 } from '../src/docx-cell-guide.js';
-import { extractPdfCellGuideRectangles, pdfCellGuideRasterScale } from '../src/pdf-cell-guide.js';
+import { buildPdfCellGuideLines, extractPdfCellGuideRectangles, pdfCellGuideRasterScale } from '../src/pdf-cell-guide.js';
 
 globalThis.DOMParser = DOMParser;
 globalThis.XMLSerializer = XMLSerializer;
@@ -146,6 +146,36 @@ test('extracts normalized exact-color rectangles from a PDF raster and ignores u
     height: 5 / height,
     pixelCount: 25,
   });
+});
+
+test('coalesces near-coincident shared cell edges into one dotted line', () => {
+  const rectangles = [
+    { left: 0.1, top: 0.1, width: 0.3, height: 0.4 },
+    { left: 0.404, top: 0.1, width: 0.2, height: 0.4 },
+  ];
+  const lines = buildPdfCellGuideLines(rectangles, {
+    rasterWidth: 1_000,
+    rasterHeight: 1_000,
+    tolerancePixels: 6,
+  });
+  const sharedVertical = lines.filter((line) => line.orientation === 'vertical'
+    && line.coordinate > 0.399 && line.coordinate < 0.405);
+  const topBorder = lines.filter((line) => line.orientation === 'horizontal'
+    && Math.abs(line.coordinate - 0.1) < 0.0001);
+  const bottomBorder = lines.filter((line) => line.orientation === 'horizontal'
+    && Math.abs(line.coordinate - 0.5) < 0.0001);
+
+  assert.equal(sharedVertical.length, 1);
+  assert.ok(Math.abs(sharedVertical[0].coordinate - 0.402) < 1e-9);
+  assert.deepEqual({ start: sharedVertical[0].start, end: sharedVertical[0].end }, { start: 0.1, end: 0.5 });
+  assert.equal(topBorder.length, 1);
+  assert.equal(bottomBorder.length, 1);
+  assert.ok(topBorder[0].end > 0.6);
+  assert.ok(bottomBorder[0].end > 0.6);
+  assert.deepEqual(rectangles, [
+    { left: 0.1, top: 0.1, width: 0.3, height: 0.4 },
+    { left: 0.404, top: 0.1, width: 0.2, height: 0.4 },
+  ]);
 });
 
 test('caps the PDF guide raster scale to the configured per-page pixel budget', () => {

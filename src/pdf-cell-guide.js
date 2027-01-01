@@ -157,3 +157,79 @@ export function extractPdfCellGuideRectangles(imageData, cells, {
   }
   return rectangles.sort((a, b) => a.ordinal - b.ordinal);
 }
+
+function coalesceGuideSegments(segments, coordinateTolerance, intervalTolerance, orientation) {
+  const sorted = segments.sort((a, b) => a.coordinate - b.coordinate || a.start - b.start);
+  const coordinateGroups = [];
+  for (const segment of sorted) {
+    let group = coordinateGroups.at(-1);
+    if (!group || segment.coordinate - group.minCoordinate > coordinateTolerance) {
+      group = { minCoordinate: segment.coordinate, segments: [] };
+      coordinateGroups.push(group);
+    }
+    group.segments.push(segment);
+  }
+
+  const result = [];
+  for (const group of coordinateGroups) {
+    const weightedCoordinate = group.segments.reduce((sum, segment) => (
+      sum + segment.coordinate * Math.max(segment.end - segment.start, intervalTolerance)
+    ), 0) / group.segments.reduce((sum, segment) => (
+      sum + Math.max(segment.end - segment.start, intervalTolerance)
+    ), 0);
+    const intervalSegments = group.segments.sort((a, b) => a.start - b.start || a.end - b.end);
+    let start = null;
+    let end = null;
+    for (const segment of intervalSegments) {
+      if (start == null || segment.start > end + intervalTolerance) {
+        if (start != null) result.push({ orientation, coordinate: weightedCoordinate, start, end });
+        start = segment.start;
+        end = segment.end;
+      } else {
+        end = Math.max(end, segment.end);
+      }
+    }
+    if (start != null) result.push({ orientation, coordinate: weightedCoordinate, start, end });
+  }
+  return result;
+}
+
+/** Merge near-coincident cell edges into one dotted guide line, without changing hitboxes. */
+export function buildPdfCellGuideLines(rectangles, {
+  rasterWidth = 1_000,
+  rasterHeight = 1_000,
+  tolerancePixels = 2,
+} = {}) {
+  if (!Array.isArray(rectangles) || !Number.isFinite(rasterWidth) || rasterWidth <= 0
+    || !Number.isFinite(rasterHeight) || rasterHeight <= 0
+    || !Number.isFinite(tolerancePixels) || tolerancePixels < 0) {
+    throw new TypeError('Некорректные данные для пунктирной сетки PDF.');
+  }
+  const horizontalSegments = [];
+  const verticalSegments = [];
+  for (const rect of rectangles) {
+    const right = rect.left + rect.width;
+    const bottom = rect.top + rect.height;
+    horizontalSegments.push(
+      { coordinate: rect.top, start: rect.left, end: right },
+      { coordinate: bottom, start: rect.left, end: right },
+    );
+    verticalSegments.push(
+      { coordinate: rect.left, start: rect.top, end: bottom },
+      { coordinate: right, start: rect.top, end: bottom },
+    );
+  }
+  const horizontal = coalesceGuideSegments(
+    horizontalSegments,
+    tolerancePixels / rasterHeight,
+    tolerancePixels / rasterWidth,
+    'horizontal',
+  );
+  const vertical = coalesceGuideSegments(
+    verticalSegments,
+    tolerancePixels / rasterWidth,
+    tolerancePixels / rasterHeight,
+    'vertical',
+  );
+  return [...horizontal, ...vertical];
+}
