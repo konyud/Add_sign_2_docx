@@ -1,7 +1,14 @@
-import { app, BrowserWindow, dialog, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  createOutputDirectoryRecord,
+  readOutputFile,
+  reserveOutputPath,
+  writeOutputFile,
+} from './output-directory.mjs';
 
 const applicationId = 'com.konyud.addsign2docx';
 let localServer = null;
@@ -12,6 +19,7 @@ let startupLogPath = '';
 const smokeTest = process.env.DOCX_SIGN_SMOKE_TEST === '1';
 const smokeLogPath = process.env.DOCX_SIGN_SMOKE_LOG || '';
 const reservedDownloadPaths = new Set();
+const outputDirectories = new Map();
 let smokeDownloadExpectation = null;
 
 function reserveDownloadPath(filename) {
@@ -146,6 +154,61 @@ function getStartupLogPath() {
   }
 }
 
+function requireTrustedRenderer(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('Запрос получен не из окна приложения.');
+  }
+}
+
+function requireOutputDirectory(event, directoryId) {
+  requireTrustedRenderer(event);
+  const directory = outputDirectories.get(String(directoryId || ''));
+  if (!directory) throw new Error('Папка сохранения больше не доступна. Выберите её снова.');
+  return directory;
+}
+
+function asOutputBytes(bytes) {
+  if (bytes instanceof ArrayBuffer) return new Uint8Array(bytes);
+  if (ArrayBuffer.isView(bytes)) return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  throw new TypeError('Не получены данные файла для сохранения.');
+}
+
+ipcMain.handle('docx-sign:select-output-directory', async (event) => {
+  requireTrustedRenderer(event);
+  const options = {
+    title: 'Выберите папку для сохранения результатов',
+    properties: ['openDirectory', 'createDirectory'],
+  };
+  const selection = mainWindow
+    ? await dialog.showOpenDialog(mainWindow, options)
+    : await dialog.showOpenDialog(options);
+  if (selection.canceled || !selection.filePaths?.[0]) return null;
+  const directory = await createOutputDirectoryRecord(selection.filePaths[0]);
+  const directoryId = randomUUID();
+  outputDirectories.set(directoryId, directory);
+  return {
+    directoryId,
+    path: directory.root,
+    name: path.basename(directory.root) || directory.root,
+  };
+});
+
+ipcMain.handle('docx-sign:reserve-output-path', async (event, directoryId, requestedPath, label) => {
+  const directory = requireOutputDirectory(event, directoryId);
+  return reserveOutputPath(directory, requestedPath, label || 'копия');
+});
+
+ipcMain.handle('docx-sign:write-output-file', async (event, directoryId, relativePath, bytes) => {
+  const directory = requireOutputDirectory(event, directoryId);
+  await writeOutputFile(directory, relativePath, asOutputBytes(bytes));
+  return true;
+});
+
+ipcMain.handle('docx-sign:read-output-file', async (event, directoryId, relativePath) => {
+  const directory = requireOutputDirectory(event, directoryId);
+  return readOutputFile(directory, relativePath);
+});
+
 function withTimeout(promise, timeoutMs, message) {
   let timer;
   return Promise.race([
@@ -210,6 +273,9 @@ async function startApplication() {
         ready: window.__DOCX_SIGN_UI_READY__ === true,
         secureContext: window.isSecureContext,
         hasDirectoryPicker: typeof window.showDirectoryPicker === 'function',
+        hasDesktopStorageApi: typeof window.docxSignDesktop?.selectOutputDirectory === 'function'
+          && typeof window.docxSignDesktop?.writeOutputFile === 'function'
+          && typeof window.docxSignDesktop?.getSelectedSourceFolderPath === 'function',
         isElectron: navigator.userAgent.includes('Electron/'),
         documentTitle: document.title,
         privacyMessage: document.getElementById('privacyMessage')?.textContent || '',
@@ -221,8 +287,8 @@ async function startApplication() {
       uiState.windowTitle = mainWindow.getTitle();
       await writeStartupLog(`Renderer startup checks: ${JSON.stringify(uiState)}.`);
       if (!uiState.ready) throw new Error('Интерфейс приложения не завершил инициализацию.');
-      if (!uiState.secureContext || !uiState.hasDirectoryPicker) {
-        throw new Error('В окне Electron недоступен системный выбор папки для прямого сохранения.');
+      if (!uiState.secureContext || !uiState.hasDirectoryPicker || !uiState.hasDesktopStorageApi) {
+        throw new Error('В окне Electron недоступен системный выбор и прямое сохранение в папку.');
       }
       if (!uiState.isElectron || !uiState.documentTitle.includes('© К.И. Юдин') || !uiState.windowTitle.includes('© К.И. Юдин')) {
         throw new Error('В заголовке окна Electron отсутствует авторская надпись.');
@@ -299,6 +365,7 @@ async function createMainWindow() {
     autoHideMenuBar: true,
     backgroundColor: '#f4f7f7',
     webPreferences: {
+      preload: path.join(app.getAppPath(), 'desktop', 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -323,7 +390,10 @@ async function createMainWindow() {
     void openExternalUrl(url);
   });
   mainWindow.on('ready-to-show', () => mainWindow?.show());
-  mainWindow.on('closed', () => { mainWindow = null; });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    outputDirectories.clear();
+  });
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (isMainFrame && errorCode !== -3) {
       void writeStartupLog(`Main window failed to load (${errorCode}): ${errorDescription}; ${validatedURL}`);

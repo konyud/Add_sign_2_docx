@@ -4,7 +4,12 @@ export function collectFailedSourceFiles(
   wordFiles,
   presentationFiles,
   logRowByFile,
-  { wordPdfRequested = false, fallbackPdfRequested = false, presentationPdfRequested = false } = {},
+  {
+    wordPdfRequested = false,
+    fallbackPdfRequested = false,
+    presentationPdfRequested = false,
+    insertionRequired = true,
+  } = {},
 ) {
   const failedFiles = [];
   const seen = new Set();
@@ -17,7 +22,7 @@ export function collectFailedSourceFiles(
 
   for (const file of wordFiles) {
     const row = logRowByFile.get(file);
-    const insertionFailed = !SUCCESSFUL_INSERTION_RESULTS.has(row?.insertionResult);
+    const insertionFailed = insertionRequired && !SUCCESSFUL_INSERTION_RESULTS.has(row?.insertionResult);
     const wordCopyFailed = row?.docxCopyResult === 'Ошибка сохранения';
     const pdfWasRequested = wordPdfRequested
       || (fallbackPdfRequested && row?.insertionResult === 'Вставлено с резервом');

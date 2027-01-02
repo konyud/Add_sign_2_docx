@@ -1,6 +1,8 @@
-﻿param(
+param(
   [Parameter(Mandatory = $true)]
-  [string]$ManifestPath
+  [string]$ManifestPath,
+
+  [string]$RootPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,21 +23,23 @@ try {
     exit 0
   }
 
-  $folderDialog = New-Object System.Windows.Forms.FolderBrowserDialog
-  $folderDialog.Description = 'Выберите ту же папку, которая выбрана в приложении.'
-  $folderDialog.ShowNewFolderButton = $false
-  $selectedFolderPath = $null
-  try {
-    $folderDialogResult = $folderDialog.ShowDialog()
-    if ($folderDialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
-      $selectedFolderPath = $folderDialog.SelectedPath
+  $selectedFolderPath = $RootPath
+  if ([string]::IsNullOrWhiteSpace($selectedFolderPath)) {
+    $folderDialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $folderDialog.Description = 'Выберите ту же папку, которая выбрана в приложении.'
+    $folderDialog.ShowNewFolderButton = $false
+    try {
+      $folderDialogResult = $folderDialog.ShowDialog()
+      if ($folderDialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
+        $selectedFolderPath = $folderDialog.SelectedPath
+      }
+    } finally {
+      $folderDialog.Dispose()
     }
-  } finally {
-    $folderDialog.Dispose()
-  }
-  if ($folderDialogResult -ne [System.Windows.Forms.DialogResult]::OK) {
-    Write-Result @{ status = 'cancelled'; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = 0; files = @() }
-    exit 0
+    if ($folderDialogResult -ne [System.Windows.Forms.DialogResult]::OK) {
+      Write-Result @{ status = 'cancelled'; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = 0; files = @() }
+      exit 0
+    }
   }
 
   $rootPath = (Resolve-Path -LiteralPath $selectedFolderPath -ErrorAction Stop).Path

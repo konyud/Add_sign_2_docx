@@ -724,6 +724,12 @@ export function normalizeOfficeFileManifest(payload) {
   if (!rootName || rootName.length > 255 || /[\\/:\u0000-\u001f]/.test(rootName) || rootName === '.' || rootName === '..') {
     throw new Error('Не удалось безопасно определить выбранную папку. Выберите её заново.');
   }
+  const rawRootPath = typeof payload?.rootPath === 'string' ? payload.rootPath.trim() : '';
+  if (rawRootPath.length > 32767 || /[\u0000-\u001f]/.test(rawRootPath)
+    || (rawRootPath && (!path.win32.isAbsolute(rawRootPath) || /^\\\\[?.]\\/.test(rawRootPath)))) {
+    throw new Error('Путь к выбранной папке Windows некорректен. Выберите папку заново.');
+  }
+  const rootPath = rawRootPath ? path.win32.normalize(rawRootPath) : '';
   if (!Array.isArray(payload?.files) || payload.files.length < 1 || payload.files.length > 20000) {
     throw new Error('Список файлов пуст или слишком велик для проверки.');
   }
@@ -751,7 +757,7 @@ export function normalizeOfficeFileManifest(payload) {
     files.push({ path: relativePath, size, lastModified });
   }
   if (!files.length) throw new Error('Нет поддерживаемых файлов для проверки.');
-  return { rootName, files };
+  return { rootName, rootPath, files };
 }
 
 async function convertBufferToDocx(buffer, filename, executable, { signal } = {}) {
@@ -1322,10 +1328,12 @@ export function localOfficeApi() {
         directory = await mkdtemp(path.join(os.tmpdir(), 'docx-sign-unblock-'));
         const manifestPath = path.join(directory, 'selected-files.json');
         await writeFile(manifestPath, JSON.stringify(manifest), 'utf8');
-        const { stdout } = await runProcess('powershell.exe', [
+        const scriptArguments = [
           '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File',
           unblockOfficeFilesScriptPath, '-ManifestPath', manifestPath,
-        ], 5 * 60 * 1000);
+        ];
+        if (manifest.rootPath) scriptArguments.push('-RootPath', manifest.rootPath);
+        const { stdout } = await runProcess('powershell.exe', scriptArguments, 5 * 60 * 1000);
         if (response.destroyed) return;
         let result;
         try {

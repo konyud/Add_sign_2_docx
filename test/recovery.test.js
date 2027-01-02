@@ -29,6 +29,26 @@ test('collects Word sources with failed insertion, DOCX saving, or requested PDF
   );
 });
 
+test('does not treat skipped image placement as a failure in PDF-only conversion', () => {
+  const pdfSuccess = { name: 'pdf-success.docx' };
+  const pdfFailure = { name: 'pdf-failure.docx' };
+  const unselectedWord = { name: 'unselected.docx' };
+  const rows = new Map([
+    [pdfSuccess, wordRow({ insertionResult: '—', docxCopyResult: '—', pdfResult: 'Создан' })],
+    [pdfFailure, wordRow({ insertionResult: '—', docxCopyResult: '—', pdfResult: 'Ошибка: движок недоступен' })],
+    [unselectedWord, wordRow({ insertionResult: '—', docxCopyResult: '—', pdfResult: 'Не запрашивался' })],
+  ]);
+
+  assert.deepEqual(
+    collectFailedSourceFiles([pdfSuccess, pdfFailure], [], rows, {
+      wordPdfRequested: true,
+      insertionRequired: false,
+    }),
+    [pdfFailure],
+  );
+  assert.deepEqual(collectFailedSourceFiles([], [], rows, { insertionRequired: false }), []);
+});
+
 test('does not mark an unrequested fallback PDF as a failure, but includes a failed requested fallback', () => {
   const fallbackSucceeded = { name: 'fallback-ok.docx' };
   const fallbackFailed = { name: 'fallback-failed.docx' };
