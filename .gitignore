@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.vite/
+release/
+Add_sign_2_docx.zip
+*.log
+.DS_Store

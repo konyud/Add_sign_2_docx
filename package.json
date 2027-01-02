@@ -1,0 +1,80 @@
+{
+  "name": "docx-signature-tool",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.mjs",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "dev:local": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "desktop:dev": "npm run build && electron .",
+    "desktop:pack:win": "npm run build && electron-builder --win --dir --x64",
+    "desktop:build:win": "npm run build && electron-builder --win nsis --x64",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "docx-preview": "^0.4.1",
+    "jszip": "^3.10.1",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38",
+    "vite": "^6.4.6"
+  },
+  "devDependencies": {
+    "@xmldom/xmldom": "^0.8.15",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "minimatch@^7.0.0": "^11.0.27",
+    "minimatch@^9.0.0": "^11.0.27",
+    "minimatch@^10.0.0": "^11.0.27",
+    "app-builder-lib": {
+      "semver": "^7.8.6"
+    },
+    "tar@^7.5.0": "^8.2.1",
+    "tar@^7.5.7": "^8.2.1"
+  },
+  "build": {
+    "appId": "com.konyud.addsign2docx",
+    "productName": "Подпись — документы",
+    "executableName": "docx-signature-tool",
+    "directories": {
+      "output": "release"
+    },
+    "asar": true,
+    "asarUnpack": [
+      "Check-UnblockOfficeFiles.ps1"
+    ],
+    "files": [
+      "desktop/**/*",
+      "dist/**/*",
+      "src/**/*",
+      "vite.config.js",
+      "Check-UnblockOfficeFiles.ps1",
+      "package.json",
+      "!test/**/*",
+      "!README.md",
+      "!Start.bat"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Подпись — документы"
+    }
+  }
+}

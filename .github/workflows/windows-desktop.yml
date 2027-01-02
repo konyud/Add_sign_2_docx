@@ -1,0 +1,228 @@
+name: Windows desktop installer
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-installer:
+    name: ${{ github.event_name == 'pull_request' && 'build-windows-installer' || 'manual-windows-installer' }}
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Parse Windows PowerShell unblock helper
+        shell: powershell
+        run: |
+          $scriptPath = (Resolve-Path -LiteralPath 'Check-UnblockOfficeFiles.ps1').Path
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) {
+            $details = $parseErrors | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }
+            throw "PowerShell unblock helper parse failed: $($details -join '; ')"
+          }
+          Write-Host 'Windows PowerShell parsed the unblock helper successfully.'
+
+      - name: Validate Word diagnostic VBScript host
+        shell: pwsh
+        run: |
+          $source = Get-Content -LiteralPath 'vite.config.js' -Raw
+          $match = [regex]::Match($source, '(?s)const wordPdfVbsBatchScript = String\.raw`(.*?)`;\s*const wordDocxConversionScript')
+          if (-not $match.Success) { throw 'The embedded Word VBScript host was not found.' }
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'word-pdf-host-check.vbs'
+          Set-Content -LiteralPath $scriptPath -Value $match.Groups[1].Value -Encoding ascii
+          $env:DOCX_SIGN_WORD_HOST_SELF_TEST = '1'
+          $scriptArgs = @('//NoLogo', $scriptPath)
+          $output = (& "$env:WINDIR\System32\cscript.exe" @scriptArgs 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $output -notmatch 'WORD_VBS_HOST_OK') {
+            $details = ($output -replace '[\r\n]+', ' | ').Trim().Replace('%', '%25')
+            Write-Host "::error title=VBScript host self-test::cscript exit $LASTEXITCODE; output=$details"
+            throw "VBScript host parse/smoke check failed (exit $LASTEXITCODE): $output"
+          }
+          Write-Host 'Embedded Word VBScript host parsed and ran under cscript.exe.'
+
+      - name: Package unpacked Windows app for smoke test
+        run: npm run desktop:pack:win
+
+      - name: Smoke test packaged app startup
+        shell: pwsh
+        run: |
+          $app = Join-Path $PWD 'release/win-unpacked/docx-signature-tool.exe'
+          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+            $availableExecutables = Get-ChildItem -LiteralPath 'release/win-unpacked' -Filter '*.exe' -File |
+              ForEach-Object { $_.Name } |
+              Join-String -Separator ', '
+            throw "Packaged app executable was not found. Available executables: $availableExecutables"
+          }
+
+          function Get-LogTail([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return 'No log was written.' }
+            try { return (Get-Content -LiteralPath $Path -Tail 30 -ErrorAction Stop) -join ' | ' }
+            catch { return "Could not read log: $($_.Exception.Message)" }
+          }
+
+          $smokeLog = Join-Path $env:RUNNER_TEMP 'desktop-startup.log'
+          $smokeStdout = Join-Path $env:RUNNER_TEMP 'desktop-startup.stdout.log'
+          $smokeStderr = Join-Path $env:RUNNER_TEMP 'desktop-startup.stderr.log'
+          $process = Start-Process -FilePath $app -ArgumentList @('--enable-logging=stderr', '--v=1') -PassThru `
+            -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr -Environment @{
+              DOCX_SIGN_SMOKE_TEST = '1'
+              DOCX_SIGN_SMOKE_LOG = $smokeLog
+            }
+          if (-not $process.WaitForExit(120000)) {
+            $process.Refresh()
+            $windowInfo = "PID=$($process.Id); WindowHandle=$($process.MainWindowHandle); WindowTitle=$($process.MainWindowTitle)"
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            $process.WaitForExit(5000) | Out-Null
+            $details = "$windowInfo; startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Packaged app startup timed out::$details"
+            throw 'Packaged app did not finish its startup smoke test within 120 seconds.'
+          }
+          if ($process.ExitCode -ne 0) {
+            $details = "startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Packaged app startup failed::$details"
+            throw "Packaged app smoke test exited with code $($process.ExitCode)."
+          }
+
+          Write-Host 'Packaged desktop app started and rendered the UI successfully.'
+
+      - name: Build Windows installer
+        run: npm run desktop:build:win
+
+      - name: Install and smoke-test the Windows installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -LiteralPath 'release' -Filter '*.exe' -File |
+            Select-Object -First 1
+          if (-not $installer) { throw 'Windows installer was not found in release/.' }
+
+          function Get-LogTail([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path)) { return 'No log was written.' }
+            try { return (Get-Content -LiteralPath $Path -Tail 30 -ErrorAction Stop) -join ' | ' }
+            catch { return "Could not read log: $($_.Exception.Message)" }
+          }
+
+          $installDir = Join-Path $env:RUNNER_TEMP 'docx-signature-installed'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            throw "Silent installer exited with code $($install.ExitCode)."
+          }
+
+          $app = Join-Path $installDir 'docx-signature-tool.exe'
+          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) {
+            $installedFiles = if (Test-Path -LiteralPath $installDir) {
+              Get-ChildItem -LiteralPath $installDir -Recurse -File | ForEach-Object { $_.FullName }
+            } else {
+              @('Install directory was not created.')
+            }
+            throw "Installed app executable was not found. Files: $($installedFiles -join '; ')"
+          }
+
+          Get-Process -Name 'docx-signature-tool' -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          $smokeLog = Join-Path $env:RUNNER_TEMP 'installed-desktop-startup.log'
+          $smokeStdout = Join-Path $env:RUNNER_TEMP 'installed-desktop-startup.stdout.log'
+          $smokeStderr = Join-Path $env:RUNNER_TEMP 'installed-desktop-startup.stderr.log'
+          $process = Start-Process -FilePath $app -WorkingDirectory $installDir `
+            -ArgumentList @('--enable-logging=stderr', '--v=1') -PassThru `
+            -RedirectStandardOutput $smokeStdout -RedirectStandardError $smokeStderr -Environment @{
+              DOCX_SIGN_SMOKE_TEST = '1'
+              DOCX_SIGN_SMOKE_LOG = $smokeLog
+            }
+
+          if (-not $process.WaitForExit(120000)) {
+            $process.Refresh()
+            $windowInfo = "PID=$($process.Id); WindowHandle=$($process.MainWindowHandle); WindowTitle=$($process.MainWindowTitle)"
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            $process.WaitForExit(5000) | Out-Null
+            $details = "$windowInfo; startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Installed app startup timed out::$details"
+            throw 'Installed app did not finish its startup smoke test within 120 seconds.'
+          }
+          if ($process.ExitCode -ne 0) {
+            $details = "startup: $(Get-LogTail $smokeLog); stdout: $(Get-LogTail $smokeStdout); stderr: $(Get-LogTail $smokeStderr)"
+            $details = $details -replace '[\r\n]+', ' ' -replace '%', '%25'
+            Write-Output "::error title=Installed app startup failed::$details"
+            throw "Installed app smoke test exited with code $($process.ExitCode)."
+          }
+          if (-not ((Get-Content -LiteralPath $smokeLog -Raw) -match 'Packaged app smoke test passed')) {
+            throw 'Installed app exited without recording the UI-ready success marker.'
+          }
+          Write-Host 'The NSIS-installed app launched and rendered the UI successfully.'
+
+      - name: Package browser ZIP
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'docx-signature-browser'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item -Path @('README.md', 'Start.bat', 'Start-Diagnostics.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
+          Copy-Item -Path 'src' -Destination $bundle -Recurse
+          $archive = Join-Path $PWD 'release/docx-signature-browser.zip'
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive -Force
+
+      - name: Package browser diagnostics ZIP
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'docx-signature-browser-diagnostics'
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item -Path @('README.md', 'Start.bat', 'Start-Diagnostics.bat', 'Check-UnblockOfficeFiles.ps1', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js') -Destination $bundle
+          Copy-Item -Path 'src' -Destination $bundle -Recurse
+          @'
+          ПОДПИСЬ — браузерная версия с диагностикой Word
+
+          Запускайте Start-Diagnostics.bat, а не Start.bat: он включает подробные сообщения Office в окне сервера и консоли браузера. Предпросмотр образца автоматически создаётся Microsoft Word; пакетный Word PDF экспорт на Windows выполняется через cscript/VBScript, без LibreOffice-fallback. Microsoft Word работает скрыто.
+
+          1. Сохраните и закройте открытые документы Word, распакуйте архив и запустите Start-Diagnostics.bat. Не закрывайте окно сервера.
+          2. В браузере откройте F12 → Console и выберите Microsoft Office.
+          3. Повторите обработку. Если она зависает, оставьте приложение и окно сервера открытыми.
+          4. Пришлите строки [Office diagnostic ...] из Console и окна сервера, особенно export-pdf-start и последующие output-watch с размерами PDF. Также важно значение owned_word_pid в строке Word launch-done.
+
+          Логи содержат только этапы, время, размеры и временный PID процесса; документы и изображения отправлять не нужно. Не отправляйте сами документы.
+          '@ | Set-Content -Path (Join-Path $bundle 'START_HERE.txt') -Encoding utf8
+          $archive = Join-Path $PWD 'release/docx-signature-browser-diagnostics.zip'
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive -Force
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-installer
+          path: release/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload browser ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-app-zip
+          path: release/docx-signature-browser.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload browser diagnostics ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-diagnostics-zip
+          path: release/docx-signature-browser-diagnostics.zip
+          if-no-files-found: error
+          retention-days: 14
