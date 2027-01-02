@@ -455,6 +455,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .collect-placement-values-button:disabled { color: #98a5a9; cursor: default; }
 .placement-values-scan small, .placement-values-scan span { color: #778b87; font-size: 8.5px; line-height: 1.45; }
 .placement-values-scan span { color: #4f7770; }
+.placement-values-scan span[data-warning="true"] { color: #94651b; }
 .placement-values-scan span[data-error="true"] { color: #ad6661; }
 .placement-fallback-label, .placement-rule-row label { display: grid; gap: 5px; color: #6f818b; font-size: 9px; font-weight: 650; }
 .placement-fallback-label select, .placement-rule-row input, .placement-rule-row select { width: 100%; min-height: 34px; padding: 6px 9px; border: 1px solid #dbe5e5; border-radius: 7px; background: #fff; color: #405967; font: inherit; font-size: 10px; }
@@ -474,6 +475,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 3px s
 .app-toast { position: fixed; z-index: 1000; left: 50%; bottom: 24px; max-width: min(560px, calc(100vw - 32px)); transform: translate(-50%, 14px); opacity: 0; pointer-events: none; padding: 10px 14px; border: 1px solid #d6e7e3; border-radius: 9px; background: #fff; color: #51736e; box-shadow: 0 8px 28px rgba(31,53,65,.15); font-size: 10px; line-height: 1.45; transition: opacity .18s, transform .18s; }
 .app-toast.visible { opacity: 1; transform: translate(-50%, 0); }
 .app-toast[data-kind="error"] { border-color: #f0d5d2; color: #a85d5e; }
+.app-toast[data-kind="warning"] { border-color: #f0e1c5; color: #94651b; }
 
 @media (max-height: 760px) and (min-width: 901px) {
   .sidebar-scroll { padding-top: 16px; padding-bottom: 10px; }

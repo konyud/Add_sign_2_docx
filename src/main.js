@@ -101,6 +101,7 @@ const state = {
   collectPlacementValuesAfterConditionCell: false,
   conditionValuesScanStatus: '',
   conditionValuesScanError: false,
+  conditionValuesScanWarning: false,
   pdfEngine: null,
   capabilitiesLoading: false,
   processing: false,
@@ -644,13 +645,13 @@ function updateMarkOfWebControls() {
     ? 'Проверяем…'
     : state.sourceFolderPath ? 'Проверить и разблокировать' : 'Проверить и разблокировать…';
   elements.unblockOfficeFilesButton.title = state.sourceFolderPath
-    ? `Будет проверена уже выбранная папка: ${state.sourceFolderPath}`
-    : 'Windows попросит указать исходную папку, так как приложение не получило её полный путь.';
+    ? state.sourceFolderPath
+    : 'Windows попросит указать исходную папку, так как браузер не передал её полный путь.';
   elements.unblockOfficeFilesFolderHint.textContent = state.sourceFolderPath
-    ? `Используется уже выбранная папка: ${state.sourceFolderPath}. Повторно выбирать её не нужно; снятие отметки подтверждается отдельно.`
+    ? state.sourceFolderPath
     : desktopApp
-      ? 'Используется выбранная папка, если Windows передала её путь приложению; иначе появится окно выбора. Снятие отметки подтверждается отдельно.'
-      : 'В браузере Windows покажет выбор папки повторно. Содержимое не меняется; снятие отметки подтверждается отдельно.';
+      ? 'Путь к выбранной папке не получен; потребуется выбрать её в системном окне.'
+      : 'Браузер скрывает полный путь, поэтому Windows попросит выбрать исходную папку.';
   elements.unblockOfficeFilesStatus.hidden = !state.markOfWebStatus;
   elements.unblockOfficeFilesStatus.textContent = state.markOfWebStatus;
   elements.unblockOfficeFilesStatus.dataset.error = String(state.markOfWebStatusError);
@@ -2048,11 +2049,12 @@ function renderPlacementRulesDialog() {
     : !state.assets.length
       ? 'Добавьте изображение, которому будут назначены найденные значения.'
       : placement.conditionCellAnchor
-        ? 'Сканирует выбранную ячейку во всех DOC/DOCX/ODT и добавляет непустые значения в список для назначения изображений.'
+        ? 'Сканирует выбранную ячейку во всех DOC/DOCX/ODT, добавляет непустые значения и предупреждает о числе пустых ячеек.'
         : 'При нажатии сначала откроется выбор ячейки ФИО; после выбора сканирование запустится автоматически.';
   elements.placementValuesScanStatus.hidden = !state.conditionValuesScanStatus;
   elements.placementValuesScanStatus.textContent = state.conditionValuesScanStatus;
   elements.placementValuesScanStatus.dataset.error = String(state.conditionValuesScanError);
+  elements.placementValuesScanStatus.dataset.warning = String(state.conditionValuesScanWarning);
   elements.closePlacementRulesDialog.disabled = state.conditionValuesScanRunning;
   elements.donePlacementRulesButton.disabled = state.conditionValuesScanRunning;
   elements.placementRuleList.replaceChildren();
@@ -2161,12 +2163,14 @@ function addPlacementRule() {
   elements.placementRuleList.querySelector('.placement-rule-row:last-child input')?.focus();
 }
 
-function setPlacementValuesScanStatus(text, error = false, title = '') {
+function setPlacementValuesScanStatus(text, error = false, title = '', warning = false) {
   state.conditionValuesScanStatus = text;
   state.conditionValuesScanError = error;
+  state.conditionValuesScanWarning = warning;
   elements.placementValuesScanStatus.hidden = !text;
   elements.placementValuesScanStatus.textContent = text;
   elements.placementValuesScanStatus.dataset.error = String(error);
+  elements.placementValuesScanStatus.dataset.warning = String(warning);
   elements.placementValuesScanStatus.title = title;
 }
 
@@ -2225,10 +2229,19 @@ async function collectUniquePlacementValues() {
     }
 
     if (!values.size) {
+      const emptyNote = emptyCellCount ? ` Пустых ячеек: ${emptyCellCount}.` : '';
       const message = errors.length
-        ? `Не найдено значений. Прочитано: ${readCount}; пропущено с ошибкой: ${errors.length}.`
-        : `В выбранной ячейке нет непустых значений (${readCount} документов проверено).`;
-      setPlacementValuesScanStatus(message, errors.length > 0, errors.slice(0, 3).map((item) => `${item.path}: ${item.message}`).join('\n'));
+        ? `Не найдено значений. Прочитано: ${readCount}; пропущено с ошибкой: ${errors.length}.${emptyNote}`
+        : `В выбранной ячейке нет непустых значений (${readCount} документов проверено; пустых ячеек: ${emptyCellCount}).`;
+      setPlacementValuesScanStatus(
+        message,
+        errors.length > 0,
+        errors.slice(0, 3).map((item) => `${item.path}: ${item.message}`).join('\n'),
+        emptyCellCount > 0,
+      );
+      if (emptyCellCount > 0) {
+        showToast(`Внимание: в ${emptyCellCount} документах выбранная ячейка пуста — значения для них не собраны.`, 'warning');
+      }
       return;
     }
 
@@ -2258,9 +2271,17 @@ async function collectUniquePlacementValues() {
     updateProcessButton();
 
     const skippedNote = errors.length ? `; с ошибкой пропущено ${errors.length}` : '';
-    const emptyNote = emptyCellCount ? `; пустых ячеек ${emptyCellCount}` : '';
+    const emptyNote = emptyCellCount ? `; пустых ячеек ${emptyCellCount} — значения для них не собраны` : '';
     const status = `Добавлено уникальных значений: ${values.size}. Прочитано ${readCount} из ${files.length}${emptyNote}${skippedNote}. Назначьте изображение для каждой новой строки.`;
-    setPlacementValuesScanStatus(status, errors.length > 0, errors.slice(0, 3).map((item) => `${item.path}: ${item.message}`).join('\n'));
+    setPlacementValuesScanStatus(
+      status,
+      errors.length > 0,
+      errors.slice(0, 3).map((item) => `${item.path}: ${item.message}`).join('\n'),
+      emptyCellCount > 0,
+    );
+    if (emptyCellCount > 0) {
+      showToast(`Внимание: в ${emptyCellCount} документах выбранная ячейка пуста — значения для них не собраны.`, 'warning');
+    }
   } catch (error) {
     setPlacementValuesScanStatus(`Не удалось собрать значения: ${error.message || 'ошибка чтения документов.'}`, true);
   } finally {
@@ -3455,19 +3476,16 @@ async function checkAndUnblockOfficeFiles() {
 
     const missingNote = result.missingCount ? ` Не совпало с выбранной папкой: ${result.missingCount}.` : '';
     if (result.status === 'unblocked') {
-      state.markOfWebStatus = `Снята интернет-отметка у файлов: ${result.unblockedCount}.${missingNote}`;
+      state.markOfWebStatus = `Разблокировано файлов: ${result.unblockedCount}.${missingNote}`;
       state.markOfWebStatusError = result.failedCount > 0 || result.missingCount > 0;
     } else if (result.status === 'partial') {
-      state.markOfWebStatus = `Разблокировано: ${result.unblockedCount}; не удалось: ${result.failedCount}.${missingNote}`;
+      state.markOfWebStatus = `Разблокировано файлов: ${result.unblockedCount}; не удалось: ${result.failedCount}.${missingNote}`;
       state.markOfWebStatusError = true;
     } else if (result.status === 'none') {
       state.markOfWebStatus = result.missingCount
-        ? `Отметка не найдена среди совпавших файлов. Проверьте ту же папку и структуру подпапок.${missingNote}`
-        : 'У выбранных файлов интернет-отметка не найдена.';
+        ? `Разблокировано файлов: 0. Отметка не найдена у совпавших файлов.${missingNote}`
+        : 'Разблокировано файлов: 0. У выбранных файлов интернет-отметка не найдена.';
       state.markOfWebStatusError = result.missingCount > 0;
-    } else if (result.status === 'declined') {
-      state.markOfWebStatus = 'Снятие отметки отменено; файлы не изменены.';
-      state.markOfWebStatusError = false;
     } else if (result.status === 'cancelled') {
       state.markOfWebStatus = 'Выбор папки отменён; файлы не изменены.';
       state.markOfWebStatusError = false;
@@ -3475,7 +3493,7 @@ async function checkAndUnblockOfficeFiles() {
       state.markOfWebStatus = `Выбрана папка «${result.rootName || 'другая'}», а в приложении — «${state.rootName}». Ничего не изменено.`;
       state.markOfWebStatusError = true;
     } else if (result.status === 'empty') {
-      state.markOfWebStatus = 'В выбранной папке нет совпавших поддерживаемых файлов.';
+      state.markOfWebStatus = 'Разблокировано файлов: 0. В выбранной папке нет совпавших поддерживаемых файлов.';
       state.markOfWebStatusError = true;
     } else {
       throw new Error(result.message || 'Не удалось проверить отметку Windows.');

@@ -1,4 +1,4 @@
-param(
+﻿param(
   [Parameter(Mandatory = $true)]
   [string]$ManifestPath,
 
@@ -105,31 +105,6 @@ try {
 
   if ($markedFiles.Count -eq 0) {
     Write-Result @{ status = 'none'; rootName = $rootName; markedCount = 0; unblockedCount = 0; failedCount = 0; missingCount = $missingCount; files = @() }
-    exit 0
-  }
-
-  $visibleNames = @($markedFiles | Select-Object -First 12 | ForEach-Object { $_.RelativePath })
-  $nameList = $visibleNames -join "`n"
-  if ($markedFiles.Count -gt $visibleNames.Count) {
-    $nameList += "`n... and {0} more" -f ($markedFiles.Count - $visibleNames.Count)
-  }
-  $confirmationText = @(
-    ("Среди выбранных файлов Office найдены файлы с отметкой «Скачано из Интернета» (ZoneId=3): {0}." -f $markedFiles.Count),
-    '',
-    $nameList,
-    '',
-    'Снимайте отметку только у файлов из источников, которым доверяете. Содержимое документов не меняется.',
-    'Снять отметку у этих файлов?'
-  ) -join "`n"
-  $decision = [System.Windows.Forms.MessageBox]::Show(
-    $confirmationText,
-    'Найдена интернет-отметка',
-    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-    [System.Windows.Forms.MessageBoxIcon]::Warning,
-    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
-  )
-  if ($decision -ne [System.Windows.Forms.DialogResult]::Yes) {
-    Write-Result @{ status = 'declined'; rootName = $rootName; markedCount = $markedFiles.Count; unblockedCount = 0; failedCount = 0; missingCount = $missingCount; files = @($markedFiles | ForEach-Object { $_.RelativePath }) }
     exit 0
   }
 

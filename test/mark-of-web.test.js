@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { isSameOriginLocalRequest, normalizeOfficeFileManifest } from '../vite.config.js';
 
 const exampleFiles = [
@@ -7,6 +8,14 @@ const exampleFiles = [
   { path: 'letters/contract.docx', size: 1024, lastModified: 1700000000000 },
   { path: 'Slides/Brief.PPTX', size: 2048, lastModified: 1700000001000 },
 ];
+
+test('keeps the Windows PowerShell helper UTF-8 with BOM and unblocks without confirmation', async () => {
+  const scriptBytes = await readFile(new URL('../Check-UnblockOfficeFiles.ps1', import.meta.url));
+  assert.deepEqual([...scriptBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+  const script = scriptBytes.subarray(3).toString('utf8');
+  assert.match(script, /Unblock-File\s+-LiteralPath/);
+  assert.doesNotMatch(script, /MessageBoxButtons\]\s*::\s*YesNo/);
+});
 
 test('normalizes and deduplicates selected Office paths for the local unblock helper', () => {
   const manifest = normalizeOfficeFileManifest({
